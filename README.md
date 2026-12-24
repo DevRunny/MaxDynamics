@@ -17,10 +17,8 @@ Ragdoll physics for Max Payne (2001).
   Walls block the blast.
 - Burning enemies play the original animation before they fall.
 - Max also becomes a ragdoll when he dies, and the death camera follows him.
-- The player and enemies can walk through bodies and push them with their legs.
+- The player and enemies push bodies with their legs as they walk through them.
 - A body that flies into a living enemy bounces off him.
-- Corpses no longer scream when shot or hit.
-- Where enemies respawn, a body stays until the game needs that enemy again.
 - Weapon force, body weight and gravity are configurable.
 
 ## Installation
@@ -80,6 +78,7 @@ For other problems, set `Enabled=1` under `[Log]`, reproduce the problem and
 
 - Up to 24 bodies are kept, and the oldest are removed first. Loading a save or
   changing the level removes all of them.
+- Where enemies respawn, a body disappears when the game reuses that enemy.
 - Many moving bodies can lower the frame rate.
 - Loose clothing is not simulated.
 - Bodies sometimes end up partly inside furniture.
