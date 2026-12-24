@@ -1282,7 +1282,7 @@ bool is_arm(int part) {
 }
 
 /* Stops the parts `i` and `k` colliding until they are found apart. */
-void part(Doll& d, int i, int k) {
+void keep_apart(Doll& d, int i, int k) {
     d.filter->DisableCollision(d.group_of[i], d.group_of[k]);
     d.apart[min(i, k)] |= 1u << max(i, k);
 }
@@ -1298,7 +1298,7 @@ void free_arms(Doll& d, bool free) {
                 d.filter->DisableCollision(d.group_of[i], d.group_of[k]);
                 d.apart[min(i, k)] &= ~(1u << max(i, k));
             } else {
-                part(d, i, k);
+                keep_apart(d, i, k);
             }
         }
     }
@@ -1633,7 +1633,7 @@ bool build(Doll& d, const float placement[12]) {
         for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
             Vec3 from;
             if (!d.body[i].IsInvalid() && !d.body[k].IsInvalid() && !joined(i, k) && overlap(d, i, k, from) > kTouching)
-                part(d, i, k);
+                keep_apart(d, i, k);
         }
     }
     for (int n = 0; n < d.skel.count; n++)
