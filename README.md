@@ -11,14 +11,12 @@ Ragdoll physics for Max Payne (2001).
 
 ## Features
 
-- Dead bodies fall under physics and stay where they land.
-- Bullets push the part of the body they hit. Heavier weapons push harder.
+- Enemies and Max fall as ragdolls when they die.
+- Bullets push the part of the body they hit.
 - Explosions throw bodies into the air, including those already on the ground.
-  Walls block the blast.
-- Burning enemies play the original animation before they fall.
-- Max also becomes a ragdoll when he dies, and the death camera follows him.
-- The player and enemies push bodies with their legs as they walk through them.
+- The player and enemies push bodies with their legs.
 - A body that flies into a living enemy bounces off him.
+- Burning enemies play the original animation before they fall.
 - Weapon force, body weight and gravity are configurable.
 
 ## Installation
@@ -76,8 +74,8 @@ For other problems, set `Enabled=1` under `[Log]`, reproduce the problem and
 
 ## Known limitations
 
-- Up to 24 bodies are kept, and the oldest are removed first. Loading a save or
-  changing the level removes all of them.
+- Only the 24 most recent bodies have physics.
+- Saves do not keep the poses of bodies.
 - Where enemies respawn, a body disappears when the game reuses that enemy.
 - Many moving bodies can lower the frame rate.
 - Loose clothing is not simulated.
