@@ -1,5 +1,7 @@
 Ragdoll physics for Max Payne (2001), Steam version 1.05. Nothing to build, no installer.
 
+No other fix is required: the cure for `Failed to decode JPG image` on current processors is built in.
+
 ### Install
 
 1. Close the game.

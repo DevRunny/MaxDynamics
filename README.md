@@ -50,7 +50,8 @@ installer.
 
 ## Installation
 
-You need **Max Payne 1.05, the Steam version**, on Windows.
+You need **Max Payne 1.05, the Steam version**, on Windows. Nothing else: no
+other fix or mod is required, not even on a clean installation.
 
 1. Close the game.
 2. Open the game folder, the one with `maxpayne.exe`. In Steam: right-click
@@ -66,9 +67,11 @@ You need **Max Payne 1.05, the Steam version**, on Windows.
 > through it, with its settings. Any other mod that comes as `d3d8.dll` cannot be
 > used together with this one.
 
-The mod also gets around an old processor check in the game's `rlmfc.dll` that
-stops levels from loading on current CPUs. It does so in memory: no game file is
-changed.
+**The JPEG fix is built in.** On current processors the unmodified game stops
+while loading a level with `Failed to decode JPG image`, because of an old
+processor check in its `rlmfc.dll`. MaxRagdolls corrects it in memory when the
+game starts; no game file is changed. The correction lasts as long as the mod
+is installed.
 
 **Updating:** replace `d3d8.dll` with the new one. Your settings stay. If the
 `d3d8.dll` in the folder is already MaxRagdolls, just overwrite it.
@@ -102,6 +105,9 @@ The weapon keys are `LeadPipe`, `BaseballBat`, `Beretta`, `DualBeretta`,
 
 - **No `MaxRagdolls.ini` after starting the game:** `d3d8.dll` is not being
   loaded. Check that it lies next to `maxpayne.exe`.
+- **`Failed to decode JPG image` when a level loads:** the fix is not working.
+  Check for `MaxRagdolls.ini` as above. If it is there, turn the log on and
+  report what the line starting with `jpeg:` says.
 - **Something looks wrong:** set `Enabled=1` under `[Log]`, play until it
   happens again, then
   [open an issue](../../issues) with `MaxRagdolls.log` and a description.

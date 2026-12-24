@@ -46,7 +46,8 @@ enum {
     kSettleRva = 0x002972A0,      /* X_Character: a corpse at rest (1) or alive (0) */
     kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
     kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
-    kJpegRva = 0x000256ED,        /* in rlmfc.dll: what it makes of the processor's answer */
+    kCpuCheckRva = 0x000255D0,    /* in rlmfc.dll: what the processor can do, asked once */
+    kJpegRva = 0x000256ED,        /* and where that goes wrong */
     kViewRva = 0x00279E80         /* renderer: collect the rooms in sight */
 };
 
@@ -1868,17 +1869,25 @@ static void install_hooks(void) {
     game_log("hooks settle %d play %d", settled, played);
 }
 
-/* The JPEG library in rlmfc.dll asks the processor how far its queries go and
-   keeps only the low four bits of the answer. Current processors answer with a
-   multiple of 16, the library takes that for "none" and levels stop loading.
-   The bits are left whole, in memory only: the file is not touched. */
+/* When the game starts, rlmfc.dll asks the processor what it can do and keeps
+   only the low four bits of the first answer. Current processors answer with a
+   multiple of 16, the library takes that for "nothing" and copies memory the
+   old way, which spoils JPEG images: levels stop loading with "Failed to decode
+   JPG image". The bits are left whole and, as the game has asked already, it is
+   made to ask again. In memory only: the file is not touched. */
 static void fix_jpeg(void) {
     /* mov eax, [ebp-24h]; and eax, 0Fh; mov [ebp-24h], eax; je */
     static const unsigned char kAsShipped[] = { 0x8B, 0x45, 0xDC, 0x83, 0xE0, 0x0F, 0x89, 0x45, 0xDC, 0x0F, 0x84 };
     static const unsigned char kMended[] = { 0x8B, 0x45, 0xDC, 0x90, 0x90, 0x90, 0x89, 0x45, 0xDC, 0x0F, 0x84 };
+    /* push ebp; mov ebp, esp; sub esp, 108h */
+    static const unsigned char kCheck[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00 };
+    typedef unsigned (__fastcall *CapsFn)(void* system);
+    typedef void (__fastcall *CheckFn)(void* system);
     unsigned char* lib = (unsigned char*)GetModuleHandleW(L"rlmfc.dll");
-    unsigned char now[sizeof kAsShipped];
+    unsigned char now[sizeof kAsShipped], start[sizeof kCheck];
     unsigned char* mask;
+    void* system;
+    CapsFn caps;
     DWORD old;
     if (!lib || !rd(lib + kJpegRva - 3, now, sizeof now)) {
         game_log("jpeg: no rlmfc.dll to look at");
@@ -1896,7 +1905,17 @@ static void fix_jpeg(void) {
     memset(mask, 0x90, 3);
     VirtualProtect(mask, 3, old, &old);
     FlushInstructionCache(GetCurrentProcess(), mask, 3);
-    game_log("jpeg: rlmfc.dll mended in memory");
+
+    caps = (CapsFn)GetProcAddress((HMODULE)lib, "?getProcessorCaps@R_System@@QAEIXZ");
+    system = rd_ptr(GetProcAddress((HMODULE)lib, "?Sys@@3PAVR_System@@A"), 0);
+    if (!caps || !system || !rd(lib + kCpuCheckRva, start, sizeof start) || memcmp(start, kCheck, sizeof start)) {
+        game_log("jpeg: rlmfc.dll mended, but the processor cannot be asked again");
+        return;
+    }
+    /* Nothing found means the check gave up; otherwise the game already knows. */
+    if (!caps(system))
+        ((CheckFn)(lib + kCpuCheckRva))(system);
+    game_log("jpeg: rlmfc.dll mended in memory, processor %08X", caps(system));
 }
 
 void game_boot(void) {

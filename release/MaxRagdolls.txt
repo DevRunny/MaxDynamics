@@ -14,6 +14,10 @@ INSTALL
 
 That is all. Start the game.
 
+No other fix or mod is needed. On current processors the unmodified game stops
+while loading a level with "Failed to decode JPG image"; MaxRagdolls corrects
+this in memory, for as long as it is installed. No game file is changed.
+
 
 SETTINGS
 
