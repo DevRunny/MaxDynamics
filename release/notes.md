@@ -4,6 +4,8 @@ No other fix is required: the cure for `Failed to decode JPG image` on current p
 
 ### Install
 
+**Install it either on a vanilla game with no fixes, or only after all your fixes are installed.**
+
 1. Close the game.
 2. Open the game folder, the one with `maxpayne.exe`.
 3. **Is there a `d3d8.dll` already** (dgVoodoo, DXVK)? Rename it to `d3d8.MaxRagdolls-backup.dll`. Do not overwrite it.

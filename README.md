@@ -53,6 +53,12 @@ installer.
 You need **Max Payne 1.05, the Steam version**, on Windows. Nothing else: no
 other fix or mod is required, not even on a clean installation.
 
+> [!IMPORTANT]
+> **Install it either on a vanilla game with no fixes, or only after all your
+> fixes are installed.** MaxRagdolls goes in last. A fix added later may replace
+> its `d3d8.dll`; if that happens, rename the new `d3d8.dll` to
+> `d3d8.MaxRagdolls-backup.dll` and extract the archive again.
+
 1. Close the game.
 2. Open the game folder, the one with `maxpayne.exe`. In Steam: right-click
    *Max Payne*, then *Manage*, then *Browse local files*.

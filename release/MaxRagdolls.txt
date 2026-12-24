@@ -4,6 +4,11 @@ Ragdoll physics for Max Payne (2001), Steam version 1.05.
 
 INSTALL
 
+Install either on a vanilla game with no fixes, or only after ALL your fixes
+are installed. MaxRagdolls goes in last. A fix added later may replace its
+d3d8.dll; if that happens, rename the new d3d8.dll to
+d3d8.MaxRagdolls-backup.dll and copy d3d8.dll from this archive again.
+
 1. Close the game.
 2. Open the game folder, the one with maxpayne.exe. In Steam: right-click
    Max Payne > Manage > Browse local files.
