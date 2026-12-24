@@ -1110,7 +1110,9 @@ void add_level(Doll& d, Vec3Arg at) {
     drop_body(d.level);
     d.level = body;
     d.level_shape = static_cast<const MeshShape*>(shape.Get().GetPtr());
-    d.over = at;
+    /* The search for floors above takes a point just past an edge too. */
+    if (floor_below(d, at, kDrop + 0.3f) >= 0.0f)
+        d.over = at;
     d.lost = 0;
     game_log("rag %p level %d triangles, floors %d", d.character, int(triangles.size()), floors);
 }
