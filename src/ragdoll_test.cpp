@@ -1,6 +1,7 @@
 /* Runs the ragdoll and the push rules against a fake skeleton, without the
    game. Bone positions were measured in game (model space, origin between the
-   feet); bone rotations are arbitrary on purpose, the ragdoll must not care. */
+   feet: right is +x, up +y, forward +z); the bones are turned within themselves
+   as the game's skeleton has them. */
 
 #include <cstdio>
 #include <cstdarg>
@@ -93,6 +94,7 @@ void note_body(const float* body, int points) {
 }
 float g_far_wall;    /* a wall behind the man, facing him */
 int g_failures;
+bool g_quiet;    /* the mod's own log is left out */
 /* What the fake game tells the push rules. */
 char g_player_object;
 int g_weapon;
@@ -142,12 +144,115 @@ void some_rotation(int seed, float m[12]) {
         m[i] = r[i] * (i < 3 ? 0.98f : 1.0f);
 }
 
-void make_actor(Actor& a) {
-    float world[64][12];
+/* A small vector for building poses. */
+struct V {
+    float x, y, z;
+};
+V operator+(V a, V b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+V operator-(V a, V b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+V operator*(V a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+float dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V cross(V a, V b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+V unit(V a) {
+    float n = (float)sqrt(dot(a, a));
+    return n > 1.0e-6f ? a * (1.0f / n) : V{ 0, 1, 0 };
+}
+/* `b` without its part along the unit vector `a`, as a unit vector. */
+V across(V a, V b) {
+    V c = b - a * dot(a, b);
+    if (dot(c, c) < 1.0e-6f)
+        c = std::fabs(a.x) < 0.9f ? V{ 1, 0, 0 } - a * a.x : V{ 0, 0, 1 } - a * a.z;
+    return unit(c);
+}
+
+/* The rotation which takes the bone's `local_a` to `a` and, as near as it can
+   with that, `local_b` to `b`. */
+void aim_bone(V local_a, V local_b, V a, V b, float m[12]) {
+    V la = unit(local_a), lb = across(la, local_b), lc = cross(la, lb);
+    V wa = unit(a), wb = across(wa, b), wc = cross(wa, wb);
+    const V from[3] = { la, lb, lc }, to[3] = { wa, wb, wc };
+    for (int column = 0; column < 3; column++) {
+        V v = { 0, 0, 0 };
+        for (int k = 0; k < 3; k++) {
+            float share = column == 0 ? from[k].x : column == 1 ? from[k].y : from[k].z;
+            v = v + to[k] * share;
+        }
+        m[column * 3] = v.x;
+        m[column * 3 + 1] = v.y;
+        m[column * 3 + 2] = v.z;
+    }
+}
+
+V at_node(const float pos[][3], const char* name) {
+    for (int i = 0; i < kNodes; i++)
+        if (!strcmp(g_template[i].name, name))
+            return { pos[i][0], pos[i][1], pos[i][2] };
+    return { 0, 0, 0 };
+}
+
+/* Bone world matrices for joints at `pos`: the pose of the game's skeleton
+   whose elbows and knees lie that way. */
+void skeleton_world(const float pos[][3], float world[][12]) {
+    auto p = [&](const char* name) { return at_node(pos, name); };
+    V hips = (p("UpLeg-R") + p("UpLeg-L")) * 0.5f;
+    V hips_up = unit(p("Torso") - hips);
+    V hips_fwd = cross(across(hips_up, p("UpLeg-R") - p("UpLeg-L")), hips_up);
+    V chest_up = unit(p("Head") - p("Torso"));
+    V chest_fwd = cross(across(chest_up, p("UpArm-R") - p("UpArm-L")), chest_up);
+    const V along_z = { 0, 0, 1 };
+    for (int i = 0; i < kNodes; i++) {
+        const char* name = g_template[i].name;
+        float* m = world[i];
+        some_rotation(i + 1, m);
+        bool right = strstr(name, "-R") != nullptr;
+        char side = right ? 'R' : 'L';
+        char up[16], low[16], end[16];
+        snprintf(up, sizeof up, "UpArm-%c", side);
+        snprintf(low, sizeof low, "LoArm-%c", side);
+        snprintf(end, sizeof end, "Hand-%c", side);
+        V arm = p(low) - p(up), fore = p(end) - p(low);
+        /* An elbow bends the forearm forward and in, a knee the shin back. */
+        V elbow = cross(unit(arm), unit(fore));
+        if (dot(elbow, elbow) < 0.01f)
+            elbow = cross(unit(arm), chest_fwd + chest_up * 0.3f);
+        snprintf(up, sizeof up, "UpLeg-%c", side);
+        snprintf(low, sizeof low, "LoLeg-%c", side);
+        snprintf(end, sizeof end, "Foot-%c", side);
+        V thigh = p(low) - p(up), shin = p(end) - p(low);
+        V knee = cross(unit(thigh), unit(shin));
+        if (dot(knee, knee) < 0.01f)
+            knee = cross(unit(thigh), hips_fwd * -1.0f);
+        if (!strcmp(name, "Pelvis"))
+            aim_bone({ 0, 0, -1 }, { 0, -1, 0 }, hips_up, hips_fwd, m);
+        else if (!strcmp(name, "Torso") || !strcmp(name, "Head") || !strcmp(name, "Neck"))
+            aim_bone({ 0, 0, -1 }, { 0, -1, 0 }, chest_up, chest_fwd, m);
+        else if (!strncmp(name, "UpArm", 5))
+            aim_bone(along_z, right ? V{ 0.91f, 0.392f, 0.135f } : V{ 0.919f, -0.379f, -0.11f }, arm, elbow, m);
+        else if (!strncmp(name, "LoArm", 5))
+            aim_bone(along_z, right ? V{ 0.976f, 0.212f, 0.043f } : V{ 0.958f, -0.284f, -0.039f }, fore, elbow, m);
+        else if (!strncmp(name, "Hand", 4)) {
+            snprintf(low, sizeof low, "LoArm-%c", side);
+            snprintf(up, sizeof up, "UpArm-%c", side);
+            V f = p(name) - p(low);
+            aim_bone(along_z, right ? V{ 0.976f, 0.212f, 0.043f } : V{ -0.958f, 0.284f, 0.039f }, f, elbow, m);
+        } else if (!strncmp(name, "UpLeg", 5))
+            aim_bone(along_z, { -1, 0, 0 }, thigh, knee, m);
+        else if (!strncmp(name, "LoLeg", 5))
+            aim_bone(along_z, { -1, 0, 0 }, shin, knee, m);
+        else if (!strncmp(name, "Foot", 4)) {
+            char toe[16];
+            snprintf(toe, sizeof toe, "Toe-%c", side);
+            aim_bone({ 0, -0.857f, 0.515f }, { -1, 0, 0 }, p(toe) - p(name), knee, m);
+        }
+        for (int k = 0; k < 3; k++)
+            m[k] *= 0.98f;
+        memcpy(m + 9, pos[i], 12);
+    }
+}
+
+void set_pose(Actor& a, const float world[][12]) {
     for (int i = 0; i < kNodes; i++) {
         a.node[i] = g_template[i];
-        some_rotation(i + 1, world[i]);
-        memcpy(world[i] + 9, g_template[i].pos, 12);
         if (g_template[i].parent < 0) {
             memcpy(a.node[i].local, world[i], 48);
         } else {
@@ -157,6 +262,14 @@ void make_actor(Actor& a) {
         }
     }
     a.alive_dead = true;
+}
+
+void make_actor(Actor& a) {
+    float pos[64][3], world[64][12];
+    for (int i = 0; i < kNodes; i++)
+        memcpy(pos[i], g_template[i].pos, 12);
+    skeleton_world(pos, world);
+    set_pose(a, world);
 }
 
 void world_of(Actor& a, int node, float out[12]) {
@@ -196,6 +309,8 @@ void check(bool ok, const char* what) {
 extern "C" {
 
 void game_log(const char* fmt, ...) {
+    if (g_quiet)
+        return;
     va_list ap;
     va_start(ap, fmt);
     printf("  ");
@@ -478,8 +593,8 @@ void run(const char* title, float yaw, float origin_x, int part, const float vel
         pelvis[10] - home[0][10], head[10] - home[0][10], dist(travel, zero));
 
     check(worst_gap < 0.03f, "joints stay together");
-    check(worst_back > -8.0f, "knees and elbows do not bend backwards");
-    check(worst_bend < 158.0f, "knees and elbows stay inside the flex limit");
+    check(worst_back > -6.0f, "knees and elbows do not bend backwards");
+    check(worst_bend < 152.0f, "knees and elbows stay inside the flex limit");
     check(worst_speed <= 22.6f, "no explosion");
     check(worst_sink > -0.05f, "nothing falls through the floor");
     check(worst_length < 0.01f, "bone lengths are unchanged");
@@ -1797,6 +1912,183 @@ void crowd() {
     ragdoll_drop_all();
 }
 
+/* A death pose by its joint angles. Directions are right, up, forward of the
+   body part above; an arm's direction is given for the right one and mirrored. */
+struct Stance {
+    const char* name;
+    float height;               /* of the hips */
+    float lean, yaw;            /* of the trunk on the hips, degrees forward and to the right */
+    float head;                 /* turn of the head, degrees */
+    V arm[2], fore[2];          /* upper arm and forearm, right then left */
+    float hip[2], out[2], knee[2];  /* degrees: thigh forward, out, knee bent */
+};
+
+V turned(V v, float yaw, float pitch) {
+    float c = (float)cos(pitch), s = (float)sin(pitch);
+    V a = { v.x, v.y * c - v.z * s, v.y * s + v.z * c };
+    float cy = (float)cos(yaw), sy = (float)sin(yaw);
+    return { a.x * cy + a.z * sy, a.y, -a.x * sy + a.z * cy };
+}
+
+void stance_positions(const Stance& t, float pos[][3]) {
+    const float deg = 3.14159265f / 180.0f;
+    auto put = [&](const char* name, V v) {
+        int i = node_index(name);
+        pos[i][0] = v.x;
+        pos[i][1] = v.y;
+        pos[i][2] = v.z;
+    };
+    V hips = { 0, t.height, 0 };
+    put("skeleton", { 0, 0, 0 });
+    put("Pelvis", hips + V{ 0, 0.048f, 0.012f });
+    float lean = t.lean * deg, yaw = t.yaw * deg;
+    V torso = hips + V{ 0, 0.169f, 0.01f };
+    put("Torso", torso);
+    auto chest = [&](V v) { return turned(v, yaw, lean); };
+    put("Neck", torso + chest({ 0, 0.47f, 0.01f }));
+    put("Head", torso + chest({ 0, 0.56f, 0.016f }));
+    for (int k = 0; k < 2; k++) {
+        float side = k == 0 ? 1.0f : -1.0f;
+        const char* s = k == 0 ? "R" : "L";
+        char name[16];
+        auto with = [&](const char* part) {
+            snprintf(name, sizeof name, "%s-%s", part, s);
+            return name;
+        };
+        V shoulder = torso + chest({ 0.233f * side, 0.386f, 0 });
+        V arm = unit({ t.arm[k].x * side, t.arm[k].y, t.arm[k].z });
+        V fore = unit({ t.fore[k].x * side, t.fore[k].y, t.fore[k].z });
+        V elbow = shoulder + chest(arm) * 0.30f, wrist = elbow + chest(fore) * 0.28f;
+        put(with("UpArm"), shoulder);
+        put(with("LoArm"), elbow);
+        put(with("Hand"), wrist);
+        if (k == 0)
+            put("Gun", wrist + chest(fore) * 0.08f);
+        float flex = t.hip[k] * deg, out = t.out[k] * deg, bent = t.knee[k] * deg;
+        V hip = hips + V{ 0.117f * side, 0, 0 };
+        V thigh = { side * (float)sin(out), -(float)(cos(out) * cos(flex)), (float)(cos(out) * sin(flex)) };
+        V shin = { thigh.x, -(float)(cos(out) * cos(flex - bent)), (float)(cos(out) * sin(flex - bent)) };
+        V knee = hip + thigh * 0.392f, ankle = knee + unit(shin) * 0.427f;
+        put(with("UpLeg"), hip);
+        put(with("LoLeg"), knee);
+        put(with("Foot"), ankle);
+        V toe = across(unit(shin), { 0, 0, 1 });
+        put(with("Toe"), ankle + toe * 0.127f + unit(shin) * 0.081f);
+    }
+}
+
+const Stance kStances[] = {
+    { "aiming, arms straight", 0.87f, 5, 0, 0, { { -0.3f, 0, 1 }, { -0.3f, 0, 1 } }, { { -0.3f, 0, 1 }, { -0.3f, 0, 1 } },
+        { 5, -5 }, { 5, 5 }, { 0, 0 } },
+    { "gun at the chest", 0.87f, 10, 0, 0, { { 0.1f, -1, 0.35f }, { 0.1f, -1, 0.35f } },
+        { { -0.75f, 0.65f, 0.15f }, { -0.75f, 0.65f, 0.15f } }, { 10, 0 }, { 5, 5 }, { 10, 5 } },
+    { "arms overhead", 0.87f, -10, 0, 0, { { 0.25f, 1, 0 }, { 0.25f, 1, 0 } }, { { -0.1f, 1, -0.1f }, { -0.1f, 1, -0.1f } },
+        { 0, 0 }, { 8, 8 }, { 5, 5 } },
+    { "crouched", 0.45f, 40, 0, 0, { { 0.2f, -0.7f, 0.7f }, { 0.2f, -0.7f, 0.7f } },
+        { { -0.4f, 0.1f, 1 }, { -0.4f, 0.1f, 1 } }, { 105, 95 }, { 12, 12 }, { 130, 125 } },
+    { "crossed legs", 0.86f, 0, 0, 0, { { 0.2f, -1, 0 }, { 0.2f, -1, 0 } }, { { 0.1f, -1, 0.3f }, { 0.1f, -1, 0.3f } },
+        { 20, -5 }, { -18, -18 }, { 15, 10 } },
+    { "twisted", 0.80f, 25, 70, 80, { { 0.3f, -0.3f, -1 }, { -0.9f, -0.1f, 0.4f } },
+        { { -1, 0.1f, -0.2f }, { -0.5f, 0.6f, -0.6f } }, { 125, -35 }, { 55, -30 }, { 150, 0 } },
+    { "hands crossed in the chest", 0.87f, 0, 0, 0, { { -0.2f, -1, 0.25f }, { -0.2f, -1, 0.25f } },
+        { { -1, 0.35f, -0.35f }, { -1, 0.15f, -0.35f } }, { 0, 0 }, { 4, 4 }, { 0, 0 } },
+};
+const int kStanceCount = (int)(sizeof kStances / sizeof kStances[0]);
+
+enum Effect { kDieFall, kDieShot, kDieBurst, kDieBlast, kDieWall, kDieDrop, kDieEffects };
+const char* const kEffectName[kDieEffects] = { "fall", "shot", "burst", "blast", "wall", "drop" };
+
+struct Outcome {
+    float over, depth;          /* at rest */
+    float early;                /* fastest part in the first half second */
+    float flex, back, gap;
+    int over_part, deep[2];
+};
+
+Outcome die(const float pos[][3], int effect) {
+    float home[12], world[64][12];
+    ragdoll_drop_all();
+    skeleton_world(pos, world);
+    set_pose(g_actor[0], world);
+    placement_at(0.0f, 0.0f, kFloor, -23.905f, home);
+    memcpy(g_actor[0].top, home, 48);
+    g_level_on = true;
+    g_wall_z = effect == kDieWall ? -23.905f - 0.7f : 0.0f;
+    check(ragdoll_spawn(&g_actor[0], 0.0f) == 1, "spawn");
+    draw(0, home);
+    const float shot[3] = { 0, 3.2f, -7.9f };
+    const float burst[3] = { 0, 2.2f, -5.6f };
+    if (effect == kDieShot || effect == kDieWall)
+        ragdoll_hit(&g_actor[0], 1, shot, 7.0f);
+    if (effect == kDieBlast) {
+        const float source[3] = { home[9] + 0.8f, kFloor, home[11] + 0.6f };
+        ragdoll_wave(source, 0.0f, 2.0f, 5.0f, 7.0f, 3.0f, 0.75f, 1);
+    }
+    if (effect == kDieDrop) {
+        const float up[3] = { 1.0f, 5.0f, 1.0f };
+        ragdoll_moving(&g_actor[0], up);
+    }
+    Outcome o = {};
+    RagdollState s = {};
+    for (int frame = 0; frame < frames(9.0f); frame++) {
+        if (effect == kDieBurst && frame < frames(1.0f) && frame % frames(1.0f / 12.0f) == 0)
+            ragdoll_hit(&g_actor[0], 1, burst, 2.0f);
+        ragdoll_advance(1.0f / g_fps);
+        draw(0, home);
+        ragdoll_state(&g_actor[0], &s);
+        if (frame < frames(0.5f))
+            o.early = fmaxf(o.early, s.max_speed);
+        o.flex = fmaxf(o.flex, s.max_flex);
+        o.back = fminf(o.back, s.min_flex);
+        o.gap = fmaxf(o.gap, s.max_gap);
+    }
+    o.over = s.over_limit;
+    o.over_part = s.over_part;
+    o.depth = s.depth;
+    o.deep[0] = s.deep[0];
+    o.deep[1] = s.deep[1];
+    g_level_on = false;
+    g_wall_z = 0.0f;
+    return o;
+}
+
+/* Whatever he died doing and whatever happens to him then, he comes to lie in a
+   pose a body can take, with no part of him inside another. */
+void death_poses() {
+    printf("death poses: degrees past a limit / cm inside, at rest\n");
+    g_quiet = true;
+    float worst_over = 0.0f, worst_depth = 0.0f;
+    for (int p = 0; p < kStanceCount; p++) {
+        float pos[64][3];
+        stance_positions(kStances[p], pos);
+        char row[1024];
+        int n = snprintf(row, sizeof row, "  %-28s", kStances[p].name);
+        Outcome all[kDieEffects];
+        for (int effect = 0; effect < kDieEffects; effect++) {
+            Outcome o = all[effect] = die(pos, effect);
+            n += snprintf(row + n, sizeof row - n, " %s %.0f/%.0f", kEffectName[effect], o.over, o.depth * 100.0f);
+            if (o.over > 5.0f)
+                n += snprintf(row + n, sizeof row - n, " %s", kBoneName[o.over_part]);
+            if (o.depth > 0.02f)
+                n += snprintf(row + n, sizeof row - n, " %s>%s", kBoneName[o.deep[1]], kBoneName[o.deep[0]]);
+            worst_over = fmaxf(worst_over, o.over);
+            worst_depth = fmaxf(worst_depth, o.depth);
+        }
+        printf("%s\n", row);
+        for (int effect = 0; effect < kDieEffects; effect++) {
+            const Outcome& o = all[effect];
+            check(o.over <= 5.0f, "a lying body is inside the joint limits");
+            check(o.depth <= 0.02f, "no part of a lying body is inside another");
+            check(o.gap < 0.08f && o.back > -40.0f, "the pose it died in does not tear it apart");
+            if (effect == kDieFall)
+                check(o.early < 4.5f, "a pose past the limits is eased, not snapped, back");
+        }
+    }
+    printf("  worst at rest: %.0f degrees past a limit, %.1f cm inside\n", worst_over, worst_depth * 100.0f);
+    g_quiet = false;
+    ragdoll_drop_all();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1840,6 +2132,7 @@ int main(int argc, char** argv) {
     walking();
     watching();
     diving();
+    death_poses();
     settings();
     crowd();
 

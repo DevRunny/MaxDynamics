@@ -157,6 +157,60 @@ const float kSnap[RAGDOLL_PARTS] = {
     5.0f, 7.0f, 8.0f
 };
 
+/* How far the joints of a human body go. Directions are in the frame of the part
+   above as right, up, forward: the hips' for the trunk and thighs, the chest's
+   for the head and upper arms, the forearm's and shin's own bone for hands and
+   feet. `along` and `roll` are in the part's own bone frame, as the game's
+   skeleton has them. */
+struct Anatomy {
+    float middle[3];    /* the middle of the reach */
+    float toward[3];    /* across it: the way `swing` limits */
+    float along[3];     /* the limb, where no joint further down tells */
+    float roll[3];      /* the bone's side that faces `toward` when not twisted */
+    float swing, side, twist;   /* degrees either way */
+};
+const Anatomy kAnatomy[RAGDOLL_PARTS] = {
+    {},
+    /* torso */ { { 0, 0.978f, 0.208f }, { 0, -0.208f, 0.978f }, {}, { 0, -1, 0.09f }, 45, 30, 30 },
+    /* head */  { { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, 58, 42, 60 },
+    /* right arm */
+    { { 0.6f, 0, 0.8f }, { 0, 1, 0 }, {}, { -0.635f, -0.76f, -0.136f }, 125, 115, 90 },
+    {},
+    { { 0, 0, 1 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 60, 60, 110 },
+    /* left arm */
+    { { -0.6f, 0, 0.8f }, { 0, 1, 0 }, {}, { 0.594f, -0.795f, -0.12f }, 125, 115, 90 },
+    {},
+    { { 0, 0, 1 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, -1, 0 }, 60, 60, 110 },
+    /* right leg: 110 forward, 20 back, 45 out, 20 in */
+    { { 0.216f, -0.69f, 0.69f }, { 0, 0.707f, 0.707f }, {}, { 0.054f, -0.997f, -0.055f }, 68, 35, 45 },
+    {},
+    { { 0, -0.874f, 0.486f }, { 1, 0, 0 }, { 0, -0.857f, 0.515f }, { 1, 0, 0 }, 45, 45, 35 },
+    /* left leg */
+    { { -0.216f, -0.69f, 0.69f }, { 0, 0.707f, 0.707f }, {}, { -0.122f, -0.991f, -0.053f }, 68, 35, 45 },
+    {},
+    { { 0, -0.874f, 0.486f }, { 1, 0, 0 }, { 0, -0.857f, 0.515f }, { 1, 0, 0 }, 45, 45, 35 }
+};
+
+/* Elbows and knees bend one way only, from straight to `most` degrees. `axis` is
+   the one they bend about, in the bone above. A limb that is visibly bent shows
+   its own, which is taken when it is within `agrees` (a cosine) of that. */
+struct Bend {
+    float axis[3];
+    float agrees, most;
+};
+const Bend kElbowR = { { 0.91f, 0.392f, 0.135f }, -0.5f, 145.0f };
+const Bend kElbowL = { { 0.919f, -0.379f, -0.11f }, -0.5f, 145.0f };
+const Bend kKnee = { { -1.0f, 0.0f, 0.0f }, 0.5f, 135.0f };
+
+/* The shoulders, so that hands and legs do not pass through their corners: a
+   capsule across them, thinner than the chest. */
+constexpr float kShoulderRadius = 0.07f;
+constexpr float kShoulderInset = 0.06f;
+/* A man who died past a limit starts with the limit that far beyond him,
+   radians; no cone is wider than the second. */
+constexpr float kPast = 0.052f;
+constexpr float kWidest = 3.107f;
+
 class BroadMap final : public BroadPhaseLayerInterface {
 public:
     uint GetNumBroadPhaseLayers() const override { return 2; }
@@ -237,6 +291,11 @@ struct Joint {
     Vec3 axis;         /* flex axis, parent body space */
     Vec3 upper;        /* parent segment, parent body space */
     Vec3 lower;        /* child segment, child body space */
+    Quat frame1;       /* other joints: the constraint's frame in the parent body */
+    Quat frame2;       /* and in the child body */
+    float swing, side, twist;  /* anatomical limits, radians; `swing` is the most flexion of a hinge */
+    float lo, hi;              /* what a hinge starts with */
+    float wide_swing, wide_side, wide_twist;  /* and the others, to hold the pose he died in */
 };
 
 struct Wave {
@@ -279,6 +338,8 @@ struct Doll {
     Vec3 axis_a[RAGDOLL_PARTS];    /* capsule ends in the body frame */
     Vec3 axis_b[RAGDOLL_PARTS];
     Joint joint[RAGDOLL_PARTS];
+    Vec3 shoulder_a, shoulder_b;   /* the shoulders' capsule in the torso body frame */
+    bool shoulders = false;
     Vec3 arm_rest[2];              /* torso body frame: the middle of each shoulder's reach */
     Ref<GroupFilterTable> filter;  /* which parts of this body collide */
     int group_of[RAGDOLL_PARTS];   /* a part's number in it */
@@ -412,10 +473,6 @@ Mat44 shown_matrix(const Doll& d, int i) {
     return Mat44::sRotationTranslation(q.SLERP(d.was_turned[i], back).Normalized(), at);
 }
 
-float angle_between(Vec3Arg a, Vec3Arg b) {
-    return ACos(Clamp(a.Dot(b), -1.0f, 1.0f));
-}
-
 int find(void* character) {
     for (int i = 0; i < kMaxDolls; i++)
         if (g_doll[i].live && g_doll[i].character == character)
@@ -495,46 +552,171 @@ RefConst<Shape> capsule(Vec3Arg a, Vec3Arg b, float radius, Mat44Arg body_invers
     return settings.Create().Get();
 }
 
-TwoBodyConstraintSettings* swing_twist(Vec3Arg pivot, Vec3Arg neutral, Vec3Arg now, float cone_deg, float twist_deg,
-    float friction = 3.0f) {
-    SwingTwistConstraintSettings* j = new SwingTwistConstraintSettings();
-    Vec3 plane = now.GetNormalizedPerpendicular();
-    /* Never start outside the cone: a snap back would throw the limb. */
-    float cone = max(DegreesToRadians(cone_deg), angle_between(neutral, now) + DegreesToRadians(3.0f));
-    j->mPosition1 = j->mPosition2 = RVec3(pivot);
-    j->mTwistAxis1 = neutral;
-    j->mTwistAxis2 = now;
-    j->mPlaneAxis1 = Quat::sFromTo(now, neutral) * plane;
-    j->mPlaneAxis2 = plane;
-    j->mNormalHalfConeAngle = j->mPlaneHalfConeAngle = min(cone, DegreesToRadians(175.0f));
-    j->mTwistMinAngle = -DegreesToRadians(twist_deg);
-    j->mTwistMaxAngle = DegreesToRadians(twist_deg);
-    j->mMaxFrictionTorque = friction;
-    return j;
+/* Columns right, up and forward. */
+Mat44 frame_of(Vec3Arg right, Vec3Arg up) {
+    Vec3 x = (right - up * right.Dot(up)).NormalizedOr(up.GetNormalizedPerpendicular());
+    return Mat44(Vec4(x, 0.0f), Vec4(up, 0.0f), Vec4(x.Cross(up), 0.0f), Vec4(0, 0, 0, 1));
 }
 
-/* Knee or elbow. Flexion turns the lower segment towards `bend`. */
-TwoBodyConstraintSettings* hinge(Vec3Arg pivot, Vec3Arg upper, Vec3Arg lower, Vec3Arg bend, float max_deg, float friction,
-    Vec3& axis_out) {
-    HingeConstraintSettings* j = new HingeConstraintSettings();
+/* A constraint's frame as Jolt builds it from its twist and plane axes. */
+Quat basis(Vec3Arg twist, Vec3Arg plane) {
+    return Mat44(Vec4(twist, 0.0f), Vec4(plane.Cross(twist), 0.0f), Vec4(plane, 0.0f), Vec4(0, 0, 0, 1))
+        .GetQuaternion().Normalized();
+}
+
+/* The turn from the parent's frame to the child's, split as Jolt splits it: the
+   swing as the y and z of its quaternion, and the twist in radians. */
+void split(Quat q, float& y, float& z, float& twist) {
+    if (q.GetW() < 0.0f)
+        q = -q;
+    float x = q.GetX(), w = q.GetW(), s = Sqrt(x * x + w * w);
+    Quat around = s > 1.0e-6f ? Quat(x / s, 0.0f, 0.0f, w / s) : Quat::sIdentity();
+    Quat sw = q * around.Conjugated();
+    y = sw.GetY();
+    z = sw.GetZ();
+    twist = 2.0f * ATan2(around.GetX(), around.GetW());
+}
+
+/* How far out the swing is in an elliptic cone of these half angles: 1 on it. */
+float cone_share(float y, float z, float swing, float side) {
+    float a = y / Sin(0.5f * swing), b = z / Sin(0.5f * side);
+    return Sqrt(a * a + b * b);
+}
+
+/* Degrees by which a joint is past its anatomical limits now. */
+float over_limit(const Joint& j, Mat44Arg parent, Mat44Arg child) {
+    if (j.hinge) {
+        Vec3 axis = parent.Multiply3x3(j.axis);
+        Vec3 upper = parent.Multiply3x3(j.upper);
+        Vec3 lower = child.Multiply3x3(j.lower);
+        upper = (upper - axis * upper.Dot(axis)).NormalizedOr(upper);
+        lower = (lower - axis * lower.Dot(axis)).NormalizedOr(lower);
+        float flex = ATan2(upper.Cross(lower).Dot(axis), upper.Dot(lower));
+        return RadiansToDegrees(max(max(-flex, flex - j.swing), 0.0f));
+    }
+    Quat q = (rotation_of(parent) * j.frame1).Conjugated() * (rotation_of(child) * j.frame2);
+    float y, z, twist;
+    split(q, y, z, twist);
+    float over = max(std::abs(twist) - j.twist, 0.0f);
+    float share = cone_share(y, z, j.swing, j.side);
+    if (share > 1.0f) {
+        float half = Sqrt(y * y + z * z);
+        over = max(over, 2.0f * (ASin(min(half, 1.0f)) - ASin(min(half / share, 1.0f))));
+    }
+    return RadiansToDegrees(over);
+}
+
+/* Closest points of the segments p..q and r..s. */
+void closest(Vec3Arg p, Vec3Arg q, Vec3Arg r, Vec3Arg s, Vec3& on_a, Vec3& on_b) {
+    Vec3 u = q - p, v = s - r, w = p - r;
+    float a = u.LengthSq(), e = v.LengthSq(), f = v.Dot(w);
+    float t = 0.0f, k = 0.0f;       /* how far along u and along v */
+    if (a > 1.0e-10f) {
+        float c = u.Dot(w), b = u.Dot(v), denom = a * e - b * b;
+        t = denom > 1.0e-10f ? Clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+        k = e > 1.0e-10f ? (b * t + f) / e : 0.0f;
+        if (k < 0.0f || k > 1.0f || e <= 1.0e-10f) {
+            k = Clamp(k, 0.0f, 1.0f);
+            t = Clamp((b * k - c) / a, 0.0f, 1.0f);
+        }
+    } else if (e > 1.0e-10f) {
+        k = Clamp(f / e, 0.0f, 1.0f);
+    }
+    on_a = p + u * t;
+    on_b = r + v * k;
+}
+
+/* Parts joined to each other never collide. */
+bool joined(int i, int j) {
+    return kBoneParent[i] == j || kBoneParent[j] == i;
+}
+
+/* How deep two parts of one corpse are in each other, m, and where: `from_b`
+   points out of the second into the first. */
+float overlap(const Doll& d, int i, int j, Vec3& from_b) {
+    Vec3 a[2], b[2];
+    float radius[2], deepest = -1.0f;
+    int parts[2] = { i, j };
+    Mat44 m[2] = { body_matrix(d.body[i]), body_matrix(d.body[j]) };
+    int count[2] = { 1, 1 };
+    for (int k = 0; k < 2; k++)
+        count[k] = parts[k] == kTorso && d.shoulders ? 2 : 1;
+    for (int x = 0; x < count[0]; x++) {
+        for (int y = 0; y < count[1]; y++) {
+            int pick[2] = { x, y };
+            for (int k = 0; k < 2; k++) {
+                bool shoulders = pick[k] == 1;
+                a[k] = m[k] * (shoulders ? d.shoulder_a : d.axis_a[parts[k]]);
+                b[k] = m[k] * (shoulders ? d.shoulder_b : d.axis_b[parts[k]]);
+                radius[k] = shoulders ? kShoulderRadius : kRadius[parts[k]];
+            }
+            Vec3 on_a, on_b;
+            closest(a[0], b[0], a[1], b[1], on_a, on_b);
+            float depth = radius[0] + radius[1] - (on_a - on_b).Length();
+            if (depth > deepest) {
+                deepest = depth;
+                from_b = on_a - on_b;
+            }
+        }
+    }
+    return deepest;
+}
+
+/* The joint of a trunk, neck, shoulder, hip, wrist or ankle: `middle` and
+   `toward` are the parent's side of it, `along` and `roll` the child's, all in
+   the world. A pose outside the anatomical limits gets them wide enough. */
+TwoBodyConstraintSettings* swing_twist(Vec3Arg pivot, Vec3Arg middle, Vec3Arg toward, Vec3Arg along, Vec3Arg roll,
+    Joint& j, float friction) {
+    float y, z, twist;
+    split(basis(middle, toward).Conjugated() * basis(along, roll), y, z, twist);
+    j.wide_swing = j.swing;
+    j.wide_side = j.side;
+    float share = cone_share(y, z, j.swing, j.side) * 1.02f;
+    if (share > 1.0f) {
+        j.wide_swing = min(2.0f * ASin(min(Sin(0.5f * j.swing) * share, 1.0f)), kWidest);
+        j.wide_side = min(2.0f * ASin(min(Sin(0.5f * j.side) * share, 1.0f)), kWidest);
+    }
+    j.wide_twist = min(max(std::abs(twist) + kPast, j.twist), JPH_PI);
+
+    SwingTwistConstraintSettings* c = new SwingTwistConstraintSettings();
+    c->mPosition1 = c->mPosition2 = RVec3(pivot);
+    c->mTwistAxis1 = middle;
+    c->mPlaneAxis1 = toward;
+    c->mTwistAxis2 = along;
+    c->mPlaneAxis2 = roll;
+    c->mPlaneHalfConeAngle = j.wide_swing;
+    c->mNormalHalfConeAngle = j.wide_side;
+    c->mTwistMinAngle = -j.wide_twist;
+    c->mTwistMaxAngle = j.wide_twist;
+    c->mMaxFrictionTorque = friction;
+    return c;
+}
+
+/* Knee or elbow: `lower` turns away from `upper` about one axis, `bone_axis`
+   unless the limb is bent enough to show its own. */
+TwoBodyConstraintSettings* hinge(Vec3Arg pivot, Vec3Arg upper, Vec3Arg lower, Vec3Arg bone_axis, const Bend& bend,
+    Joint& j, float friction, Vec3& axis_out) {
     Vec3 current = upper.Cross(lower);
-    Vec3 anatomic = upper.Cross(bend).NormalizedOr(upper.GetNormalizedPerpendicular());
-    Vec3 axis = anatomic;
-    float flex;
-    /* A visibly bent limb shows its own hinge; a straight one does not. */
-    if (current.Length() > 0.26f && current.Dot(anatomic) > 0.0f)
-        axis = current.Normalized();
+    Vec3 axis = bone_axis;
+    if (current.Length() > 0.26f && current.Normalized().Dot(bone_axis) > bend.agrees)
+        axis = current;
+    axis = (axis - upper * upper.Dot(axis)).NormalizedOr(upper.GetNormalizedPerpendicular());
     Vec3 d = (upper - axis * upper.Dot(axis)).NormalizedOr(upper);
-    Vec3 s = (lower - axis * lower.Dot(axis)).NormalizedOr(lower);
-    flex = ATan2(d.Cross(s).Dot(axis), d.Dot(s));
-    j->mPoint1 = j->mPoint2 = RVec3(pivot);
-    j->mHingeAxis1 = j->mHingeAxis2 = axis;
-    j->mNormalAxis1 = j->mNormalAxis2 = d;
-    j->mLimitsMin = Clamp(-flex, -JPH_PI, 0.0f);
-    j->mLimitsMax = Clamp(DegreesToRadians(max_deg) - flex, 0.0f, JPH_PI);
-    j->mMaxFrictionTorque = friction;
+    Vec3 s = (lower - axis * lower.Dot(axis)).NormalizedOr(d);
+    float flex = ATan2(d.Cross(s).Dot(axis), d.Dot(s));
+    j.lo = max(min(flex - kPast, 0.0f), -JPH_PI);
+    j.hi = min(max(flex + kPast, j.swing), JPH_PI);
+
+    HingeConstraintSettings* c = new HingeConstraintSettings();
+    c->mPoint1 = c->mPoint2 = RVec3(pivot);
+    c->mHingeAxis1 = c->mHingeAxis2 = axis;
+    c->mNormalAxis1 = d;
+    c->mNormalAxis2 = s;
+    c->mLimitsMin = j.lo;
+    c->mLimitsMax = j.hi;
+    c->mMaxFrictionTorque = friction;
     axis_out = axis;
-    return j;
+    return c;
 }
 
 /* Bone world matrices of the frozen pose under the given model placement. */
@@ -631,21 +813,9 @@ bool over_floor(const Doll& d, Vec3Arg at) {
 
 /* The distance between the segments p..q and r..s. */
 float apart(Vec3Arg p, Vec3Arg q, Vec3Arg r, Vec3Arg s) {
-    Vec3 u = q - p, v = s - r, w = p - r;
-    float a = u.LengthSq(), e = v.LengthSq(), f = v.Dot(w);
-    float t = 0.0f, k = 0.0f;       /* how far along u and along v */
-    if (a > 1.0e-10f) {
-        float c = u.Dot(w), b = u.Dot(v), denom = a * e - b * b;
-        t = denom > 1.0e-10f ? Clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
-        k = e > 1.0e-10f ? (b * t + f) / e : 0.0f;
-        if (k < 0.0f || k > 1.0f || e <= 1.0e-10f) {
-            k = Clamp(k, 0.0f, 1.0f);
-            t = Clamp((b * k - c) / a, 0.0f, 1.0f);
-        }
-    } else if (e > 1.0e-10f) {
-        k = Clamp(f / e, 0.0f, 1.0f);
-    }
-    return (w + u * t - v * k).Length();
+    Vec3 on_a, on_b;
+    closest(p, q, r, s, on_a, on_b);
+    return (on_a - on_b).Length();
 }
 
 /* How deep a corpse is inside a man, m; 0 or less when they are apart. */
@@ -1194,6 +1364,9 @@ bool build(Doll& d, const float placement[12]) {
     Vec3 forward = right.Cross(pelvis_up).NormalizedOr(top.GetAxisZ());
     Vec3 chest_right = (origin[kUpArmR] - origin[kUpArmL]).NormalizedOr(right);
     Vec3 chest_forward = chest_right.Cross(torso_up).NormalizedOr(forward);
+    Mat44 hips_frame = frame_of(right, pelvis_up);
+    Mat44 chest_frame = frame_of(chest_right, torso_up);
+    d.shoulders = d.skel.part[kUpArmR] >= 0 && d.skel.part[kUpArmL] >= 0 && d.skel.part[kTorso] >= 0;
 
     Ref<Skeleton> skeleton = new Skeleton();
     Ref<RagdollSettings> settings = new RagdollSettings();
@@ -1227,6 +1400,10 @@ bool build(Doll& d, const float placement[12]) {
         part.SetShape(capsule(a, b, kRadius[i], inverse));
         d.axis_a[i] = inverse * a;
         d.axis_b[i] = inverse * b;
+        if (i == kTorso && d.shoulders) {
+            d.shoulder_a = inverse * (origin[kUpArmL] + chest_right * kShoulderInset);
+            d.shoulder_b = inverse * (origin[kUpArmR] - chest_right * kShoulderInset);
+        }
         part.mPosition = RVec3(origin[i]);
         part.mRotation = q;
         part.mMotionType = EMotionType::Dynamic;
@@ -1252,38 +1429,46 @@ bool build(Doll& d, const float placement[12]) {
         Vec3 pivot = origin[i];
         j.anchor = parent_inverse * pivot;
 
-        switch (i) {
-        case kLoArmR: case kLoArmL: case kLoLegR: case kLoLegL: {
+        float friction = i == kTorso || i == kUpArmR || i == kUpArmL ? 6.0f
+            : i == kLoLegR || i == kLoLegL ? 1.5f : 3.0f;
+        if (i == kLoArmR || i == kLoArmL || i == kLoLegR || i == kLoLegL) {
+            const Bend& bend = i == kLoLegR || i == kLoLegL ? kKnee : i == kLoArmR ? kElbowR : kElbowL;
+            j.swing = DegreesToRadians(bend.most);
             Vec3 upper = (origin[i] - origin[parent]).NormalizedOr(now);
-            bool knee = i == kLoLegR || i == kLoLegL;
+            Vec3 bone_axis = rotation_of(world[d.skel.part[parent]])
+                * Vec3(bend.axis[0], bend.axis[1], bend.axis[2]).Normalized();
             Vec3 axis;
-            part.mToParent = hinge(pivot, upper, now, knee ? -forward : chest_forward, knee ? 125.0f : 135.0f,
-                knee ? 1.5f : 3.0f, axis);
+            part.mToParent = hinge(pivot, upper, now, bone_axis, bend, j, friction, axis);
             j.hinge = 1;
             j.axis = parent_inverse.Multiply3x3(axis);
             j.upper = parent_inverse.Multiply3x3(upper);
             j.lower = inverse.Multiply3x3(now);
-            break;
+            continue;
         }
-        case kUpLegR: case kUpLegL:
-            part.mToParent = swing_twist(pivot, (forward * 0.5f - pelvis_up).Normalized(), now, 55.0f, 10.0f);
-            break;
-        case kUpArmR: case kUpArmL: {
+        const Anatomy& a_ = kAnatomy[i];
+        Mat44 above = i == kTorso || i == kUpLegR || i == kUpLegL ? hips_frame : chest_frame;
+        if (i == kHandR || i == kHandL || i == kFootR || i == kFootL)
+            above = Mat44::sRotation(rotation_of(world[d.skel.part[parent]]));
+        Vec3 middle = above.Multiply3x3(Vec3(a_.middle[0], a_.middle[1], a_.middle[2])).Normalized();
+        Vec3 toward = above.Multiply3x3(Vec3(a_.toward[0], a_.toward[1], a_.toward[2]));
+        toward = (toward - middle * toward.Dot(middle)).NormalizedOr(middle.GetNormalizedPerpendicular());
+        Vec3 along = q * Vec3(a_.along[0], a_.along[1], a_.along[2]);
+        if (along.IsNearZero())
+            along = i == kTorso ? torso_up : now;
+        along = along.Normalized();
+        Vec3 roll = q * Vec3(a_.roll[0], a_.roll[1], a_.roll[2]);
+        roll = (roll - along * roll.Dot(along)).NormalizedOr(along.GetNormalizedPerpendicular());
+        j.frame1 = rotation_of(parent_body).Conjugated() * basis(middle, toward);
+        j.frame2 = q.Conjugated() * basis(along, roll);
+        j.swing = DegreesToRadians(a_.swing);
+        j.side = DegreesToRadians(a_.side);
+        j.twist = DegreesToRadians(a_.twist);
+        part.mToParent = swing_twist(pivot, middle, toward, along, roll, j, friction);
+        if (i == kUpArmR || i == kUpArmL) {
+            /* Where a tossed arm swings around, not a limit. */
             Vec3 out = i == kUpArmR ? chest_right : -chest_right;
-            Vec3 neutral = (out * 0.5f - torso_up + chest_forward * 0.3f).Normalized();
-            part.mToParent = swing_twist(pivot, neutral, now, 90.0f, 30.0f, 6.0f);
-            d.arm_rest[i == kUpArmL] = parent_inverse.Multiply3x3(neutral);
-            break;
-        }
-        case kTorso:
-            part.mToParent = swing_twist(pivot, pelvis_up, (origin[kHead] - origin[kTorso]).NormalizedOr(pelvis_up), 20.0f, 10.0f, 6.0f);
-            break;
-        case kHead:
-            part.mToParent = swing_twist(pivot, now, now, 25.0f, 40.0f);
-            break;
-        default: /* hands and feet */
-            part.mToParent = swing_twist(pivot, now, now, i == kHandR || i == kHandL ? 40.0f : 20.0f, 10.0f);
-            break;
+            d.arm_rest[i == kUpArmL] = parent_inverse.Multiply3x3(
+                (out * 0.5f - torso_up + chest_forward * 0.3f).Normalized());
         }
     }
     /* Stabilize() raises the inertia of parent parts, which keeps the joints together. It also evens
@@ -1382,11 +1567,27 @@ void measure(const Doll& d, RagdollState& s) {
         Mat44 body = body_matrix(d.body[i]);
         s.max_speed = max(s.max_speed, bi.GetLinearVelocity(d.body[i]).Length());
         s.lowest = min(s.lowest, float(bi.GetCenterOfMassPosition(d.body[i]).GetY()) - d.floor_y);
+        for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
+            if (d.body[k].IsInvalid() || joined(i, k))
+                continue;
+            Vec3 from;
+            float depth = overlap(d, i, k, from);
+            if (depth > s.depth) {
+                s.depth = depth;
+                s.deep[0] = i;
+                s.deep[1] = k;
+            }
+        }
         const Joint& j = d.joint[i];
         if (j.parent < 0)
             continue;
         Mat44 parent = body_matrix(d.body[j.parent]);
         s.max_gap = max(s.max_gap, (parent * j.anchor - body.GetTranslation()).Length());
+        float over = over_limit(j, parent, body);
+        if (over > s.over_limit) {
+            s.over_limit = over;
+            s.over_part = i;
+        }
         if (!j.hinge)
             continue;
         Vec3 axis = parent.Multiply3x3(j.axis);

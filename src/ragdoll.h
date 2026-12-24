@@ -57,6 +57,10 @@ struct RagdollState {
     float min_flex;   /* knees and elbows, degrees; negative bends backwards */
     float max_flex;
     float max_speed;
+    float over_limit; /* most a joint is past what a human body allows, degrees */
+    int over_part;    /* the part hanging on that joint */
+    float depth;      /* deepest one part of the body is inside another, m */
+    int deep[2];
     float lowest;     /* lowest part centre above the floor */
     float pelvis[3];
     float identity_mm;   /* error of the untouched pose at build time */
