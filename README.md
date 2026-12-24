@@ -110,13 +110,6 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 `Install.cmd` installs your build and backs up a graphics wrapper. `Delete.cmd`
 removes the build and restores the wrapper.
 
-To publish a release, set the version in `src/version.h`, commit and push a
-matching tag. GitHub builds the zip and attaches it to the release.
-
-```bat
-git tag v1.0.0
-git push origin v1.0.0
-```
 
 ## Licence and credits
 
