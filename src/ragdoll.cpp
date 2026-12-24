@@ -210,6 +210,7 @@ constexpr float kShoulderInset = 0.06f;
    radians; no cone is wider than the second. */
 constexpr float kPast = 0.052f;
 constexpr float kWidest = 3.107f;
+constexpr float kEase = 0.5f;     /* seconds in which such a limit closes to normal */
 
 class BroadMap final : public BroadPhaseLayerInterface {
 public:
@@ -338,6 +339,8 @@ struct Doll {
     Vec3 axis_a[RAGDOLL_PARTS];    /* capsule ends in the body frame */
     Vec3 axis_b[RAGDOLL_PARTS];
     Joint joint[RAGDOLL_PARTS];
+    TwoBodyConstraint* constraint[RAGDOLL_PARTS];  /* owned by the ragdoll */
+    float ease = 0.0f;             /* seconds the limits still take to close */
     Vec3 shoulder_a, shoulder_b;   /* the shoulders' capsule in the torso body frame */
     bool shoulders = false;
     Vec3 arm_rest[2];              /* torso body frame: the middle of each shoulder's reach */
@@ -717,6 +720,25 @@ TwoBodyConstraintSettings* hinge(Vec3Arg pivot, Vec3Arg upper, Vec3Arg lower, Ve
     c->mMaxFrictionTorque = friction;
     axis_out = axis;
     return c;
+}
+
+/* The limits of the joints with `left` of the way to normal still to go. */
+void set_limits(Doll& d, float left) {
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
+        const Joint& j = d.joint[i];
+        if (!d.constraint[i])
+            continue;
+        if (j.hinge) {
+            static_cast<HingeConstraint*>(d.constraint[i])->SetLimits(j.lo * left, j.swing + (j.hi - j.swing) * left);
+            continue;
+        }
+        SwingTwistConstraint* c = static_cast<SwingTwistConstraint*>(d.constraint[i]);
+        float twist = j.twist + (j.wide_twist - j.twist) * left;
+        c->SetPlaneHalfConeAngle(j.swing + (j.wide_swing - j.swing) * left);
+        c->SetNormalHalfConeAngle(j.side + (j.wide_side - j.side) * left);
+        c->SetTwistMinAngle(-twist);
+        c->SetTwistMaxAngle(twist);
+    }
 }
 
 /* Bone world matrices of the frozen pose under the given model placement. */
@@ -1499,8 +1521,17 @@ bool build(Doll& d, const float placement[12]) {
     if (d.ragdoll == nullptr)
         return false;
     d.ragdoll->AddToPhysicsSystem(EActivation::Activate);
-    for (int i = 0; i < RAGDOLL_PARTS; i++)
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
         d.body[i] = joint_of[i] >= 0 ? d.ragdoll->GetBodyID(joint_of[i]) : BodyID();
+        d.constraint[i] = nullptr;
+    }
+    for (size_t c = 0; c < d.ragdoll->GetConstraintCount(); c++) {
+        TwoBodyConstraint* constraint = d.ragdoll->GetConstraint(int(c));
+        for (int i = 0; i < RAGDOLL_PARTS; i++)
+            if (!d.body[i].IsInvalid() && constraint->GetBody2()->GetID() == d.body[i])
+                d.constraint[i] = constraint;
+    }
+    d.ease = kEase;
     for (int n = 0; n < d.skel.count; n++)
         d.part_of_node[n] = -1;
     for (int k = 0; k < count; k++)
@@ -2050,6 +2081,10 @@ extern "C" void ragdoll_advance(float seconds) {
             if (!d.live || !d.built)
                 continue;
             d.age += kStep;
+            if (d.ease > 0.0f) {
+                d.ease -= kStep;
+                set_limits(d, max(d.ease, 0.0f) / kEase);
+            }
             if (d.loose > 0.0f && (d.loose -= kStep) <= 0.0f)
                 arms_solid(d, true);
             if (d.age < d.next_log || d.next_log > 6.0f)
