@@ -1,0 +1,47 @@
+MaxRagdolls {version}
+Ragdoll physics for Max Payne (2001), Steam version 1.05.
+
+
+INSTALL
+
+1. Close the game.
+2. Open the game folder, the one with maxpayne.exe. In Steam: right-click
+   Max Payne > Manage > Browse local files.
+3. IS THERE A d3d8.dll ALREADY? Rename it to d3d8.MaxRagdolls-backup.dll
+   before going on. It is usually dgVoodoo or DXVK; MaxRagdolls keeps the game
+   drawing through it. Do not overwrite it.
+4. Copy d3d8.dll from this archive into the game folder.
+
+That is all. Start the game.
+
+
+SETTINGS
+
+MaxRagdolls.ini appears next to maxpayne.exe the first time you play. Open it
+in Notepad; every setting is explained inside. Restart the game to apply
+changes. Delete the file to get the defaults back.
+
+
+UPDATE
+
+Replace d3d8.dll with the new one. Your MaxRagdolls.ini stays. To get new
+default settings, delete it.
+
+If d3d8.dll in the game folder is already MaxRagdolls, do not rename it to
+d3d8.MaxRagdolls-backup.dll: just replace it.
+
+
+UNINSTALL
+
+Delete d3d8.dll. If there is a d3d8.MaxRagdolls-backup.dll, rename it back to
+d3d8.dll. MaxRagdolls.ini can be deleted too.
+
+
+IF SOMETHING GOES WRONG
+
+Set Enabled=1 under [Log] in MaxRagdolls.ini, play until it happens again and
+send MaxRagdolls.log with a description. If there is no MaxRagdolls.ini after
+you have started the game, the d3d8.dll is not being loaded: check that it
+lies next to maxpayne.exe.
+
+Licences: MaxRagdolls-licenses.txt.

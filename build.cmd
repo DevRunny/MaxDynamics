@@ -1,0 +1,68 @@
+@echo off
+rem Jolt is compiled once into build\jolt.lib. "build.cmd all" compiles it again.
+setlocal
+rem Any Visual Studio or Build Tools with the C++ compiler will do.
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "VS="
+if exist "%VSWHERE%" for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+if not defined VS (
+    echo Visual Studio with the C++ x86 compiler was not found.
+    exit /b 1
+)
+call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x86
+if errorlevel 1 exit /b 1
+cd /d "%~dp0"
+if not exist build mkdir build
+set CLFLAGS=/nologo /O2 /MT /W3 /wd4100 /wd4189 /wd4706 /EHsc /std:c++17 /arch:SSE2 /DWIN32 /DNDEBUG /DNOMINMAX /utf-8
+set INCLUDES=/I src /I third_party\minhook\include /I third_party\minhook\src /I third_party\JoltPhysics
+
+if /i "%~1"=="all" if exist build\jolt.lib del build\jolt.lib
+if exist build\jolt.lib goto :mod
+if exist build\jolt rmdir /s /q build\jolt
+mkdir build\jolt
+if exist build\jolt.rsp del build\jolt.rsp
+for /r third_party\JoltPhysics\Jolt %%f in (*.cpp) do (
+    echo %%f | findstr /i /c:"\Hair\" /c:"\Shaders\" >nul
+    if errorlevel 1 echo "%%f">> build\jolt.rsp
+)
+cl %CLFLAGS% /MP %INCLUDES% /c @build\jolt.rsp /Fo:build\jolt\
+if errorlevel 1 exit /b 1
+lib /nologo /OUT:build\jolt.lib build\jolt\*.obj
+if errorlevel 1 exit /b 1
+
+:mod
+if exist build\mod rmdir /s /q build\mod
+mkdir build\mod
+cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c /Fo:build\mod\
+if errorlevel 1 exit /b 1
+cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp /Fo:build\mod\ragdoll.obj
+if errorlevel 1 exit /b 1
+cl %CLFLAGS% %INCLUDES% /c third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde32.c /Fo:build\mod\
+if errorlevel 1 exit /b 1
+rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
+if errorlevel 1 exit /b 1
+link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
+if errorlevel 1 exit /b 1
+cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\policy.obj build\mod\config.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
+if errorlevel 1 exit /b 1
+build\ragdoll_test.exe
+if errorlevel 1 exit /b 1
+rem The game has no frame rate limit of its own here: the same scenes at 144.
+build\ragdoll_test.exe 144
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:build\proxy_test.exe /link user32.lib
+if errorlevel 1 exit /b 1
+if exist d3d8.lib del d3d8.lib
+if exist d3d8.exp del d3d8.exp
+set "TESTDIR=%TEMP%\maxragdolls-proxy-test"
+if exist "%TESTDIR%" rmdir /s /q "%TESTDIR%"
+mkdir "%TESTDIR%"
+copy /y d3d8.dll "%TESTDIR%\d3d8.dll" >nul
+copy /y build\proxy_test.exe "%TESTDIR%\proxy_test.exe" >nul
+pushd "%TESTDIR%"
+proxy_test.exe
+set "RC=%ERRORLEVEL%"
+popd
+if not "%RC%"=="0" exit /b %RC%
+echo build ok
+exit /b 0

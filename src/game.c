@@ -1,0 +1,1919 @@
+/* Hooks for maxpayne.exe 1.05 (Steam) and its e2mfc.dll.
+   Exe addresses are RVAs from base 0x400000, checked against the game's code.
+
+   How the game draws a character: it asks the character for its model, sets
+   the model root's local matrix to the character's place in the level, calls
+   addTo to hang it into a draw list, renders, removes it and resets the root
+   to identity. So a character is only "somewhere" between addTo and remove.
+   The ragdoll pose is written right after addTo; the engine then builds world
+   matrices and the skin palette from it on its own.
+
+   Every room has coordinates of its own, and the renderer hands each model
+   over in those of the room the camera stands in. Everything this file gives
+   to the physics is in one system for the whole level (rooms.h), and what
+   goes back to the game is converted again. */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include "game.h"
+#include "policy.h"
+#include "portal.h"
+#include "rooms.h"
+#include "park.h"
+#include "ragdoll.h"
+#include "config.h"
+#include "stats.h"
+#include "version.h"
+#include "MinHook.h"
+
+enum {
+    kDieRva = 0x002963F0,         /* X_Character: dies, whatever the reason */
+    kCameraRva = 0x00104130,
+    kCameraVtableRva = 0x003D00DC,
+    kExplosionRva = 0x00308040,   /* X_Projectile explosion handler */
+    kTimeVtableRva = 0x003D142C,  /* X_TimeUpdate */
+    kModelVtableRva = 0x003D1074, /* KF2::KF_VertexAnimationLODs */
+    kBulletRva = 0x00295EB0,      /* X_Character: a bullet hit a named bone */
+    kFlightRva = 0x00307070,      /* X_Projectile: one frame of flight */
+    kBoneRva = 0x00293BC0,        /* X_Character: where a named bone is */
+    kSetPlaceRva = 0x00242ED0,    /* placed object: room, position, rotation */
+    kRefreshRva = 0x002461C0,     /* placed object: list it in the rooms it touches */
+    kSettleRva = 0x002972A0,      /* X_Character: a corpse at rest (1) or alive (0) */
+    kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
+    kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
+    kJpegRva = 0x000256ED,        /* in rlmfc.dll: what it makes of the processor's answer */
+    kViewRva = 0x00279E80         /* renderer: collect the rooms in sight */
+};
+
+static const unsigned char kDieSig[] = {
+    0x83, 0xEC, 0x14, 0x56, 0x8B, 0xF1, 0xE8, 0x35, 0xE0, 0xFF, 0xFF, 0x8B, 0xC8
+};
+static const unsigned char kExplosionSig[] = {
+    0x83, 0xEC, 0x24, 0x55, 0x8B, 0xE9, 0x56, 0x8D, 0x75, 0x3D, 0x57, 0x8B, 0xCE
+};
+static const unsigned char kCameraSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xE7, 0xB4, 0x79, 0x00
+};
+static const unsigned char kBulletSig[] = {
+    0x83, 0xEC, 0x0C, 0x53, 0x55, 0x56, 0x57, 0x8B, 0xF9, 0x89, 0x7C, 0x24, 0x18, 0xC7, 0x44, 0x24
+};
+
+static const unsigned char kFlightSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x62, 0x01, 0x7C, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+
+static const unsigned char kBoneSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x52, 0x77, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+
+static const unsigned char kSetPlaceSig[] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53, 0x89, 0x4D, 0xF8, 0x56, 0x83, 0xC1, 0x30
+};
+static const unsigned char kViewSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x33, 0x69, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kSettleSig[] = {
+    0x8A, 0x44, 0x24, 0x04, 0x53, 0x56, 0x8B, 0xF1, 0x33, 0xDB, 0x3A, 0xC3, 0x88, 0x86, 0x24, 0x02, 0x00, 0x00
+};
+static const unsigned char kPlaySig[] = {
+    0x51, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x10, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0xCD, 0x33, 0xFF, 0xE8
+};
+static const unsigned char kRefreshSig[] = {
+    0x6A, 0xFF, 0x68, 0x42, 0x3A, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+
+/* Character: health float at +0x2B3, weapon id at +0x2A9, skeleton through
+   +0x53C -> +0x111 -> LOD 0 -> +0x111 -> [0].
+   P_BaseObject: first child +0x8, name +0x1C, local 3x4 +0x2C, world +0x5C,
+   next sibling +0xEC, parent +0xF4. */
+enum {
+    kHealthOff = 0x2B3,
+    kWeaponOff = 0x2A9,   /* both live in the properties block at +0x22E */
+    kDeadOff = 0x235,     /* the byte the game sets when he dies */
+    kPlacedOff = 0x1E,    /* the placed object inside him */
+    kPlaceOff = 0x4E,     /* its rotation and position, 12 floats */
+    kRoomOff = 0x7E,      /* and its room */
+    kIdOff = 0x198,       /* the number projectiles know their shooter by */
+    kAnimsOff = 0x3A0,    /* what plays his animations */
+    kChoiceStarts = 0x09, /* an animation chosen for him: it is to be started, */
+    kChoiceNumber = 0x0A, /* its number, */
+    kChoiceSpeaks = 0x1C, /* and its messages, sounds among them, start as well */
+    kShotPosOff = 0x91,   /* projectile: place in the level */
+    kShotRoomOff = 0x9D,  /* and its room */
+    kShotOwnerOff = 0x1FD,
+    kShotTypeOff = 0x1F1, /* projectile: the database entry it was made from */
+    kTypeHarmsOff = 0x74, /* and in that entry: DamagesCharacter */
+    kShotWayOff = 0x20E,  /* projectile: velocity, in its room */
+    kSkelOff = 0x53C,
+    kListOff = 0x111,
+    kChild = 0x08,
+    kName = 0x1C,
+    kLocal = 0x2C,
+    kWorld = 0x5C,
+    kNext = 0xEC,
+    kParent = 0xF4,
+    kCamActorDelta = 0x17C,
+    kCamPaths = 0x64E,    /* player camera: what plays camera paths */
+    kPathNow = 0x13F,     /* there: the path being played */
+    kPathObject = 0x143,  /* the object it goes along with */
+    kPathTarget = 0x147,  /* or the player as the camera sees him */
+    kPathParented = 0x14B,
+    kPathOnPlayer = 0x14C,
+    kCameraMatrix = 0x30,
+    kViewRoom = 0x60,     /* the renderer is a placed camera: its room */
+    kViewScene = 0x5B4    /* and the list it draws */
+};
+
+/* Room: level +0x4, exits +0x10..+0x14, bounds +0x38 and +0x44. Level: rooms
+   +0x8..+0xC. Exit: normal +0x18, the turn and shift into the next room +0x24,
+   its description +0x80 with the number of that room, corners +0x8C..+0x90. */
+enum {
+    kRoomLevel = 0x04,
+    kRoomExits = 0x10,
+    kRoomBounds = 0x38,
+    kLevelRooms = 0x08,
+    kExitNormal = 0x18,
+    kExitMatrix = 0x24,
+    kExitTarget = 0x80,
+    kExitCorners = 0x8C,
+    kTargetRoom = 0x184
+};
+
+typedef void (__fastcall *AddToFn)(void* object, void* edx, void* container);
+typedef void (__fastcall *ThisFn)(void* object, void* edx);
+
+static unsigned char* g_base;
+static void* g_camera;
+static void* g_player;
+static void* g_camera_orig;
+typedef void (__fastcall *ExplodeFn)(void* projectile, void* edx, void* message);
+static ExplodeFn g_explode;
+typedef int (__fastcall *BulletFn)(void* character, void* edx, float damage, int type, void* shooter, void* bone);
+static BulletFn g_bullet;
+typedef int (__fastcall *FlightFn)(void* projectile, void* edx, void* time);
+static FlightFn g_flight;
+typedef void (__fastcall *BoneFn)(void* character, void* edx, const char* name, float* out, int flag);
+static BoneFn g_bone;
+typedef void (__fastcall *DieFn)(void* character, void* edx);
+static DieFn g_die;
+static AddToFn g_add_to;
+static ThisFn g_invalidate;
+static ThisFn g_calc_world;
+typedef void (__fastcall *SetPlaceFn)(void* placed, void* edx, void* room, const float* at, const float* axes);
+static SetPlaceFn g_set_place;
+static ThisFn g_refresh;
+typedef void (__fastcall *SettleFn)(void* character, void* edx, int still);
+static SettleFn g_settle;
+typedef void (__fastcall *PlayFn)(void* anims, void* edx, void* lower, void* upper, int keep, int turn);
+static PlayFn g_play;
+typedef void* (__fastcall *ViewFn)(void* view, void* edx);
+static ViewFn g_view_begin;
+static void* g_view;
+/* From the coordinates the frame is drawn in into the common ones. */
+static float g_draw[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+static HANDLE g_log = INVALID_HANDLE_VALUE;
+static LARGE_INTEGER g_qpc_freq;
+static LONGLONG g_qpc_prev;
+static int g_hooks;
+
+/* Last level placement of every character model the renderer has drawn. */
+enum { kPlaces = 128 };
+static struct Place {
+    const void* top;
+    float m[12];
+    DWORD tick;
+} g_place[kPlaces];
+
+/* The dead the mod has moved, or may: where it left each of them, and where
+   the game wanted him. */
+enum { kBodies = 128 };
+static struct Body {
+    void* character;
+    unsigned char* room;        /* where the mod left him */
+    float place[12];            /* in that room's coordinates */
+    float left[3];              /* the same in the common ones */
+    float found[3];             /* and where that move found him */
+    unsigned char* game_room;   /* NULL until the game has moved him */
+    float game_place[12];
+    int settled;                /* the mod has told the game that he is a corpse */
+    DWORD since;                /* when the mod got him */
+    int updates;                /* and how often the game has animated him since */
+    float at[3];                /* his pelvis */
+    float ground;               /* and the floor under it */
+    int watched;                /* a camera goes along with him, */
+    float eye[3], eye_speed[3]; /* and this is where it takes him to be */
+} g_body[kBodies];
+static int g_next_body;
+
+static const float kStands = 0.97f;     /* a character's own place is this far above his feet */
+static const float kEyeTime = 0.2f;     /* seconds a camera is behind the body it watches */
+static float g_world_dt;                /* the last frame, in the time of the world */
+
+/* Which of the models drawn are men, and the bones that say where one stands. */
+enum { kModels = 256 };
+static struct Model {
+    const void* top;
+    unsigned char* skel;        /* NULL: not a man */
+    unsigned char* pelvis;
+    unsigned char* head;
+    unsigned char* knee[2];
+    DWORD tick;
+} g_model[kModels];
+
+void game_log(const char* fmt, ...) {
+    char line[1200];
+    char text[1000];
+    wchar_t path[MAX_PATH];
+    SYSTEMTIME st;
+    va_list ap;
+    DWORD wrote;
+    int n;
+    if (!config_log())
+        return;
+    if (g_log == INVALID_HANDLE_VALUE) {
+        DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH)
+            return;
+        if (wcsrchr(path, L'\\'))
+            *wcsrchr(path, L'\\') = 0;
+        if (wcslen(path) + 20 >= MAX_PATH)
+            return;
+        wcscat_s(path, MAX_PATH, L"\\MaxRagdolls.log");
+        g_log = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (g_log == INVALID_HANDLE_VALUE)
+            return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    GetLocalTime(&st);
+    n = snprintf(line, sizeof line, "%02u:%02u:%02u %s\r\n",
+        st.wHour, st.wMinute, st.wSecond, text);
+    if (n > 0)
+        WriteFile(g_log, line, (DWORD)n, &wrote, NULL);
+}
+
+/* ---- guarded memory ---------------------------------------------------- */
+
+static int rd(const void* p, void* out, size_t n) {
+    __try {
+        memcpy(out, p, n);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static int wr(void* p, const void* in, size_t n) {
+    __try {
+        memcpy(p, in, n);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static unsigned char* rd_ptr(const void* object, int off) {
+    unsigned v = 0;
+    if (!object || !rd((const unsigned char*)object + off, &v, 4) || v < 0x10000u || v >= 0xFFFF0000u)
+        return NULL;
+    return (unsigned char*)(ULONG_PTR)v;
+}
+
+static void read_text(const char* s, char* out, int cap) {
+    int i;
+    out[0] = 0;
+    if (!s)
+        return;
+    for (i = 0; i + 1 < cap; i++) {
+        char c = 0;
+        if (!rd(s + i, &c, 1) || c < 32 || c > 126)
+            break;
+        out[i] = c;
+        out[i + 1] = 0;
+    }
+}
+
+static void node_name(const void* node, char* out, int cap) {
+    read_text((const char*)rd_ptr(node, kName), out, cap);
+}
+
+void game_node_name(const void* node, char* out, int cap) {
+    node_name(node, out, cap);
+}
+
+static int matrix_ok(const float m[12]) {
+    int i;
+    for (i = 0; i < 12; i++)
+        if (!(m[i] > -1.0e5f && m[i] < 1.0e5f))
+            return 0;
+    for (i = 0; i < 9; i += 3) {
+        float l = m[i] * m[i] + m[i + 1] * m[i + 1] + m[i + 2] * m[i + 2];
+        if (l < 0.25f || l > 4.0f)
+            return 0;
+    }
+    return 1;
+}
+
+/* Class name check through the MSVC type information of the object. */
+static int is_a(const void* object, const char* want) {
+    unsigned char* vtable = rd_ptr(object, 0);
+    unsigned char* locator = vtable ? rd_ptr(vtable - 4, 0) : NULL;
+    unsigned char* hierarchy = rd_ptr(locator, 16);
+    unsigned char* bases = rd_ptr(hierarchy, 12);
+    size_t length = strlen(want) + 1;
+    int count = 0, i;
+    if (!bases || !rd(hierarchy + 8, &count, 4) || count < 1 || count > 16)
+        return 0;
+    for (i = 0; i < count; i++) {
+        unsigned char* type = rd_ptr(rd_ptr(bases, i * 4), 0);
+        char name[64];
+        if (type && rd(type + 8, name, length) && !memcmp(name, want, length))
+            return 1;
+    }
+    return 0;
+}
+
+static void class_name(const void* object, char* out, int cap) {
+    unsigned char* vtable = rd_ptr(object, 0);
+    unsigned char* type = rd_ptr(rd_ptr(vtable ? vtable - 4 : NULL, 0), 12);
+    int i;
+    out[0] = 0;
+    for (i = 0; type && i + 1 < cap; i++) {
+        char c = 0;
+        if (!rd(type + 8 + i, &c, 1) || !c)
+            break;
+        out[i] = c;
+        out[i + 1] = 0;
+    }
+}
+
+static int is_model(const void* object) {
+    unsigned char* vtable = rd_ptr(object, 0);
+    return g_base && vtable == g_base + kModelVtableRva;
+}
+
+/* ---- engine access ------------------------------------------------------ */
+
+void game_read_local(const void* node, float m[12]) {
+    if (!rd((const unsigned char*)node + kLocal, m, 48) || !matrix_ok(m)) {
+        static const float identity[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+        memcpy(m, identity, 48);
+    }
+}
+
+void game_write_local(void* node, const float m[12]) {
+    if (node && matrix_ok(m))
+        wr((unsigned char*)node + kLocal, m, 48);
+}
+
+void game_write_top(void* node, const float m[12]) {
+    float back[12], local[12];
+    rooms_invert(g_draw, back);
+    rooms_compose(back, m, local);
+    game_write_local(node, local);
+}
+
+void game_invalidate(void* node) {
+    if (!node || !g_invalidate)
+        return;
+    __try {
+        g_invalidate(node, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+int game_engine_world(void* node, float m[12]) {
+    if (!node || !g_calc_world)
+        return 0;
+    __try {
+        g_calc_world(node, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (!rd((const unsigned char*)node + kWorld, m, 48) || !matrix_ok(m))
+        return 0;
+    rooms_compose(g_draw, m, m);
+    return 1;
+}
+
+static int health_of(const void* character, float* hp) {
+    return character && rd((const unsigned char*)character + kHealthOff, hp, 4)
+        && *hp == *hp && *hp > -1.0e4f && *hp < 1.0e5f;
+}
+
+/* P_LODObject::getLODObject(0) is *(*(this+0x11C) + 4). */
+static unsigned char* skeleton_of(const void* character) {
+    unsigned char* a = rd_ptr(character, kSkelOff);
+    unsigned char* b = rd_ptr(a, kListOff);
+    unsigned char* table = rd_ptr(b, 0x11C);
+    unsigned char* lod = rd_ptr(table, 4);
+    unsigned char* list = rd_ptr(lod, kListOff);
+    unsigned char* skel = rd_ptr(list, 0);
+    char name[96];
+    node_name(skel, name, sizeof name);
+    return strstr(name, "skeleton") ? skel : NULL;
+}
+
+static unsigned char* model_of(unsigned char* node) {
+    int i;
+    for (i = 0; node && i < 16; i++) {
+        if (is_model(node))
+            return node;
+        node = rd_ptr(node, kParent);
+    }
+    return NULL;
+}
+
+int game_skeleton(void* character, struct GameSkeleton* out) {
+    static const int needed[] = { 0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 13 };
+    unsigned char* skel = skeleton_of(character);
+    struct { unsigned char* node; int parent; } stack[RAG_MAX_NODES];
+    int top = 0, i;
+    memset(out, 0, sizeof *out);
+    for (i = 0; i < RAGDOLL_PARTS; i++)
+        out->part[i] = -1;
+    out->neck = out->toe[0] = out->toe[1] = -1;
+    if (!skel)
+        return 0;
+    out->top = model_of(skel);
+    if (!out->top)
+        return 0;
+    stack[top].node = skel;
+    stack[top++].parent = -1;
+    while (top > 0 && out->count < RAG_MAX_NODES) {
+        unsigned char* node = stack[--top].node;
+        int parent = stack[top].parent;
+        int index = out->count++;
+        unsigned char* child = rd_ptr(node, kChild);
+        char name[32];
+        out->node[index] = node;
+        out->parent[index] = parent;
+        node_name(node, name, sizeof name);
+        for (i = 0; i < RAGDOLL_PARTS; i++)
+            if (out->part[i] < 0 && !_stricmp(name, kBoneName[i]))
+                out->part[i] = index;
+        if (!_stricmp(name, "Neck"))
+            out->neck = index;
+        if (!_stricmp(name, "Toe-R"))
+            out->toe[0] = index;
+        if (!_stricmp(name, "Toe-L"))
+            out->toe[1] = index;
+        while (child && top < RAG_MAX_NODES) {
+            stack[top].node = child;
+            stack[top++].parent = index;
+            child = rd_ptr(child, kNext);
+        }
+    }
+    for (i = 0; i < (int)(sizeof needed / sizeof needed[0]); i++) {
+        if (out->part[needed[i]] < 0) {
+            static void* reported;
+            if (reported != character)
+                game_log("skeleton %p has no %s", character, kBoneName[needed[i]]);
+            reported = character;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Scripts keep some characters at a tenth of a point of health, so health alone
+   does not tell; the game's own mark does. */
+static int marked_dead(const void* character) {
+    unsigned char dead = 0;
+    return rd((const unsigned char*)character + kDeadOff, &dead, 1) && dead;
+}
+
+int game_is_dead(const void* character) {
+    float hp;
+    return health_of(character, &hp) && (hp <= 0.0f || marked_dead(character));
+}
+
+int game_skeleton_alive(void* character, const struct GameSkeleton* skel) {
+    char name[32];
+    if (!game_is_dead(character))
+        return 0;
+    if (skeleton_of(character) != (unsigned char*)skel->node[0])
+        return 0;
+    if (model_of((unsigned char*)skel->node[0]) != (unsigned char*)skel->top)
+        return 0;
+    node_name(skel->node[skel->part[0]], name, sizeof name);
+    return !_stricmp(name, "Pelvis");
+}
+
+int game_placement(const void* top, float out[12]) {
+    int i;
+    for (i = 0; i < kPlaces; i++) {
+        if (g_place[i].top == top) {
+            memcpy(out, g_place[i].m, 48);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- level geometry ------------------------------------------------------ */
+
+/* Virtual slots shared by the DX8, DX11 and reference buffer classes. */
+enum { kSlotGetPosition = 28, kSlotGetVertexIndex = 12 };
+
+typedef int (__fastcall *MeshCountFn)(void* object, void* edx);
+typedef void* (__fastcall *MeshFn)(void* object, void* edx, int index);
+typedef void (__fastcall *PositionFn)(void* buffer, void* edx, float* out, int vertex);
+typedef int (__fastcall *IndexFn)(void* buffer, void* edx, int triangle, int corner);
+
+static MeshCountFn g_mesh_count;
+static MeshFn g_mesh;
+static void* g_scene;
+
+/* Where each mesh of each object lies, so far meshes are skipped at once. */
+enum { kBounds = 4096, kVertices = 65536 };
+static const float kSmall = 0.45f;
+static struct Bounds {
+    const void* object;
+    const void* mesh;
+    float at[3], lo[3], hi[3];
+} g_bounds[kBounds];
+
+/* Things found on a character when he died: his backpack, the gun in his hand.
+   They move with the body, so for a corpse they are never part of the level. */
+enum { kCarried = 64 };
+static const float kCarriedSize = 1.2f;
+static const float kTouch = 0.22f;
+static struct Carried {
+    const void* object;
+    const void* owner;
+} g_carried[kCarried];
+static int g_next_carried;
+
+struct Gather {
+    void* character;
+    const float* body;
+    int points;
+    const float* center;
+    float reach;
+    float* out;
+    int max, count;
+    int nodes;
+};
+
+static int near_box(const struct Gather* g, const float lo[3], const float hi[3]) {
+    return lo[0] <= g->center[0] + g->reach && hi[0] >= g->center[0] - g->reach
+        && lo[1] <= g->center[1] + 2.0f && hi[1] >= g->center[1] - 13.0f
+        && lo[2] <= g->center[2] + g->reach && hi[2] >= g->center[2] - g->reach;
+}
+
+static int carried(const void* object) {
+    int i;
+    for (i = 0; i < kCarried; i++)
+        if (g_carried[i].object == object && g_carried[i].owner)
+            return game_is_dead(g_carried[i].owner);
+    return 0;
+}
+
+/* Is this a small thing on the body? */
+static int worn(struct Gather* g, const void* object, const float lo[3], const float hi[3]) {
+    static int said;
+    float size = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2]));
+    char name[48], kind[64];
+    int i, k;
+    if (size > 2.5f)
+        return 0;
+    for (i = 0; i < g->points; i++) {
+        float d = 0.0f;
+        for (k = 0; k < 3; k++) {
+            float p = g->body[i * 3 + k];
+            float off = p < lo[k] ? lo[k] - p : p > hi[k] ? p - hi[k] : 0.0f;
+            d += off * off;
+        }
+        if (d < kTouch * kTouch)
+            break;
+    }
+    if (i == g->points)
+        return 0;
+    if (said < 60) {
+        said++;
+        node_name(object, name, sizeof name);
+        class_name(object, kind, sizeof kind);
+        game_log("%p touches '%s' %s %.2f x %.2f x %.2f: %s", g->character, name, kind,
+            hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], size <= kCarriedSize ? "his own" : "level");
+    }
+    if (size > kCarriedSize)
+        return 0;
+    for (i = 0; i < kCarried; i++)
+        if (g_carried[i].object == object)
+            break;
+    if (i == kCarried) {
+        i = g_next_carried;
+        g_next_carried = (g_next_carried + 1) % kCarried;
+    }
+    g_carried[i].object = object;
+    g_carried[i].owner = g->character;
+    return 1;
+}
+
+static void gather_mesh(struct Gather* g, void* object, void* mesh, const float world[12]) {
+    static float point[kVertices][3];
+    unsigned char* a = rd_ptr(mesh, 0x18);
+    unsigned char* b = rd_ptr(mesh, 0x1C);
+    unsigned char* vb;
+    unsigned char* tb;
+    struct Bounds* cached;
+    float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+    int vertices = 0, triangles = 0, t, k, c;
+
+    cached = &g_bounds[(((size_t)mesh >> 4) ^ ((size_t)object >> 9)) % kBounds];
+    if (cached->mesh == mesh && cached->object == object && !memcmp(cached->at, world + 9, 12)
+        && !near_box(g, cached->lo, cached->hi))
+        return;
+    vb = is_a(a, ".?AVP_VertexBuffer@@") ? a : b;
+    tb = vb == a ? b : a;
+    if (!is_a(vb, ".?AVP_VertexBuffer@@") || !is_a(tb, ".?AVP_TriangleBuffer@@")
+        || !rd(vb + 8, &vertices, 4) || !rd(tb + 8, &triangles, 4)
+        || vertices < 3 || vertices > kVertices || triangles < 1 || triangles > 100000)
+        return;
+    __try {
+        PositionFn position = (PositionFn)(*(void***)vb)[kSlotGetPosition];
+        IndexFn index = (IndexFn)(*(void***)tb)[kSlotGetVertexIndex];
+        for (t = 0; t < vertices; t++) {
+            float p[3];
+            position(vb, NULL, p, t);
+            for (c = 0; c < 3; c++) {
+                point[t][c] = world[c] * p[0] + world[3 + c] * p[1] + world[6 + c] * p[2] + world[9 + c];
+                if (!(point[t][c] > -1.0e5f && point[t][c] < 1.0e5f))
+                    return;
+                if (point[t][c] < lo[c]) lo[c] = point[t][c];
+                if (point[t][c] > hi[c]) hi[c] = point[t][c];
+            }
+        }
+        cached->object = object;
+        cached->mesh = mesh;
+        memcpy(cached->at, world + 9, 12);
+        memcpy(cached->lo, lo, sizeof lo);
+        memcpy(cached->hi, hi, sizeof hi);
+        if (worn(g, object, lo, hi))
+            return;
+        /* Weapons, clips and other small items are not obstacles. */
+        if (!near_box(g, lo, hi)
+            || (hi[0] - lo[0] < kSmall && hi[1] - lo[1] < kSmall && hi[2] - lo[2] < kSmall))
+            return;
+        for (t = 0; t < triangles && g->count < g->max; t++) {
+            int v[3];
+            float tlo[3], thi[3];
+            for (k = 0; k < 3; k++) {
+                v[k] = index(tb, NULL, t, k);
+                if (v[k] < 0 || v[k] >= vertices)
+                    return;
+            }
+            for (c = 0; c < 3; c++) {
+                tlo[c] = fminf(point[v[0]][c], fminf(point[v[1]][c], point[v[2]][c]));
+                thi[c] = fmaxf(point[v[0]][c], fmaxf(point[v[1]][c], point[v[2]][c]));
+            }
+            if (!near_box(g, tlo, thi))
+                continue;
+            for (k = 0; k < 3; k++)
+                memcpy(g->out + g->count * 9 + k * 3, point[v[k]], 12);
+            g->count++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+/* Things with triangles that a body must not rest on or bump into. */
+static int not_solid(const void* object) {
+    static const char* const kClass[] = {
+        ".?AVX_CharacterShadow@@", ".?AVX_DecalMeshCombination@@", ".?AVP_Sprite@@",
+        ".?AVX_AdvSprite@@", ".?AVX_SpriteDivider@@", ".?AVP_Text@@"
+    };
+    static const char* const kWeapon[] = {
+        "Beretta", "DesertEagle", "Ingram", "PumpShotgun", "SawedoffShotgun", "Jackhammer",
+        "ColtCommando", "M79", "Sniper", "BaseballBat", "LeadPipe", "Molotov", "Grenade", "Gun"
+    };
+    char name[48];
+    int i;
+    for (i = 0; i < (int)(sizeof kClass / sizeof kClass[0]); i++)
+        if (is_a(object, kClass[i]))
+            return 1;
+    node_name(object, name, sizeof name);
+    if (strstr(name, "tracer") || !strncmp(name, "case_", 5) || !strncmp(name, "ammo_", 5)
+        || !strncmp(name, "clip_", 5) || !strncmp(name, "Merc_Bag", 8))
+        return 1;
+    /* A dropped weapon is still in the air when the body starts to fall. */
+    for (i = 0; i < (int)(sizeof kWeapon / sizeof kWeapon[0]); i++)
+        if (!_stricmp(name, kWeapon[i]))
+            return 1;
+    return 0;
+}
+
+static void gather_object(struct Gather* g, void* object) {
+    float world[12];
+    int count = 0, before = g->count, i;
+    if (!is_a(object, ".?AVP_VirtualObject@@") || not_solid(object) || carried(object))
+        return;
+    __try {
+        count = g_mesh_count(object, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (count < 1 || count > 256)
+        return;
+    __try {
+        g_calc_world(object, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (!rd((unsigned char*)object + kWorld, world, 48))
+        return;
+    rooms_compose(g_draw, world, world);
+    for (i = 0; i < count; i++) {
+        void* mesh = NULL;
+        __try {
+            mesh = g_mesh(object, NULL, i);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            mesh = NULL;
+        }
+        if (mesh)
+            gather_mesh(g, object, mesh, world);
+        if (g->points && carried(object)) {
+            g->count = before;
+            return;
+        }
+    }
+}
+
+int game_level_triangles(void* character, const float* body, int points, const float center[3], float reach,
+    float* out, int max_triangles) {
+    static void* stack[8192];
+    struct Gather g;
+    int top = 0;
+    unsigned char* child;
+    memset(&g, 0, sizeof g);
+    g.character = character;
+    g.body = body;
+    g.points = points;
+    g.center = center;
+    g.reach = reach;
+    g.out = out;
+    g.max = max_triangles;
+    if (!g_scene || !g_mesh || !g_mesh_count)
+        return 0;
+    for (child = rd_ptr(g_scene, kChild); child && top < 8192; child = rd_ptr(child, kNext))
+        stack[top++] = child;
+    while (top > 0 && g.nodes < 30000) {
+        unsigned char* node = (unsigned char*)stack[--top];
+        g.nodes++;
+        /* Characters and what they hold are not level geometry. */
+        if (is_model(node))
+            continue;
+        gather_object(&g, node);
+        for (child = rd_ptr(node, kChild); child && top < 8192; child = rd_ptr(child, kNext))
+            stack[top++] = child;
+    }
+    return g.count;
+}
+
+/* ---- rooms --------------------------------------------------------------- */
+
+enum { kMaxRooms = 4096, kMaxLinks = 16384 };
+static struct {
+    unsigned char* level;
+    unsigned char* begin;
+    unsigned char* end;
+    unsigned char* first;
+    int count;
+    unsigned char* room[kMaxRooms];
+    float frame[kMaxRooms][12];
+} g_rooms;
+
+static int room_holds(const void* room, const float at[3]) {
+    float box[6];
+    int i;
+    if (!room || !rd((const unsigned char*)room + kRoomBounds, box, sizeof box))
+        return 0;
+    for (i = 0; i < 3; i++)
+        if (!(at[i] >= box[i] && at[i] <= box[3 + i]))
+            return 0;
+    return 1;
+}
+
+/* The number of the room behind an exit and the matrix that takes a point of
+   this room into it, or -1. */
+static int exit_target(const void* exit, int count, float m[12]) {
+    unsigned char* target = rd_ptr(exit, kExitTarget);
+    unsigned number;
+    if (!target || !rd(target + kTargetRoom, &number, 4) || number >= (unsigned)count
+        || !rd((const unsigned char*)exit + kExitMatrix, m, 48) || !matrix_ok(m))
+        return -1;
+    return (int)number;
+}
+
+/* A new level: every room gets its place in the common system, and what was
+   remembered about the old one is forgotten. */
+static void rooms_sync(const void* room) {
+    static struct RoomLink link[kMaxLinks];
+    static unsigned char known[kMaxRooms];
+    unsigned char* level = rd_ptr(room, kRoomLevel);
+    unsigned char* begin = rd_ptr(level, kLevelRooms);
+    unsigned char* end = rd_ptr(level, kLevelRooms + 4);
+    unsigned char* first = rd_ptr(begin, 0);
+    int count, links = 0, here = 0, bad, i, j;
+
+    if (!level || !begin || end <= begin || !first)
+        return;
+    if (level == g_rooms.level && begin == g_rooms.begin && end == g_rooms.end && first == g_rooms.first)
+        return;
+    count = (int)(end - begin) / 4;
+    if (count > kMaxRooms)
+        return;
+    if (g_rooms.level) {
+        ragdoll_drop_all();
+        memset(g_place, 0, sizeof g_place);
+        memset(g_carried, 0, sizeof g_carried);
+        memset(g_bounds, 0, sizeof g_bounds);
+        memset(g_body, 0, sizeof g_body);
+        memset(g_model, 0, sizeof g_model);
+    }
+    g_rooms.level = level;
+    g_rooms.begin = begin;
+    g_rooms.end = end;
+    g_rooms.first = first;
+    g_rooms.count = count;
+    for (i = 0; i < count; i++) {
+        unsigned char* exits;
+        unsigned char* last;
+        int n;
+        g_rooms.room[i] = rd_ptr(begin, i * 4);
+        if (g_rooms.room[i] == room)
+            here = i;
+        exits = rd_ptr(g_rooms.room[i], kRoomExits);
+        last = rd_ptr(g_rooms.room[i], kRoomExits + 4);
+        n = exits && last > exits ? (int)(last - exits) / 4 : 0;
+        for (j = 0; j < n && j < 256 && links < kMaxLinks; j++) {
+            int to = exit_target(rd_ptr(exits, j * 4), count, link[links].m);
+            if (to < 0)
+                continue;
+            link[links].from = i;
+            link[links++].to = to;
+        }
+    }
+    bad = rooms_solve(count, link, links, here, g_rooms.frame, known);
+    game_log("level %p rooms %d exits %d, %d do not agree", level, count, links, bad);
+}
+
+/* From the coordinates of a room into the common ones. Identity and 0 for a
+   room that is not of this level. */
+static int room_frame(const void* room, float out[12]) {
+    int i;
+    for (i = 0; i < g_rooms.count; i++) {
+        if (room && g_rooms.room[i] == room) {
+            memcpy(out, g_rooms.frame[i], 48);
+            return 1;
+        }
+    }
+    rooms_identity(out);
+    return 0;
+}
+
+/* Where a character stands, in the common coordinates. */
+static int character_place(const void* character, float out[12]) {
+    float frame[12];
+    if (!rd((const unsigned char*)character + kPlaceOff, out, 48) || !matrix_ok(out)
+        || !room_frame(rd_ptr(character, kRoomOff), frame))
+        return 0;
+    rooms_compose(frame, out, out);
+    return 1;
+}
+
+/* Where the way from `at` to `to`, both of `room`, ends up, going through the
+   exits as the game's own movement does. `to` comes back in the coordinates of
+   the room returned, and `turn` takes the first room's ones into those. NULL
+   when that cannot be told. */
+static unsigned char* room_after(unsigned char* room, const float from[3], float to[3], float turn[12]) {
+    float at[3];
+    int hops, i, k;
+    memcpy(at, from, sizeof at);
+    rooms_identity(turn);
+    for (hops = 0; room && hops < 8; hops++) {
+        unsigned char* exits = rd_ptr(room, kRoomExits);
+        unsigned char* end = rd_ptr(room, kRoomExits + 4);
+        unsigned char* through = NULL;
+        unsigned char* beside = NULL;
+        int count = exits && end > exits ? (int)(end - exits) / 4 : 0, around = 0;
+        float first = 2.0f, step[12], aside[12];
+        if (count > 256)
+            return NULL;
+        for (i = 0; i < count; i++) {
+            float corner[32][3], normal[3], moved[3], m[12], along;
+            unsigned char* exit = rd_ptr(exits, i * 4);
+            unsigned char* begin = rd_ptr(exit, kExitCorners);
+            unsigned char* last = rd_ptr(exit, kExitCorners + 4);
+            int number = exit_target(exit, g_rooms.count, m);
+            unsigned char* next = number < 0 ? NULL : g_rooms.room[number];
+            int corners = begin && last > begin ? (int)(last - begin) / 12 : 0;
+            if (!next)
+                continue;
+            rooms_point(m, to, moved);
+            if (next != beside && room_holds(next, moved)) {
+                beside = next;
+                memcpy(aside, m, sizeof aside);
+                around++;
+            }
+            if (corners < 3 || corners > 32 || !rd(begin, corner, (size_t)corners * 12)
+                || !rd(exit + kExitNormal, normal, 12))
+                continue;
+            if (portal_crossed(normal, (const float (*)[3])corner, corners, at, to, &along) && along < first) {
+                first = along;
+                through = next;
+                memcpy(step, m, sizeof step);
+            }
+        }
+        if (!through) {
+            if (room_holds(room, to))
+                return room;
+            /* Slipped past the frame: only one neighbour can be meant. */
+            if (around != 1)
+                return NULL;
+            rooms_point(aside, to, to);
+            rooms_compose(aside, turn, turn);
+            return beside;
+        }
+        for (k = 0; k < 3; k++)
+            at[k] += (to[k] - at[k]) * first;
+        rooms_point(step, at, at);
+        rooms_point(step, to, to);
+        rooms_compose(step, turn, turn);
+        room = through;
+    }
+    return NULL;
+}
+
+static struct Body* body_of(const void* character) {
+    int i;
+    for (i = 0; i < kBodies; i++)
+        if (g_body[i].character == character)
+            return &g_body[i];
+    return NULL;
+}
+
+/* A character's room and his place in it. */
+static int read_place(const void* character, unsigned char** room, float place[12]) {
+    *room = rd_ptr(character, kRoomOff);
+    return *room && rd((const unsigned char*)character + kPlaceOff, place, 48) && matrix_ok(place);
+}
+
+static void common_point(const void* room, const float place[12], float out[3]) {
+    float frame[12];
+    room_frame(room, frame);
+    rooms_point(frame, place + 9, out);
+}
+
+static int set_place(void* character, void* room, const float at[3], const float axes[12]) {
+    unsigned char* placed = (unsigned char*)character + kPlacedOff;
+    __try {
+        g_set_place(placed, NULL, room, at, axes);
+        g_refresh(placed, NULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_set_place = NULL;
+        game_log("moving a dead character failed; it is off");
+        return 0;
+    }
+    return 1;
+}
+
+static void leave_body(struct Body* b, unsigned char* room, const float place[12]) {
+    b->room = room;
+    memcpy(b->place, place, 48);
+    common_point(room, place, b->left);
+}
+
+/* Moving a dead man away, the game makes him ready to live again: from then on
+   he is a man without health, not a corpse. Where the game puts him nobody would
+   notice, but lying in sight he stops everyone like a wall, and dies once more
+   from every shot. So he stays a corpse until he gets his health back. */
+static void settle(struct Body* b, int still) {
+    if (!g_settle)
+        return;
+    __try {
+        g_settle(b->character, NULL, still);
+        b->settled = still;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_settle = NULL;
+        game_log("settling a dead character failed; it is off");
+    }
+}
+
+/* The character a camera is looking at, if it goes along with one of the dead:
+   a scripted death camera, or the player's own camera once he is dead. */
+static struct Body* watched_body(void) {
+    unsigned char* paths = rd_ptr(g_camera, kCamPaths);
+    unsigned char parented = 0, on_player = 0;
+    int i;
+    if (paths && rd_ptr(paths, kPathNow) && rd(paths + kPathParented, &parented, 1) && parented
+        && rd(paths + kPathOnPlayer, &on_player, 1)) {
+        /* The object is a part of the character, near his beginning. */
+        unsigned char* object = rd_ptr(paths, on_player ? kPathTarget : kPathObject);
+        for (i = 0; i < kBodies; i++) {
+            unsigned char* character = g_body[i].character;
+            if (character && object >= character && object < character + 0x200)
+                return &g_body[i];
+        }
+    }
+    return g_player && game_is_dead(g_player) ? body_of(g_player) : NULL;
+}
+
+/* A death camera keeps its distance from the character's own place. Were that
+   to go after the body in steps, or to drop to the floor with it, the picture
+   would jerk; so while somebody watches, it glides after the body at the height
+   the game keeps it at. */
+static void glide(void) {
+    static int said;
+    float place[12], frame[12], back[12], turn[12], now[3], want[3], to[3];
+    unsigned char* here;
+    unsigned char* there;
+    struct Body* b = watched_body();
+    int i;
+    for (i = 0; i < kBodies; i++)
+        if (&g_body[i] != b)
+            g_body[i].watched = 0;
+    if (!b || !g_set_place || !g_refresh || !game_is_dead(b->character) || !read_place(b->character, &here, place))
+        return;
+    common_point(here, place, now);
+    /* The game has just taken him away: he is brought back first. */
+    if (park_far(now, b->left))
+        return;
+    if (!b->watched) {
+        b->watched = 1;
+        memcpy(b->eye, now, sizeof b->eye);
+        memset(b->eye_speed, 0, sizeof b->eye_speed);
+        if (said < 20) {
+            said++;
+            game_log("rag %p%s is watched by a camera from %.2f %.2f %.2f, body %.2f %.2f %.2f", b->character,
+                b->character == g_player ? " (player)" : "", now[0], now[1], now[2], b->at[0], b->at[1], b->at[2]);
+        }
+    }
+    memcpy(want, b->at, sizeof want);
+    want[1] = fmaxf(want[1], b->ground + kStands);
+    park_ease(b->eye, b->eye_speed, want, kEyeTime, g_world_dt);
+    if (!room_frame(here, frame) || !rooms_invert(frame, back))
+        return;
+    rooms_point(back, b->eye, to);
+    there = room_after(here, place + 9, to, turn);
+    /* Cutting a corner: he waits until the way there is free. */
+    if (!room_holds(there, to))
+        return;
+    rooms_compose(turn, place, place);
+    if (set_place(b->character, there, to, place) && read_place(b->character, &here, place))
+        leave_body(b, here, place);
+}
+
+void game_follow(void* character, const float at[3], float ground) {
+    static int said, lost, brought, kept;
+    static const void* last;
+    float place[12], frame[12], back[12], turn[12], to[3], now[3], dx, dy, dz;
+    unsigned char* here;
+    unsigned char* there;
+    struct Body* b;
+    int taken = 0;
+    if (!g_set_place || !g_refresh || !game_is_dead(character) || !read_place(character, &here, place))
+        return;
+    common_point(here, place, now);
+    b = body_of(character);
+    if (!b) {
+        b = &g_body[g_next_body];
+        g_next_body = (g_next_body + 1) % kBodies;
+        memset(b, 0, sizeof *b);
+        b->character = character;
+        b->since = GetTickCount();
+        leave_body(b, here, place);
+        memcpy(b->found, now, sizeof now);
+    } else if (character == g_player && park_far(now, b->left)) {
+        /* Nobody takes a dead player away but a saved game being loaded: he
+           stays where that puts him. */
+        return;
+    } else if (park_far(now, b->left)) {
+        /* The game has taken him away. Unless it has only taken our move back,
+           this is where it wants him when it revives him. */
+        if (park_far(now, b->found)) {
+            b->game_room = here;
+            memcpy(b->game_place, place, 48);
+            if (brought < 40) {
+                brought++;
+                game_log("rag %p moved by the game to %.2f %.2f %.2f, brought back", character,
+                    now[0], now[1], now[2]);
+            }
+        }
+        here = b->room;
+        memcpy(place, b->place, 48);
+        taken = 1;
+    }
+    memcpy(b->at, at, sizeof b->at);
+    b->ground = ground;
+    if (character != g_player && !marked_dead(character)) {
+        static int told;
+        settle(b, 1);
+        if (told < 40) {
+            told++;
+            game_log("rag %p was no longer a corpse to the game, now %s", character,
+                marked_dead(character) ? "is again" : "still is not");
+        }
+    }
+    if (b->watched && !taken)
+        return;
+    if (!room_frame(here, frame) || !rooms_invert(frame, back))
+        return;
+    rooms_point(back, at, to);
+    dx = to[0] - place[9];
+    dy = to[1] - place[10];
+    dz = to[2] - place[11];
+    if (!taken && dx * dx + dy * dy + dz * dz < 0.0625f) {
+        leave_body(b, here, place);
+        return;
+    }
+    there = room_after(here, place + 9, to, turn);
+    if (!room_holds(there, to)) {
+        if (lost < 40 && character != last) {
+            lost++;
+            last = character;
+            game_log("rag %p room unknown from %.2f %.2f %.2f to %.2f %.2f %.2f", character,
+                place[9], place[10], place[11], place[9] + dx, place[10] + dy, place[11] + dz);
+        }
+        if (!taken)
+            return;
+        /* Back to where he was left, at least. */
+        there = here;
+        memcpy(to, place + 9, sizeof to);
+        rooms_identity(turn);
+    }
+    if (here != there && said < 60) {
+        said++;
+        game_log("rag %p goes to another room at %.2f %.2f %.2f", character, at[0], at[1], at[2]);
+    }
+    rooms_compose(turn, place, place);
+    if (!set_place(character, there, to, place))
+        return;
+    memcpy(b->found, now, sizeof now);
+    if (read_place(character, &here, place)) {
+        if (here != there && kept < 5) {
+            kept++;
+            game_log("rag %p is still listed in his old room", character);
+        }
+        leave_body(b, here, place);
+    }
+}
+
+/* The game has brought a dead man back. Unless it has placed him anew, he is
+   still where the mod moved him, and goes back to where the game had him. */
+static void release_revived(void) {
+    int i;
+    for (i = 0; i < kBodies; i++) {
+        struct Body* b = &g_body[i];
+        unsigned char* here;
+        float place[12], now[3], hp;
+        if (!b->character)
+            continue;
+        /* The game itself does this along with the health; just in case. */
+        if (b->settled && health_of(b->character, &hp) && hp > 0.0f && marked_dead(b->character)) {
+            game_log("rag %p has health but is a corpse, woken", b->character);
+            settle(b, 0);
+        }
+        if (game_is_dead(b->character))
+            continue;
+        if (!b->game_room || b->character == g_player) {
+            game_log("rag %p is back to life", b->character);
+        } else if (g_set_place && g_refresh && health_of(b->character, &hp) && skeleton_of(b->character)
+            && read_place(b->character, &here, place)) {
+            common_point(here, place, now);
+            if (!park_left_behind(now, b->left))
+                game_log("rag %p is back to life where the game placed him", b->character);
+            else if (set_place(b->character, b->game_room, b->game_place + 9, b->game_place))
+                game_log("rag %p is back to life, returned to where the game had him", b->character);
+        }
+        b->character = NULL;
+    }
+}
+
+/* The place a character's room gives and the place he is drawn at must be the
+   same, or corpses appear away from where the man died. */
+static void check_place(void* character) {
+    static int said;
+    struct GameSkeleton skel;
+    float room[12], drawn[12], dx, dy, dz;
+    if (said >= 60 || !character_place(character, room) || !game_skeleton(character, &skel)
+        || !game_placement(skel.top, drawn))
+        return;
+    said++;
+    dx = room[9] - drawn[9];
+    dy = room[10] - drawn[10];
+    dz = room[11] - drawn[11];
+    game_log("place check %p room %.2f %.2f %.2f drawn %.2f %.2f %.2f differ %.2f", character,
+        room[9], room[10], room[11], drawn[9], drawn[10], drawn[11], (float)sqrt((double)(dx * dx + dy * dy + dz * dz)));
+}
+
+static void remember_placement(const void* top, const float m[12]) {
+    int i, oldest = 0;
+    DWORD now = GetTickCount();
+    for (i = 0; i < kPlaces; i++) {
+        if (g_place[i].top == top || !g_place[i].top) {
+            oldest = i;
+            break;
+        }
+        if ((int)(g_place[i].tick - g_place[oldest].tick) < 0)
+            oldest = i;
+    }
+    g_place[oldest].top = top;
+    g_place[oldest].tick = now;
+    memcpy(g_place[oldest].m, m, 48);
+}
+
+static void* __fastcall view_detour(void* view, void* edx) {
+    unsigned char* room;
+    stats_enter(STAT_HOOKS);
+    room = rd_ptr(view, kViewRoom);
+    g_view = view;
+    rooms_sync(room);
+    room_frame(room, g_draw);
+    stats_leave();
+    return g_view_begin(view, edx);
+}
+
+/* A node's place, composed from every local matrix up to the model root and the
+   place the renderer last gave the model. 0 when it does not hang under it. */
+static int node_place(unsigned char* node, const void* top, const float place[12], float out[12]) {
+    int i, row, k;
+    memset(out, 0, 48);
+    out[0] = out[4] = out[8] = 1.0f;
+    for (i = 0; node && i < 32; i++) {
+        float m[12];
+        if (node == (const unsigned char*)top)
+            memcpy(m, place, 48);
+        else
+            game_read_local(node, m);
+        /* Three axes turn, the fourth row (the position) also moves. */
+        for (row = 0; row < 4; row++) {
+            float v[3];
+            float* p = out + row * 3;
+            for (k = 0; k < 3; k++)
+                v[k] = m[k] * p[0] + m[3 + k] * p[1] + m[6 + k] * p[2] + (row == 3 ? m[9 + k] : 0.0f);
+            memcpy(p, v, sizeof v);
+        }
+        if (node == (const unsigned char*)top)
+            return 1;
+        node = rd_ptr(node, kParent);
+    }
+    return 0;
+}
+
+/* The first node at or under `from` called `name`, or with `name` somewhere in
+   what it is called. */
+static unsigned char* find_node(unsigned char* from, const char* name, int whole) {
+    unsigned char* stack[128];
+    int count = 0, seen = 0;
+    stack[count++] = from;
+    while (count && seen++ < 256) {
+        unsigned char* node = stack[--count];
+        unsigned char* child = rd_ptr(node, kChild);
+        char got[96];
+        node_name(node, got, sizeof got);
+        if (whole ? !_stricmp(got, name) : strstr(got, name) != NULL)
+            return node;
+        for (; child && count < 128; child = rd_ptr(child, kNext))
+            stack[count++] = child;
+    }
+    return NULL;
+}
+
+static struct Model* model_bones(const void* top) {
+    size_t slot = ((size_t)top >> 4) % kModels;
+    struct Model* a = &g_model[slot];
+    DWORD now = GetTickCount();
+    char name[32];
+    int i;
+    /* A few slots to try: two models must not keep pushing each other out. */
+    for (i = 0; i < 4; i++) {
+        struct Model* m = &g_model[(slot + i) % kModels];
+        if (m->top == top || !m->top) {
+            a = m;
+            break;
+        }
+        if ((int)(m->tick - a->tick) < 0)
+            a = m;
+    }
+    if (a->top == top) {
+        if (a->skel) {
+            node_name(a->pelvis, name, sizeof name);
+            if (!_stricmp(name, "Pelvis"))
+                return a;
+        } else if (now - a->tick < 2000) {
+            return NULL;
+        }
+    }
+    memset(a, 0, sizeof *a);
+    a->top = top;
+    a->tick = now;
+    a->skel = find_node((unsigned char*)top, "skeleton", 0);
+    if (a->skel) {
+        a->pelvis = find_node(a->skel, "Pelvis", 1);
+        a->head = find_node(a->skel, "Head", 1);
+        a->knee[0] = find_node(a->skel, "LoLeg-R", 1);
+        a->knee[1] = find_node(a->skel, "LoLeg-L", 1);
+        if (!a->pelvis || !a->head || !a->knee[0] || !a->knee[1])
+            a->skel = NULL;
+    }
+    return a->skel ? a : NULL;
+}
+
+/* Tells the physics where a man stands, so that flying bodies do not pass
+   through him. The dead among the models it knows about and leaves out. */
+static void man_drawn(const void* top, const float place[12]) {
+    struct Model* a;
+    float pelvis[12], head[12], right[12], left[12], knees[3];
+    int moving, k;
+    if (!ragdoll_count(&moving))
+        return;
+    a = model_bones(top);
+    if (!a || (g_player && a->skel == skeleton_of(g_player)))
+        return;
+    if (!node_place(a->pelvis, top, place, pelvis) || !node_place(a->head, top, place, head)
+        || !node_place(a->knee[0], top, place, right) || !node_place(a->knee[1], top, place, left))
+        return;
+    for (k = 0; k < 3; k++)
+        knees[k] = 0.5f * (right[9 + k] + left[9 + k]);
+    ragdoll_man((void*)top, place + 9, knees, pelvis + 9, head + 9);
+}
+
+static void model_added(void* object, void* container) {
+    float m[12];
+    if (!g_view || (unsigned char*)container != rd_ptr(g_view, kViewScene) || !is_model(object)
+        || !rd((const unsigned char*)object + kLocal, m, 48) || !matrix_ok(m))
+        return;
+    /* Identity means the model was not placed; keep the last real placement. */
+    if (m[9] == 0.0f && m[10] == 0.0f && m[11] == 0.0f)
+        return;
+    g_scene = container;
+    rooms_compose(g_draw, m, m);
+    remember_placement(object, m);
+    ragdoll_place(object, m);
+    man_drawn(object, m);
+}
+
+static void __fastcall add_to_detour(void* object, void* edx, void* container) {
+    g_add_to(object, edx, container);
+    stats_enter(STAT_HOOKS);
+    model_added(object, container);
+    stats_leave();
+}
+
+/* Level matrix of a named bone of a character. */
+static int bone_matrix(void* character, const char* name, float out[12]) {
+    struct GameSkeleton skel;
+    float place[12];
+    unsigned char* node = NULL;
+    int i;
+    if (!game_skeleton(character, &skel) || !game_placement(skel.top, place))
+        return 0;
+    for (i = 0; i < skel.count; i++) {
+        char got[32];
+        node_name(skel.node[i], got, sizeof got);
+        if (!_stricmp(got, name)) {
+            node = (unsigned char*)skel.node[i];
+            break;
+        }
+    }
+    return node ? node_place(node, skel.top, place, out) : 0;
+}
+
+int game_bone_point(void* character, const char* name, float out[3]) {
+    float m[12];
+    if (!ragdoll_bone(character, name, NULL, m) && !bone_matrix(character, name, m))
+        return 0;
+    memcpy(out, m + 9, 12);
+    return 1;
+}
+
+/* The game asks where a bone is to hang things on it: the backpack and pouches
+   of a skin, effects. It wants the bone relative to the character's own place
+   and puts that place on top afterwards. Its answer comes from the death
+   animation, so for a corpse of ours it is replaced with the physics pose. */
+static void bone_asked(void* character, const char* name, float* out) {
+    static int shown_alive, shown_dead;
+    char bone[32];
+    float m[12], game[12], ours[12], place[12];
+    read_text(name, bone, sizeof bone);
+    if (!bone[0] || !rd(out, game, 48) || !character_place(character, place))
+        return;
+    if (ragdoll_bone(character, bone, place, m)) {
+        if (shown_dead < 12) {
+            shown_dead++;
+            game_log("corpse bone %p %s animation %.2f %.2f %.2f ragdoll %.2f %.2f %.2f", character, bone,
+                game[9], game[10], game[11], m[9], m[10], m[11]);
+        }
+        wr(out, m, 48);
+    } else if (shown_alive < 12 && !ragdoll_has(character) && bone_matrix(character, bone, ours)) {
+        /* For a living character both must agree, or corpses are posed wrong. */
+        float back[12], turn = 0.0f;
+        int i;
+        rooms_compose(place, game, back);
+        for (i = 0; i < 9; i++)
+            turn = fabsf(back[i] - ours[i]) > turn ? fabsf(back[i] - ours[i]) : turn;
+        shown_alive++;
+        game_log("live bone %p %s engine %.2f %.2f %.2f own %.2f %.2f %.2f axes differ %.2f", character, bone,
+            back[9], back[10], back[11], ours[9], ours[10], ours[11], turn);
+    }
+}
+
+static void __fastcall bone_detour(void* character, void* edx, const char* name, float* out, int flag) {
+    g_bone(character, edx, name, out, flag);
+    stats_enter(STAT_HOOKS);
+    bone_asked(character, name, out);
+    stats_leave();
+}
+
+/* ---- player, weapon, camera --------------------------------------------- */
+
+void* game_player(void) {
+    return g_player;
+}
+
+int game_weapon_id(const void* character) {
+    int id = 0;
+    if (!character || !rd((const unsigned char*)character + kWeaponOff, &id, 4) || id < 0 || id > 64)
+        return 0;
+    return id;
+}
+
+int game_aim_ray(float eye[3], float dir[3]) {
+    float m[12], frame[12];
+    float len;
+    if (!g_camera || !rd((const unsigned char*)g_camera + kCameraMatrix, m, 48) || !matrix_ok(m)
+        || !room_frame(rd_ptr(g_camera, kViewRoom), frame))
+        return 0;
+    rooms_compose(frame, m, m);
+    memcpy(eye, m + 9, 12);
+    memcpy(dir, m + 6, 12);
+    len = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    if (len < 0.5f || len > 1.5f)
+        return 0;
+    len = 1.0f / (float)sqrt((double)len);
+    dir[0] *= len;
+    dir[1] *= len;
+    dir[2] *= len;
+    return 1;
+}
+
+static void note_camera(void* camera, void* target) {
+    float hp;
+    if (!camera || !g_base || rd_ptr(camera, 0) != g_base + kCameraVtableRva)
+        return;
+    g_camera = camera;
+    if (!target)
+        return;
+    /* The camera often tracks actor+0x17C; health and skeleton are on the actor. */
+    if (health_of((unsigned char*)target - kCamActorDelta, &hp) && skeleton_of((unsigned char*)target - kCamActorDelta))
+        g_player = (unsigned char*)target - kCamActorDelta;
+    else
+        g_player = target;
+    glide();
+}
+
+/* The camera gets the frame's X_TimeUpdate. It holds the frame time both with
+   and without slow motion (+4, +0x10, the factor at +0xC); the shorter one is
+   the time the world lives through. */
+static float world_time(const void* time, float real) {
+    float a, b, speed, game;
+    static float shown = 1.0f;
+    static DWORD shown_tick;
+    static int said;
+    if (!said) {
+        said = 1;
+        game_log("frame time object %s", rd_ptr(time, 0) == g_base + kTimeVtableRva ? "found" : "not found");
+    }
+    if (rd_ptr(time, 0) != g_base + kTimeVtableRva || !rd((const unsigned char*)time + 4, &a, 4)
+        || !rd((const unsigned char*)time + 0x10, &b, 4) || !rd((const unsigned char*)time + 0x0C, &speed, 4)
+        || !(a >= 0.0f && a < 10.0f && b >= 0.0f && b < 10.0f))
+        return real;
+    game = a < b ? a : b;
+    /* Never run ahead of the wall clock. */
+    if (game > real * 1.5f)
+        game = real;
+    if (real > 0.001f) {
+        float ratio = game / real;
+        if ((ratio < shown - 0.25f || ratio > shown + 0.25f) && GetTickCount() - shown_tick > 1000) {
+            game_log("time real %.4f game %.4f (+4 %.4f +10 %.4f speed %.2f)", real, game, a, b, speed);
+            shown = ratio;
+            shown_tick = GetTickCount();
+        }
+    }
+    return game;
+}
+
+static void after_camera(const void* time) {
+    LARGE_INTEGER now;
+    float dt = 0.0f;
+    if (g_qpc_freq.QuadPart && QueryPerformanceCounter(&now)) {
+        if (g_qpc_prev)
+            dt = (float)(now.QuadPart - g_qpc_prev) / (float)g_qpc_freq.QuadPart;
+        g_qpc_prev = now.QuadPart;
+    }
+    /* A long gap is a pause or a load screen, not time the corpses lived through. */
+    if (dt > 0.25f)
+        dt = 0.0f;
+    if (dt > 0.0f)
+        dt = world_time(time, dt);
+    g_world_dt = dt;
+    stats_enter(STAT_HOOKS);
+    release_revived();
+    policy_frame(dt);
+    ragdoll_advance(dt);
+    stats_leave();
+}
+
+/* Has this man been dead all along? Then he is a body, whatever the game has
+   done to its mark. One who has been revived has health. */
+static int still_dead(void* character) {
+    float hp;
+    return character != g_player && (body_of(character) || ragdoll_has(character))
+        && health_of(character, &hp) && hp <= 0.0f;
+}
+
+/* A script that takes a dead man away makes him one without health, but not
+   dead, and the damage his body has taken since kills him again in the same
+   frame. The script hears of that death and in a few seconds takes him away
+   once more, and so on. So he stays dead; getting his health back wakes him. */
+static void __fastcall settle_detour(void* character, void* edx, int still) {
+    static int said;
+    if (!(still & 0xFF) && (unsigned char*)_ReturnAddress() == g_base + kTakenAwayRva && still_dead(character)) {
+        still = 1;
+        if (said < 40) {
+            said++;
+            game_log("rag %p is taken away by a script, but stays dead", character);
+        }
+    }
+    g_settle(character, edx, still);
+}
+
+static int starts(const void* choice, int* number) {
+    unsigned char start = 0, speak = 0;
+    *number = -1;
+    if (!rd((const unsigned char*)choice + kChoiceStarts, &start, 1)
+        || !rd((const unsigned char*)choice + kChoiceSpeaks, &speak, 1) || !(start || speak))
+        return 0;
+    rd((const unsigned char*)choice + kChoiceNumber, number, 4);
+    return 1;
+}
+
+/* The scream of a dying man belongs to the first frame of his death animation.
+   He dies once, so once that has begun nothing more is started for him: neither
+   the same animation again nor another one. */
+static void __fastcall play_detour(void* anims, void* edx, void* lower, void* upper, int keep, int turn) {
+    static int said;
+    int i, a, b, any;
+    stats_enter(STAT_HOOKS);
+    any = starts(lower, &a);
+    any |= starts(upper, &b);
+    for (i = 0; i < kBodies; i++) {
+        struct Body* body = &g_body[i];
+        if (!body->character || rd_ptr(body->character, kAnimsOff) != anims)
+            continue;
+        /* The death itself may get here a frame or two after the mod. */
+        if (body->updates++ < 3 || GetTickCount() - body->since < 300 || !any || !still_dead(body->character))
+            break;
+        if (said < 60) {
+            said++;
+            game_log("rag %p would start animation %d/%d, but is dead", body->character, a, b);
+        }
+        stats_leave();
+        return;
+    }
+    stats_leave();
+    g_play(anims, edx, lower, upper, keep, turn);
+}
+
+/* Every death goes through here: shot, blown up, fallen, killed by a script. */
+static void __fastcall die_detour(void* character, void* edx) {
+    stats_enter(STAT_HOOKS);
+    if (!marked_dead(character)) {
+        if (g_settle && still_dead(character)) {
+            game_log("rag %p would die again, still the same corpse", character);
+            g_settle(character, NULL, 1);
+            stats_leave();
+            return;
+        }
+        check_place(character);
+        policy_on_death(character);
+    }
+    stats_leave();
+    g_die(character, edx);
+}
+
+__declspec(naked) static void camera_detour(void) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push ecx
+        push dword ptr [ebp+8]
+        push ecx
+        call note_camera
+        add esp, 8
+        pop ecx
+        push dword ptr [ebp+0x0C]
+        push dword ptr [ebp+8]
+        call dword ptr [g_camera_orig]
+        push dword ptr [ebp+0x0C]
+        call after_camera
+        add esp, 4
+        mov esp, ebp
+        pop ebp
+        ret 8
+    }
+}
+
+/* Grenades, launcher shells, Molotov fire and melee swings all come through
+   here. The projectile keeps its place at +0x91; the message is the database's
+   P_Explosion(inner, outer, damage, edge damage, fire, explosion, melee,
+   level): outer radius at +0x34, the four flags at +0x40. A projectile without
+   its object at +0x9D is skipped by the game as well. */
+static void __fastcall explosion_detour(void* projectile, void* edx, void* message) {
+    float at[3], outer = 0.0f;
+    unsigned char flag[4] = { 0, 0, 0, 0 };
+    int kind = BLAST_OTHER, weapon = 0;
+    int ok;
+    stats_enter(STAT_HOOKS);
+    ok = rd_ptr(projectile, kShotRoomOff) != NULL
+        && rd((const unsigned char*)projectile + kShotPosOff, at, 12)
+        && rd((const unsigned char*)message + 0x34, &outer, 4)
+        && rd((const unsigned char*)message + 0x40, flag, 4)
+        && at[0] > -1.0e5f && at[0] < 1.0e5f && at[1] > -1.0e5f && at[1] < 1.0e5f
+        && at[2] > -1.0e5f && at[2] < 1.0e5f && outer > 0.0f && outer < 100.0f;
+    if (ok) {
+        float frame[12];
+        if (!room_frame(rd_ptr(projectile, kShotRoomOff), frame))
+            game_log("blast in a room of no known level");
+        rooms_point(frame, at, at);
+        if (flag[2])
+            kind = BLAST_MELEE;
+        else if (flag[0])
+            kind = BLAST_FIRE;
+        else if (flag[1])
+            kind = BLAST_EXPLOSION;
+        game_log("blast %d flags %d%d%d%d radius %.2f at %.2f %.2f %.2f", kind,
+            flag[0], flag[1], flag[2], flag[3], outer, at[0], at[1], at[2]);
+        weapon = policy_before_explosion(kind, projectile);
+    }
+    stats_leave();
+    g_explode(projectile, edx, message);
+    stats_enter(STAT_HOOKS);
+    if (ok)
+        policy_after_explosion(kind, weapon, at, outer);
+    stats_leave();
+}
+
+/* Characters seen so far, to find whose weapon fired a projectile. */
+enum { kMen = 128 };
+static void* g_men[kMen];
+static int g_next_man;
+
+static void note_man(void* character) {
+    int i;
+    for (i = 0; i < kMen; i++)
+        if (g_men[i] == character)
+            return;
+    if (!skeleton_of(character))
+        return;
+    g_men[g_next_man] = character;
+    g_next_man = (g_next_man + 1) % kMen;
+}
+
+static int shooter_weapon(const void* projectile) {
+    unsigned owner = 0, id = 0;
+    int i;
+    if (!rd((const unsigned char*)projectile + kShotOwnerOff, &owner, 4))
+        return 0;
+    for (i = 0; i < kMen; i++)
+        if (g_men[i] && rd((const unsigned char*)g_men[i] + kIdOff, &id, 4) && id == owner && skeleton_of(g_men[i]))
+            return game_weapon_id(g_men[i]);
+    return 0;
+}
+
+/* Every bullet that hits a character ends up here, before it takes health:
+   the damage, the shooter and the name of the struck bone (the engine's string
+   keeps its characters at +4). */
+static int __fastcall bullet_detour(void* character, void* edx, float damage, int type, void* shooter,
+    void* bone) {
+    char name[32];
+    float hp;
+    int corpse = 0;
+    stats_enter(STAT_HOOKS);
+    read_text((const char*)rd_ptr(bone, 4), name, sizeof name);
+    note_man(character);
+    note_man(shooter);
+    if (health_of(character, &hp)) {
+        policy_on_bullet(character, shooter, game_is_dead(character), hp, damage, type, name);
+        corpse = hp <= 0.0f && (marked_dead(character) || still_dead(character));
+    }
+    stats_leave();
+    /* A corpse has nothing left to lose; the game would only wake him to be
+       hurt. Blood and the sound of the hit are the projectile's own. */
+    if (corpse)
+        return 0;
+    return g_bullet(character, edx, damage, type, shooter, bone);
+}
+
+static int shot_place(const void* projectile, float out[3]) {
+    float frame[12];
+    int i;
+    if (!rd((const unsigned char*)projectile + kShotPosOff, out, 12))
+        return 0;
+    for (i = 0; i < 3; i++)
+        if (!(out[i] > -1.0e5f && out[i] < 1.0e5f))
+            return 0;
+    if (!room_frame(rd_ptr(projectile, kShotRoomOff), frame))
+        return 0;
+    rooms_point(frame, out, out);
+    return 1;
+}
+
+/* Every projectile is moved here once a frame: the path it takes is what a
+   lying corpse is tested against, so it reacts when the bullet gets there. */
+/* The engine flies blood drops, shell casings, clips, debris and dropped guns
+   as projectiles too, owned by whoever caused them. Only what the database says
+   damages characters is a bullet. */
+static int is_bullet(const void* projectile) {
+    static const void* seen[40];
+    static int count;
+    const unsigned char* type = rd_ptr(projectile, kShotTypeOff);
+    unsigned char harms = 1;
+    int i;
+    if (type)
+        rd(type + kTypeHarmsOff, &harms, 1);
+    for (i = 0; i < count && seen[i] != type; i++) {
+    }
+    if (i == count && count < (int)(sizeof seen / sizeof seen[0])) {
+        seen[count++] = type;
+        game_log("projectile type %p damages characters %d", type, harms);
+    }
+    return harms != 0;
+}
+
+/* Which way the projectile is going, a unit vector in the common coordinates. */
+static int shot_way(const void* projectile, float out[3]) {
+    float frame[12], v[3], length;
+    if (!rd((const unsigned char*)projectile + kShotWayOff, v, 12)
+        || !room_frame(rd_ptr(projectile, kShotRoomOff), frame))
+        return 0;
+    length = (float)sqrt((double)(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+    if (!(length > 0.5f && length < 1.0e5f))
+        return 0;
+    v[0] /= length;
+    v[1] /= length;
+    v[2] /= length;
+    rooms_direction(frame, v, out);
+    return 1;
+}
+
+static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
+    float from[3], to[3], way[3] = { 0, 0, 0 };
+    unsigned owner = 0, player = 0;
+    int known, by_player, result, aimed;
+    stats_enter(STAT_HOOKS);
+    if (!is_bullet(projectile)) {
+        stats_leave();
+        return g_flight(projectile, edx, time);
+    }
+    known = shot_place(projectile, from);
+    aimed = shot_way(projectile, way);
+    /* Read the shooter first: a bullet that passes through a man takes his
+       number so as not to hit him again. */
+    by_player = known && g_player && rd((const unsigned char*)projectile + kShotOwnerOff, &owner, 4)
+        && rd((const unsigned char*)g_player + kIdOff, &player, 4) && owner == player;
+    policy_flight_begin(projectile, known ? from : NULL, by_player, by_player ? 0 : shooter_weapon(projectile),
+        aimed ? way : NULL);
+    stats_leave();
+    result = g_flight(projectile, edx, time);
+    stats_enter(STAT_HOOKS);
+    known = known && shot_place(projectile, to);
+    if (known && (from[0] != to[0] || from[1] != to[1] || from[2] != to[2])) {
+        /* The first few moves go to the log, to check the shooter is known. */
+        static int said;
+        if (said < 24) {
+            said++;
+            game_log("flight %p owner %u player %u weapon %d from %.2f %.2f %.2f to %.2f %.2f %.2f way %.2f %.2f %.2f",
+                projectile, owner, player, game_weapon_id(g_player), from[0], from[1], from[2],
+                to[0], to[1], to[2], way[0], way[1], way[2]);
+        }
+    }
+    policy_flight_end(known ? from : NULL, known ? to : NULL);
+    stats_leave();
+    return result;
+}
+
+/* ---- boot ---------------------------------------------------------------- */
+
+static void* find_sig(DWORD rva, const unsigned char* sig, size_t n) {
+    unsigned char got[32];
+    if (!g_base || n > sizeof got || !rd(g_base + rva, got, n) || memcmp(got, sig, n) != 0) {
+        game_log("nothing known at %08X, a part of the mod is off", (unsigned)rva);
+        return NULL;
+    }
+    return g_base + rva;
+}
+
+static int install_hook(void* target, void* detour, void** original) {
+    return target && MH_CreateHook(target, detour, original) == MH_OK && MH_EnableHook(target) == MH_OK;
+}
+
+static void install_hooks(void) {
+    HMODULE e2;
+    int die, camera, add, explosion, bullet, flight, bone, view, settled, played;
+    if (g_hooks)
+        return;
+    g_base = (unsigned char*)GetModuleHandleW(NULL);
+    e2 = GetModuleHandleA("e2mfc.dll");
+    if (!e2)
+        e2 = LoadLibraryA("e2mfc.dll");
+    if (!g_base || !e2 || MH_Initialize() != MH_OK)
+        return;
+    g_hooks = 1;
+    game_log("MaxRagdolls %s, build %s %s", MAXRAGDOLLS_VERSION, __DATE__, __TIME__);
+    g_invalidate = (ThisFn)GetProcAddress(e2, "?invalidateMatrices@P_BaseObject@@IAEXXZ");
+    g_calc_world = (ThisFn)GetProcAddress(e2, "?calculateObjectToWorldMatrix@P_BaseObject@@IAEXXZ");
+    g_mesh_count = (MeshCountFn)GetProcAddress(e2, "?getTriangleMeshCount@P_VirtualObject@@QBEHXZ");
+    g_mesh = (MeshFn)GetProcAddress(e2, "?getTriangleMesh@P_VirtualObject@@QBEPAVP_TriangleMesh@@H@Z");
+    QueryPerformanceFrequency(&g_qpc_freq);
+    if (!g_invalidate || !g_calc_world) {
+        game_log("e2mfc exports missing; mod is off");
+        return;
+    }
+    view = install_hook(find_sig(kViewRva, kViewSig, sizeof kViewSig), (void*)view_detour, (void**)&g_view_begin);
+    add = install_hook((void*)GetProcAddress(e2, "?addTo@P_BaseObject@@UAEXPAVP_ObjectContainer@@@Z"),
+        (void*)add_to_detour, (void**)&g_add_to);
+    die = install_hook(find_sig(kDieRva, kDieSig, sizeof kDieSig), (void*)die_detour, (void**)&g_die);
+    camera = install_hook(find_sig(kCameraRva, kCameraSig, sizeof kCameraSig), (void*)camera_detour, &g_camera_orig);
+    explosion = install_hook(find_sig(kExplosionRva, kExplosionSig, sizeof kExplosionSig),
+        (void*)explosion_detour, (void**)&g_explode);
+    bullet = install_hook(find_sig(kBulletRva, kBulletSig, sizeof kBulletSig), (void*)bullet_detour, (void**)&g_bullet);
+    flight = install_hook(find_sig(kFlightRva, kFlightSig, sizeof kFlightSig), (void*)flight_detour, (void**)&g_flight);
+    bone = install_hook(find_sig(kBoneRva, kBoneSig, sizeof kBoneSig), (void*)bone_detour, (void**)&g_bone);
+    g_set_place = (SetPlaceFn)find_sig(kSetPlaceRva, kSetPlaceSig, sizeof kSetPlaceSig);
+    g_refresh = (ThisFn)find_sig(kRefreshRva, kRefreshSig, sizeof kRefreshSig);
+    settled = install_hook(find_sig(kSettleRva, kSettleSig, sizeof kSettleSig), (void*)settle_detour, (void**)&g_settle);
+    game_log("hooks view %d add %d die %d camera %d explosion %d bullet %d flight %d bone %d place %d", view, add,
+        die, camera, explosion, bullet, flight, bone, g_set_place && g_refresh);
+    played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
+    game_log("hooks settle %d play %d", settled, played);
+}
+
+/* The JPEG library in rlmfc.dll asks the processor how far its queries go and
+   keeps only the low four bits of the answer. Current processors answer with a
+   multiple of 16, the library takes that for "none" and levels stop loading.
+   The bits are left whole, in memory only: the file is not touched. */
+static void fix_jpeg(void) {
+    /* mov eax, [ebp-24h]; and eax, 0Fh; mov [ebp-24h], eax; je */
+    static const unsigned char kAsShipped[] = { 0x8B, 0x45, 0xDC, 0x83, 0xE0, 0x0F, 0x89, 0x45, 0xDC, 0x0F, 0x84 };
+    static const unsigned char kMended[] = { 0x8B, 0x45, 0xDC, 0x90, 0x90, 0x90, 0x89, 0x45, 0xDC, 0x0F, 0x84 };
+    unsigned char* lib = (unsigned char*)GetModuleHandleW(L"rlmfc.dll");
+    unsigned char now[sizeof kAsShipped];
+    unsigned char* mask;
+    DWORD old;
+    if (!lib || !rd(lib + kJpegRva - 3, now, sizeof now)) {
+        game_log("jpeg: no rlmfc.dll to look at");
+        return;
+    }
+    if (!memcmp(now, kMended, sizeof now)) {
+        game_log("jpeg: rlmfc.dll is mended already");
+        return;
+    }
+    mask = lib + kJpegRva;
+    if (memcmp(now, kAsShipped, sizeof now) || !VirtualProtect(mask, 3, PAGE_EXECUTE_READWRITE, &old)) {
+        game_log("jpeg: rlmfc.dll is left alone");
+        return;
+    }
+    memset(mask, 0x90, 3);
+    VirtualProtect(mask, 3, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), mask, 3);
+    game_log("jpeg: rlmfc.dll mended in memory");
+}
+
+void game_boot(void) {
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    HMODULE self = NULL;
+    if (n == 0 || n >= MAX_PATH)
+        return;
+    if (!wcsrchr(exe, L'\\') || _wcsicmp(wcsrchr(exe, L'\\'), L"\\maxpayne.exe") != 0)
+        return;
+    /* The renderer DLL may free d3d8.dll while the hooks stay in place. */
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)game_boot, &self);
+    if (wcslen(exe) + 8 < MAX_PATH) {
+        wcscpy_s(wcsrchr(exe, L'\\') + 1, MAX_PATH - (wcsrchr(exe, L'\\') + 1 - exe), L"MaxRagdolls.ini");
+        config_load(exe);
+    }
+    fix_jpeg();
+    install_hooks();
+}

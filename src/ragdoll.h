@@ -1,0 +1,71 @@
+#ifndef MAXRAGDOLLS_RAGDOLL_H
+#define MAXRAGDOLLS_RAGDOLL_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void ragdoll_drop_all(void);
+int ragdoll_has(void* character);
+/* Takes over a dead character. Bodies are built at once when the model has a
+   known place, otherwise at its next draw. With `follow` the game's own death
+   animation plays for that many seconds first, and the bodies take over its
+   speed. */
+int ragdoll_spawn(void* character, float follow);
+/* The animation playing is the burning one: a bullet or an explosion ends it,
+   which they do not do to any other. */
+void ragdoll_burning(void* character);
+/* How much of the animation's speed the bodies keep, 1 unless set. */
+void ragdoll_carry(void* character, float share);
+/* The renderer has just placed a model: write the physics pose into its bones. */
+void ragdoll_place(void* top, const float placement[12]);
+void ragdoll_advance(float seconds);
+/* The renderer has just placed a man who is not a corpse: flying bodies bounce
+   off him. `top` is his model, `feet` its place, the rest his bones. */
+void ragdoll_man(void* top, const float feet[3], const float knees[3], const float pelvis[3], const float head[3]);
+/* How many bodies there are, and how many of them are moving. */
+int ragdoll_count(int* moving);
+/* Matrix of a named bone of a corpse, posed as it is drawn: relative to `place`,
+   or in level space when that is NULL. 0 when the character is not a corpse of
+   ours, has not been drawn or has no such bone. */
+int ragdoll_bone(void* character, const char* name, const float place[12], float m[12]);
+/* Adds `velocity` in m/s to one part; the joints drag the rest along. Hits add
+   up, but never drive the body as a whole faster than `limit` that way. */
+void ragdoll_hit(void* character, int part, const float velocity[3], float limit);
+/* Does the path pass through this corpse as it lies now, within `margin` of a
+   part? Gives the first such part and how far down the path it is, 0..1. */
+int ragdoll_segment(void* character, const float from[3], const float to[3], float margin,
+    int* part, float* along);
+/* The pressure wave of an explosion: a corpse whose pelvis is within `inner`
+   metres is thrown away from the centre at `peak` m/s, one further out slower,
+   down to `rim` at `outer`; nearer than `from` and beyond `outer` nothing. Bodies
+   behind a wall are left alone. A body already lying is tossed up instead, at
+   `lift` times that speed; 0 sweeps it like the others. `bursting` marks a real
+   explosion, which knocks a burning man out of his animation. */
+void ragdoll_wave(const float center[3], float from, float inner, float outer, float peak, float rim, float lift,
+    int bursting);
+/* The man was moving at this speed when he died, and so does his body. */
+void ragdoll_moving(void* character, const float velocity[3]);
+/* Where the player's feet are this frame, or NULL: walking through the lying he
+   brushes them aside, as the other men do. */
+void ragdoll_player(const float feet[3]);
+
+struct RagdollState {
+    int built;
+    int awake;
+    float max_gap;    /* joint separation, metres */
+    float min_flex;   /* knees and elbows, degrees; negative bends backwards */
+    float max_flex;
+    float max_speed;
+    float lowest;     /* lowest part centre above the floor */
+    float pelvis[3];
+    float identity_mm;   /* error of the untouched pose at build time */
+    float identity_deg;
+};
+int ragdoll_state(void* character, struct RagdollState* out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

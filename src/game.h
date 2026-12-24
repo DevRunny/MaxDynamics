@@ -1,0 +1,60 @@
+#ifndef MAXRAGDOLLS_GAME_H
+#define MAXRAGDOLLS_GAME_H
+
+#include "bones.h"
+
+/* Everything the physics needs to know about the engine. A matrix is twelve
+   floats: the X, Y and Z axes, then the translation. world = parent * local. */
+
+#define RAG_MAX_NODES 128
+
+/* All positions are in one system for the whole level, whatever room a thing
+   is in. */
+
+struct GameSkeleton {
+    void* top;                  /* model root the renderer places each draw */
+    void* node[RAG_MAX_NODES];  /* skeleton subtree, parents first; [0] is the skeleton */
+    int parent[RAG_MAX_NODES];  /* index into node[], -1 for [0] */
+    int count;
+    int part[RAGDOLL_PARTS];    /* index into node[], -1 when missing */
+    int neck;                   /* optional helper bones, -1 when missing */
+    int toe[2];                 /* right, left */
+};
+
+void game_boot(void);
+void game_log(const char* fmt, ...);
+
+int game_skeleton(void* character, struct GameSkeleton* out);
+int game_is_dead(const void* character);
+/* The same engine objects, and the character is still dead. */
+int game_skeleton_alive(void* character, const struct GameSkeleton* skel);
+/* Where the renderer last put this model. 0 when it has not been drawn yet. */
+int game_placement(const void* top, float out[12]);
+void game_node_name(const void* node, char* out, int cap);
+void game_read_local(const void* node, float m[12]);
+void game_write_local(void* node, const float m[12]);
+/* Places the model root; `m` is in the level's common coordinates. */
+void game_write_top(void* node, const float m[12]);
+/* Makes the engine rebuild world matrices for the node and everything below. */
+void game_invalidate(void* node);
+/* The world matrix as the engine computes it. Used to check our own math. */
+int game_engine_world(void* node, float m[12]);
+/* Static triangles near a point, nine floats each, in level coordinates.
+   Only meaningful once a model has been drawn. Returns the triangle count.
+   `body` holds points of the character's upper body, three floats each: small
+   things that touch them are what he wears or holds, and never obstacles. */
+int game_level_triangles(void* character, const float* body, int points, const float center[3], float reach,
+    float* out, int max_triangles);
+/* Moves a dead character to where his body is, from room to room: the game
+   draws only those who stand in a room that is in sight. `ground` is the height
+   of the floor under him. */
+void game_follow(void* character, const float at[3], float ground);
+
+void* game_player(void);
+/* WEAPONID_* of the weapon a character holds, 0 when unknown. */
+int game_weapon_id(const void* character);
+int game_aim_ray(float eye[3], float dir[3]);
+/* Level position of a named bone of a drawn character. */
+int game_bone_point(void* character, const char* name, float out[3]);
+
+#endif

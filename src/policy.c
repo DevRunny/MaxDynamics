@@ -1,0 +1,611 @@
+/* When a corpse appears and what pushes it. All speeds are in m/s. A corpse
+   moves only when a bullet reaches it: the game's own report for the living,
+   the bullet's real path for the lying. The reference is Max Payne 2: the
+   explosion waves follow its database, and a bullet gives a small spot of the
+   body what Max Payne 2 would, half of its own damage there in m/s, tilted a
+   little upwards. */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <math.h>
+#include <string.h>
+#include "bones.h"
+#include "policy.h"
+#include "game.h"
+#include "ragdoll.h"
+#include "config.h"
+
+enum {
+    kVolleyMs = 150,     /* hits this close to the death throw the body together */
+    kHits = 32,
+    kDead = 48,
+    kFlights = 64,       /* projectiles followed at once */
+    kBurning = 16,       /* living characters remembered as on fire */
+    kBurnMs = 1500,      /* a death this soon after fire damage is by burning */
+    kFireDamage = 2,     /* the game's damage type of flames */
+    kPassed = 4          /* characters one bullet can go through */
+};
+
+static const float kPushScale = 1.0f;   /* 1 is Max Payne 2 */
+/* The fastest a bullet may drive the body as a whole, along the shot. */
+static const float kKillLimit = 7.0f;
+static const float kCorpseLimit = 4.0f;
+/* An automatic weapon holds the body at its limit for as long as it fires. */
+static const float kBurstLimit = 2.0f;
+static const float kHitRise = 0.4f;     /* Max Payne 2 tilts every hit up */
+static const float kMinRise = 0.25f;    /* a shot from above still moves a lying body */
+/* The game may stop a bullet at the skin, a little short of the capsules. */
+static const float kSkin = 0.04f;
+static const float kOvershoot = 0.15f;
+/* Speed of bullets fired into corpses by anyone but the player. */
+static const int kOthersWeapon = 8;
+
+/* P_PressureWave(full-speed radius, reach, speed there, speed at the edge);
+   nothing happens nearer than `from`. Max Payne's grenade reaches further than
+   the one of Max Payne 2, so the wave goes on, weaker, as its second blast.
+   Max Payne 2 has 9 m/s for a grenade, but mostly upwards; sent sideways that
+   carries a man ten metres. So the men it kills fly off to the side, and the
+   bodies already lying are tossed up: `lift` is their upward speed per m/s of
+   the wave, about 2 m of height next to a grenade. */
+struct wave { float from, inner, outer, peak, rim, lift; };
+static const struct wave kGrenadeWave = { 0.0f, 2.0f, 5.0f, 7.0f, 3.0f, 0.9f };
+static const struct wave kFarWave = { 5.0f, 5.0f, 10.0f, 3.0f, 1.0f, 0.9f };
+static const struct wave kMolotovWave = { 0.0f, 1.0f, 1.5f, 2.0f, 1.0f, 0.6f };
+static const struct wave kMeleeWave = { 0.0f, 0.5f, 1.0f, 0.5f, 0.49f, 0.0f };
+
+/* Speed one bullet gives the bone it hits, half of Max Payne 2's bullet
+   damage, and milliseconds between shots. */
+struct weapon { float speed; int interval; };
+
+/* Weapon numbers are the game's WEAPONID_* values. */
+static struct weapon weapon_of(int id) {
+    static const struct weapon kWeapons[] = {
+        { 8.5f, 200 },  /* unknown */
+        { 1.8f, 500 },  /* lead pipe */
+        { 2.2f, 500 },  /* baseball bat */
+        { 8.5f, 200 },  /* Beretta */
+        { 8.5f, 110 },  /* two Berettas */
+        { 20.5f, 450 }, /* Desert Eagle */
+        { 4.5f, 400 },  /* sawed-off, per pellet */
+        { 4.5f, 900 },  /* pump shotgun, per pellet */
+        { 6.0f, 80 },   /* Ingram */
+        { 6.0f, 45 },   /* two Ingrams */
+        { 11.5f, 90 },  /* Colt Commando, "mp5" to the game */
+        { 4.5f, 250 },  /* Jackhammer, per pellet */
+        { 0.0f, 500 },  /* Molotov: thrown, pushes with its wave */
+        { 0.0f, 500 },  /* grenade */
+        { 0.0f, 500 },  /* M79 */
+        { 35.0f, 1500 } /* sniper rifle */
+    };
+    if (id < 0 || id >= (int)(sizeof kWeapons / sizeof kWeapons[0]))
+        id = 0;
+    return kWeapons[id];
+}
+
+/* How many times as hard as usual a weapon throws, as the player has set it:
+   its own strength against the weight of bodies. */
+static float force(int id) {
+    return config_push(id) / config_weight();
+}
+
+/* The speed one bullet of a weapon gives. The limits on the body as a whole go
+   up and down with the same settings. */
+static float push_speed(int id) {
+    return weapon_of(id).speed * kPushScale * force(id);
+}
+
+static float kill_limit(int id) {
+    return kKillLimit * force(id);
+}
+
+static float corpse_limit(int id) {
+    return (weapon_of(id).interval < 150 ? kBurstLimit : kCorpseLimit) * force(id);
+}
+
+static int g_inside;       /* BLAST_* while the game's explosion code runs */
+static int g_blast_weapon; /* and the weapon it came from */
+
+/* Bullets into the living, kept in case one of them is the last. */
+struct hit {
+    void* character;
+    DWORD tick;
+    int part;      /* -1 when the game named no bone */
+    int weapon;
+    float dir[3];
+};
+static struct hit g_hit[kHits];
+static int g_next_hit;
+
+static struct dead {
+    void* character;
+    DWORD tick;
+} g_dead[kDead];
+static int g_next_dead;
+
+/* One record per projectile in the air, so a bullet pushes a body once. */
+static struct flight {
+    void* projectile;
+    DWORD tick;
+    float end[3];           /* where it was left; a new shot starts elsewhere */
+    int weapon;             /* what fired it, noted when it first moved */
+    float way[3];           /* where it is going now, zero when unknown */
+    void* done[kPassed];    /* characters this bullet has already dealt with */
+    int next_done;
+} g_flight[kFlights];
+/* The projectile the game is moving right now, and the corpse hit it reports
+   while doing so. */
+static struct flight* g_moving;
+static void* g_reported;
+static int g_reported_part;
+static float g_reported_dir[3]; /* zero when the shooter's line is unknown */
+
+/* The living who have just taken fire damage. */
+static struct burning {
+    void* character;
+    DWORD tick;
+} g_burning[kBurning];
+static int g_next_burning;
+
+static struct burning* find_burning(const void* character) {
+    int i;
+    for (i = 0; i < kBurning; i++)
+        if (g_burning[i].character == character)
+            return &g_burning[i];
+    return NULL;
+}
+
+static void set_on_fire(void* character, int on_fire) {
+    struct burning* b = find_burning(character);
+    if (!on_fire) {
+        if (b)
+            b->character = NULL;
+        return;
+    }
+    if (!b) {
+        b = &g_burning[g_next_burning];
+        g_next_burning = (g_next_burning + 1) % kBurning;
+    }
+    b->character = character;
+    b->tick = GetTickCount();
+}
+
+static int on_fire(const void* character) {
+    const struct burning* b = find_burning(character);
+    return b && (int)(GetTickCount() - b->tick) <= kBurnMs;
+}
+
+static struct dead* find_dead(const void* character) {
+    int i;
+    for (i = 0; i < kDead; i++)
+        if (g_dead[i].character == character)
+            return &g_dead[i];
+    return NULL;
+}
+
+static int passed(const struct flight* f, const void* character) {
+    int i;
+    for (i = 0; i < kPassed; i++)
+        if (f->done[i] == character)
+            return 1;
+    return 0;
+}
+
+static void mark(struct flight* f, void* character) {
+    if (!f || passed(f, character))
+        return;
+    f->done[f->next_done] = character;
+    f->next_done = (f->next_done + 1) % kPassed;
+}
+
+/* The velocity a hit of `speed` along `dir` gives the struck bone. */
+static void push_of(const float dir[3], float speed, float out[3]) {
+    float v[3];
+    float length;
+    v[0] = dir[0];
+    v[1] = dir[1] + kHitRise;
+    v[2] = dir[2];
+    if (v[1] < kMinRise)
+        v[1] = kMinRise;
+    length = (float)sqrt((double)(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+    out[0] = v[0] * speed / length;
+    out[1] = v[1] * speed / length;
+    out[2] = v[2] * speed / length;
+}
+
+/* The bone closest to the aim line, for when the game names none. */
+static int struck_part(void* character, const float eye[3], const float dir[3]) {
+    static const struct { const char* bone; int part; } kAim[] = {
+        { "Head", 2 }, { "Torso", 1 }, { "Pelvis", 0 },
+        { "LoArm-R", 4 }, { "LoArm-L", 7 }, { "LoLeg-R", 10 }, { "LoLeg-L", 13 }
+    };
+    float best = 0.8f * 0.8f;
+    int i, part = 1;
+    for (i = 0; i < (int)(sizeof kAim / sizeof kAim[0]); i++) {
+        float p[3], v[3], t, d;
+        if (!game_bone_point(character, kAim[i].bone, p))
+            continue;
+        v[0] = p[0] - eye[0];
+        v[1] = p[1] - eye[1];
+        v[2] = p[2] - eye[2];
+        t = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+        if (t < 0.0f)
+            continue;
+        v[0] -= dir[0] * t;
+        v[1] -= dir[1] * t;
+        v[2] -= dir[2] * t;
+        d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (d < best) {
+            best = d;
+            part = kAim[i].part;
+        }
+    }
+    return part;
+}
+
+/* The part a bone of the game belongs to. Bones we do not simulate (a coat,
+   a belt) go to the nearest part; -1 when the game names none. */
+static int part_of(void* character, const char* bone) {
+    float at[3], p[3], best = 1.0e9f;
+    int i, part = -1;
+    if (!bone[0])
+        return -1;
+    for (i = 0; i < RAGDOLL_PARTS; i++)
+        if (!_stricmp(bone, kBoneName[i]))
+            return i;
+    if (!_stricmp(bone, "Neck"))
+        return 2;
+    if (!_stricmp(bone, "Toe-R"))
+        return 11;
+    if (!_stricmp(bone, "Toe-L"))
+        return 14;
+    if (!game_bone_point(character, bone, at))
+        return -1;
+    for (i = 0; i < RAGDOLL_PARTS; i++) {
+        float d;
+        if (!game_bone_point(character, kBoneName[i], p))
+            continue;
+        d = (p[0] - at[0]) * (p[0] - at[0]) + (p[1] - at[1]) * (p[1] - at[1]) + (p[2] - at[2]) * (p[2] - at[2]);
+        if (d < best) {
+            best = d;
+            part = i;
+        }
+    }
+    return part;
+}
+
+/* Which way a hit pushes: as the bullet in the air is going. Without one, the
+   player's goes along the aim and anyone else's from the shooter to the victim.
+   The camera alone will not do: it leaves the aim to watch a sniper bullet. */
+static int hit_direction(void* victim, void* shooter, float dir[3]) {
+    float eye[3], from[3], to[3];
+    if (g_moving && (g_moving->way[0] != 0.0f || g_moving->way[1] != 0.0f || g_moving->way[2] != 0.0f)) {
+        memcpy(dir, g_moving->way, sizeof g_moving->way);
+        return 1;
+    }
+    if (shooter && shooter == game_player() && game_aim_ray(eye, dir))
+        return 1;
+    if (shooter && shooter != victim && game_bone_point(shooter, "Pelvis", from)
+        && game_bone_point(victim, "Pelvis", to)) {
+        float length;
+        dir[0] = to[0] - from[0];
+        dir[1] = to[1] - from[1];
+        dir[2] = to[2] - from[2];
+        length = (float)sqrt((double)(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]));
+        if (length > 0.1f) {
+            dir[0] /= length;
+            dir[1] /= length;
+            dir[2] /= length;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* One bullet into a corpse. */
+static void hit_corpse(void* character, int part, int weapon, const float dir[3]) {
+    struct dead* dead = find_dead(character);
+    int volley = dead && (int)(GetTickCount() - dead->tick) <= kVolleyMs;
+    float push[3];
+    float speed = push_speed(weapon);
+    if (speed <= 0.0f)
+        return;
+    push_of(dir, speed, push);
+    ragdoll_hit(character, part < 0 ? 1 : part, push, volley ? kill_limit(weapon) : corpse_limit(weapon));
+    game_log("corpse hit %p weapon %d part %d way %.2f %.2f %.2f", character, weapon, part, dir[0], dir[1], dir[2]);
+}
+
+void policy_flight_begin(void* projectile, const float from[3], int by_player, int other, const float way[3]) {
+    struct flight* f = NULL;
+    struct flight* oldest = &g_flight[0];
+    int i;
+    g_moving = NULL;
+    g_reported = NULL;
+    if (!from)
+        return;
+    for (i = 0; i < kFlights; i++) {
+        if (g_flight[i].projectile == projectile) {
+            f = &g_flight[i];
+            break;
+        }
+        if (!g_flight[i].projectile || (oldest->projectile && (int)(g_flight[i].tick - oldest->tick) < 0))
+            oldest = &g_flight[i];
+    }
+    if (!f || fabs(f->end[0] - from[0]) + fabs(f->end[1] - from[1]) + fabs(f->end[2] - from[2]) > 0.01) {
+        /* A new shot, possibly in a projectile the game reuses. */
+        if (!f)
+            f = oldest;
+        memset(f, 0, sizeof *f);
+        f->projectile = projectile;
+        memcpy(f->end, from, sizeof f->end);
+        /* Later the player may hold something else, and a bullet that passes
+           through a body is no longer his in the game's eyes. */
+        f->weapon = by_player ? game_weapon_id(game_player()) : other ? other : kOthersWeapon;
+    }
+    f->tick = GetTickCount();
+    if (way)
+        memcpy(f->way, way, sizeof f->way);
+    else
+        memset(f->way, 0, sizeof f->way);
+    g_moving = f;
+}
+
+/* The corpse the path reaches first. Gives the part and the direction. */
+static void* first_on_path(const struct flight* f, const float from[3], const float to[3],
+    int* part, float dir[3]) {
+    void* character = NULL;
+    float way[3], end[3], length, best = 2.0f;
+    int i;
+
+    for (i = 0; i < 3; i++)
+        way[i] = to[i] - from[i];
+    length = (float)sqrt((double)(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]));
+    /* Standing still, or moved by a level load. */
+    if (!(length > 0.001f && length < 100.0f))
+        return NULL;
+    for (i = 0; i < 3; i++) {
+        dir[i] = way[i] / length;
+        end[i] = to[i] + dir[i] * kOvershoot;
+    }
+    for (i = 0; i < kDead; i++) {
+        void* dead = g_dead[i].character;
+        float along;
+        int p;
+        if (!dead || passed(f, dead))
+            continue;
+        if (ragdoll_segment(dead, from, end, kSkin, &p, &along) && along < best) {
+            best = along;
+            *part = p;
+            character = dead;
+        }
+    }
+    return character;
+}
+
+void policy_flight_end(const float from[3], const float to[3]) {
+    struct flight* f = g_moving;
+    void* reported = g_reported;
+    void* character = NULL;
+    float dir[3] = { 0, 0, 0 };
+    int part = -1;
+
+    g_moving = NULL;
+    g_reported = NULL;
+    if (!f)
+        return;
+    if (from && to) {
+        memcpy(f->end, to, sizeof f->end);
+        character = first_on_path(f, from, to, &part, dir);
+    }
+    if (!character) {
+        /* The game says it hit a corpse the path missed: a coat, a skirt, or a
+           bullet it did not move in the frame it struck. */
+        if (!reported || passed(f, reported))
+            return;
+        character = reported;
+        part = g_reported_part;
+        memcpy(dir, g_reported_dir, sizeof dir);
+        if (dir[0] == 0.0f && dir[1] == 0.0f && dir[2] == 0.0f)
+            return;
+    }
+    mark(f, character);
+    hit_corpse(character, part, f->weapon, dir);
+}
+
+void policy_on_bullet(void* character, void* shooter, int dead, float health, float damage, int type,
+    const char* bone) {
+    float dir[3];
+    int weapon, part;
+
+    if (!character)
+        return;
+    weapon = game_weapon_id(shooter);
+    part = part_of(character, bone);
+    game_log("hit %p by %p%s weapon %d damage %.0f type %d bone '%s' health %.0f flight %d", character, shooter,
+        shooter == game_player() ? " (player)" : "", weapon, damage, type, bone, health, g_moving != NULL);
+
+    if (!dead)
+        set_on_fire(character, type == kFireDamage);
+    /* Flames push nothing, whatever the one who lit them holds by now. */
+    if (type == kFireDamage)
+        return;
+
+    if (dead) {
+        if (!ragdoll_has(character))
+            return;
+        if (g_moving) {
+            /* Where the bullet flies decides, once it has moved. */
+            g_reported = character;
+            g_reported_part = part;
+            if (!hit_direction(character, shooter, g_reported_dir))
+                memset(g_reported_dir, 0, sizeof g_reported_dir);
+        } else if (hit_direction(character, shooter, dir)) {
+            hit_corpse(character, part, weapon, dir);
+        }
+        return;
+    }
+    /* This bullet has had its say: it must not push the corpse it makes. */
+    mark(g_moving, character);
+    if (hit_direction(character, shooter, dir)) {
+        struct hit* h = &g_hit[g_next_hit];
+        g_next_hit = (g_next_hit + 1) % kHits;
+        h->character = character;
+        h->tick = GetTickCount();
+        h->part = part;
+        h->weapon = weapon;
+        memcpy(h->dir, dir, sizeof h->dir);
+    }
+}
+
+/* Throws a new corpse with the bullets that have just hit it. Returns how many
+   there were. */
+static int push_hits(void* character, int unnamed_part) {
+    DWORD now = GetTickCount();
+    int count = 0, i;
+
+    for (i = 0; i < kHits; i++) {
+        /* Oldest first: the next free slot holds the oldest hit. */
+        struct hit* h = &g_hit[(g_next_hit + i) % kHits];
+        float speed, push[3];
+        if (h->character != character)
+            continue;
+        h->character = NULL;
+        if ((int)(now - h->tick) > kVolleyMs)
+            continue;
+        speed = push_speed(h->weapon);
+        count++;
+        if (speed <= 0.0f)
+            continue;
+        push_of(h->dir, speed, push);
+        ragdoll_hit(character, h->part < 0 ? unnamed_part : h->part, push, kill_limit(h->weapon));
+        game_log("death hit %p weapon %d part %d way %.2f %.2f %.2f", character, h->weapon,
+            h->part < 0 ? unnamed_part : h->part, h->dir[0], h->dir[1], h->dir[2]);
+    }
+    return count;
+}
+
+/* How fast the player goes: he may die in the middle of a dive. */
+static struct { float at[3], velocity[3], time; int known; } g_run;
+
+static void watch_run(const float pelvis[3], float dt) {
+    float way = 0.0f;
+    int i;
+    g_run.time += dt;
+    if (g_run.known && g_run.time < 0.04f)
+        return;
+    for (i = 0; i < 3; i++) {
+        g_run.velocity[i] = g_run.known ? (pelvis[i] - g_run.at[i]) / g_run.time : 0.0f;
+        way += g_run.velocity[i] * g_run.velocity[i];
+        g_run.at[i] = pelvis[i];
+    }
+    /* Nobody is that fast: he was moved. */
+    if (way > 15.0f * 15.0f)
+        memset(g_run.velocity, 0, sizeof g_run.velocity);
+    g_run.time = 0.0f;
+    g_run.known = 1;
+}
+
+void policy_on_death(void* character) {
+    float eye[3] = { 0, 0, 0 };
+    float dir[3] = { 0, 0, 0 };
+    float pelvis[3] = { 0, 0, 0 };
+    struct dead* dead;
+    int weapon, part = 1, known, count, burning, i;
+    int player = character == game_player();
+
+    if (!character)
+        return;
+
+    weapon = game_weapon_id(game_player());
+    known = game_bone_point(character, "Pelvis", pelvis);
+    if (!player && game_aim_ray(eye, dir) && known)
+        part = struck_part(character, eye, dir);
+    game_log("kill %p%s weapon %d blast %d part %d pelvis %d %.2f %.2f %.2f",
+        character, player ? " (player)" : "", weapon, g_inside, part, known, pelvis[0], pelvis[1], pelvis[2]);
+
+    /* Killed by the flames or while in them: he burns before he drops. */
+    burning = g_inside == BLAST_FIRE || (g_inside == BLAST_NONE && on_fire(character));
+    set_on_fire(character, 0);
+    if (!ragdoll_spawn(character, g_inside == BLAST_EXPLOSION ? config_blast_time()
+                                  : burning ? config_burn_time() : 0.0f))
+        return;
+    if (burning)
+        ragdoll_burning(character);
+    if (player && g_run.known)
+        ragdoll_moving(character, g_run.velocity);
+    dead = find_dead(character);
+    if (!dead) {
+        dead = &g_dead[g_next_dead];
+        g_next_dead = (g_next_dead + 1) % kDead;
+    }
+    dead->character = character;
+    dead->tick = GetTickCount();
+    /* The game's blown-away animation is part of the explosion's push. */
+    if (g_inside == BLAST_EXPLOSION)
+        ragdoll_carry(character, force(g_blast_weapon) < 1.0f ? force(g_blast_weapon) : 1.0f);
+
+    /* An explosion throws with its wave, which follows; fire only burns. */
+    if (g_inside == BLAST_EXPLOSION || burning) {
+        for (i = 0; i < kHits; i++)
+            if (g_hit[i].character == character)
+                g_hit[i].character = NULL;
+        return;
+    }
+    count = push_hits(character, part);
+    if (count)
+        game_log("kill %p thrown by %d bullets", character, count);
+}
+
+/* The weapon behind an explosion, going by what fired the projectile. */
+static int blast_weapon(int kind, const void* projectile) {
+    int weapon = 0, i;
+    for (i = 0; i < kFlights; i++)
+        if (g_flight[i].projectile == projectile)
+            weapon = g_flight[i].weapon;
+    if (kind == BLAST_FIRE)
+        return 12;                          /* Molotov */
+    if (kind == BLAST_MELEE) {
+        /* A swing may have no projectile of its own: the weapon in the player's hands. */
+        if (!weapon)
+            weapon = game_weapon_id(game_player());
+        return weapon == 1 || weapon == 2 ? weapon : 0;
+    }
+    return weapon == 14 ? 14 : 13;          /* M79, otherwise a grenade */
+}
+
+int policy_before_explosion(int kind, const void* projectile) {
+    g_inside = kind;
+    g_blast_weapon = blast_weapon(kind, projectile);
+    return g_blast_weapon;
+}
+
+void policy_after_explosion(int kind, int weapon, const float center[3], float outer) {
+    const struct wave* w = NULL;
+    float times = force(weapon);
+    g_inside = BLAST_NONE;
+    /* A grenade goes off twice, at 5 m and then at 10 m; a Molotov burns in
+       many small steps after its first 5 m burst and gets one wave. */
+    if (kind == BLAST_EXPLOSION)
+        w = outer <= 5.5f ? &kGrenadeWave : &kFarWave;
+    else if (kind == BLAST_FIRE && outer >= 4.5f)
+        w = &kMolotovWave;
+    else if (kind == BLAST_MELEE)
+        w = &kMeleeWave;
+    if (w && times > 0.0f)
+        ragdoll_wave(center, w->from, w->inner, w->outer, w->peak * times, w->rim * times, w->lift,
+            kind == BLAST_EXPLOSION);
+}
+
+/* A player walking through a corpse nudges it. */
+void policy_frame(float dt) {
+    float pelvis[3];
+    void* player = game_player();
+    if (!player || game_is_dead(player) || !game_bone_point(player, "Pelvis", pelvis)) {
+        ragdoll_player(NULL);
+        g_run.known = 0;
+        g_run.time = 0.0f;
+        return;
+    }
+    watch_run(pelvis, dt);
+    pelvis[1] -= 0.95f;
+    ragdoll_player(pelvis);
+}

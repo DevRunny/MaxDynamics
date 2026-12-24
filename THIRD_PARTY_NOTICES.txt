@@ -1,0 +1,11 @@
+Third-party libraries built into MaxRagdolls:
+
+Jolt Physics
+  Copyright 2021 Jorrit Rouwe
+  MIT License. Full text: third_party/JoltPhysics/LICENSE
+
+MinHook
+  Copyright (C) 2009-2017 Tsuda Kageyu
+  BSD 2-Clause License. Full text: third_party/minhook/LICENSE.txt
+
+Their sources come from the authors' repositories and are compiled here.

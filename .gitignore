@@ -1,0 +1,11 @@
+# Built here, not stored.
+/build/
+/dist/
+/d3d8.dll
+/d3d8.exp
+/d3d8.lib
+*.obj
+
+# Written by the game.
+MaxRagdolls.ini
+MaxRagdolls.log
