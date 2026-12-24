@@ -18,7 +18,9 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -211,6 +213,12 @@ constexpr float kShoulderInset = 0.06f;
 constexpr float kPast = 0.052f;
 constexpr float kWidest = 3.107f;
 constexpr float kEase = 0.5f;     /* seconds in which such a limit closes to normal */
+/* Parts which are inside each other, as a man may die, do not collide until
+   they are apart. They are pushed there, no faster than the first, m/s. After
+   the second, seconds, they collide again wherever they are. */
+constexpr float kPartSpeed = 0.6f;
+constexpr float kPartTime = 3.0f;
+constexpr float kTouching = 0.02f;   /* this deep, m, they can collide again */
 
 class BroadMap final : public BroadPhaseLayerInterface {
 public:
@@ -342,12 +350,14 @@ struct Doll {
     TwoBodyConstraint* constraint[RAGDOLL_PARTS];  /* owned by the ragdoll */
     float ease = 0.0f;             /* seconds the limits still take to close */
     Vec3 shoulder_a, shoulder_b;   /* the shoulders' capsule in the torso body frame */
+    Vec3 way_out[2];               /* torso body frame: where an arm sunk in the chest leaves it */
     bool shoulders = false;
     Vec3 arm_rest[2];              /* torso body frame: the middle of each shoulder's reach */
     Ref<GroupFilterTable> filter;  /* which parts of this body collide */
     int group_of[RAGDOLL_PARTS];   /* a part's number in it */
-    uint32 solid[RAGDOLL_PARTS];   /* parts an arm part collides with, as built */
-    float loose = 0.0f;            /* seconds the arms still pass through them */
+    uint32 apart[RAGDOLL_PARTS];   /* bit k: not colliding with the later part k until they part */
+    float parting = 0.0f;          /* seconds of pushing them apart left */
+    float loose = 0.0f;            /* seconds tossed arms still pass through the rest */
     Push pending[kMaxPushes];
     int pending_count = 0;
     Vec3 blow = Vec3::sZero();     /* throw of an explosion that came before the bodies */
@@ -543,13 +553,24 @@ Vec3 segment_end(const Doll& d, int part, const Vec3* origin, Vec3Arg forward) {
     }
 }
 
+/* A part's capsule stops short of the joints it runs between: the ends of the
+   line down its middle. */
+void core(Vec3& a, Vec3& b, float radius) {
+    Vec3 middle = (a + b) * 0.5f, way = b - a;
+    float length = way.Length();
+    way = length > 0.001f ? way / length : Vec3::sAxisY();
+    float half = max(length * 0.5f - radius * 0.6f, 0.01f);
+    a = middle - way * half;
+    b = middle + way * half;
+}
+
 RefConst<Shape> capsule(Vec3Arg a, Vec3Arg b, float radius, Mat44Arg body_inverse) {
     Vec3 la = body_inverse * a;
     Vec3 lb = body_inverse * b;
+    core(la, lb, radius);
     Vec3 dir = lb - la;
-    float length = dir.Length();
-    float half = max(length * 0.5f - radius * 0.6f, 0.01f);
-    Quat turn = length > 0.001f ? Quat::sFromTo(Vec3::sAxisY(), dir / length) : Quat::sIdentity();
+    float half = dir.Length() * 0.5f;
+    Quat turn = Quat::sFromTo(Vec3::sAxisY(), dir.Normalized());
     RotatedTranslatedShapeSettings settings((la + lb) * 0.5f, turn, new CapsuleShape(half, radius));
     settings.SetEmbedded();
     return settings.Create().Get();
@@ -652,6 +673,7 @@ float overlap(const Doll& d, int i, int j, Vec3& from_b) {
                 a[k] = m[k] * (shoulders ? d.shoulder_a : d.axis_a[parts[k]]);
                 b[k] = m[k] * (shoulders ? d.shoulder_b : d.axis_b[parts[k]]);
                 radius[k] = shoulders ? kShoulderRadius : kRadius[parts[k]];
+                core(a[k], b[k], radius[k]);
             }
             Vec3 on_a, on_b;
             closest(a[0], b[0], a[1], b[1], on_a, on_b);
@@ -1257,17 +1279,67 @@ bool is_arm(int part) {
     return part >= kUpArmR && part <= kHandL;
 }
 
+/* Stops the parts `i` and `k` colliding until they are found apart. */
+void part(Doll& d, int i, int k) {
+    d.filter->DisableCollision(d.group_of[i], d.group_of[k]);
+    d.apart[min(i, k)] |= 1u << max(i, k);
+}
+
 /* A tossed body often lies on an arm or has one between its legs. For a moment
    the arms pass through the rest of it, so that they can get out. */
-void arms_solid(Doll& d, bool solid) {
+void free_arms(Doll& d, bool free) {
     for (int i = kUpArmR; i <= kHandL; i++) {
-        for (int j = 0; j < RAGDOLL_PARTS; j++) {
-            if (!(d.solid[i] & (1u << j)))
+        for (int k = 0; k < RAGDOLL_PARTS; k++) {
+            if (is_arm(k) || joined(i, k) || d.body[i].IsInvalid() || d.body[k].IsInvalid())
                 continue;
-            if (solid)
-                d.filter->EnableCollision(d.group_of[i], d.group_of[j]);
-            else
-                d.filter->DisableCollision(d.group_of[i], d.group_of[j]);
+            if (free) {
+                d.filter->DisableCollision(d.group_of[i], d.group_of[k]);
+                d.apart[min(i, k)] &= ~(1u << max(i, k));
+            } else {
+                part(d, i, k);
+            }
+        }
+    }
+    if (!free)
+        d.parting = kPartTime;
+}
+
+/* One step for the parts which wait to collide again. */
+void part_ways(Doll& d) {
+    BodyInterface& bi = g_world->GetBodyInterface();
+    bool push = d.parting > 0.0f && d.ragdoll->IsActive();
+    d.parting -= kStep;
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
+        for (int k = i + 1; d.apart[i] && k < RAGDOLL_PARTS; k++) {
+            if (!(d.apart[i] & (1u << k)))
+                continue;
+            Vec3 from;
+            float depth = overlap(d, i, k, from);
+            if (depth < kTouching || d.parting < 0.0f) {
+                d.filter->EnableCollision(d.group_of[i], d.group_of[k]);
+                d.apart[i] &= ~(1u << k);
+                /* Jolt keeps what it found for a pair which has not moved. */
+                bi.InvalidateContactCache(d.body[i]);
+                if (depth >= kTouching)
+                    bi.ActivateBody(d.body[i]);
+                continue;
+            }
+            if (!push)
+                continue;
+            Vec3 way = from.NormalizedOr(Vec3(bi.GetCenterOfMassPosition(d.body[i])
+                - bi.GetCenterOfMassPosition(d.body[k])).NormalizedOr(Vec3::sAxisY()));
+            /* An arm sunk to the middle of the trunk has no nearest way out of
+               it. It leaves by its own side, which the ground does not close. */
+            if (i == kTorso && is_arm(k) && d.shoulders && depth > 0.5f * (kRadius[i] + kRadius[k]))
+                way = -(bi.GetRotation(d.body[kTorso]) * d.way_out[k >= kUpArmL]);
+            Vec3 a = bi.GetLinearVelocity(d.body[i]), b = bi.GetLinearVelocity(d.body[k]);
+            float more = min(depth * 8.0f, kPartSpeed) - (a - b).Dot(way);
+            if (more <= 0.0f)
+                continue;
+            /* The lighter one gives way the more. */
+            float share = kMass[k] / (kMass[i] + kMass[k]);
+            bi.SetLinearVelocity(d.body[i], a + way * (more * share));
+            bi.SetLinearVelocity(d.body[k], b - way * (more * (1.0f - share)));
         }
     }
 }
@@ -1303,7 +1375,7 @@ void flail(Doll& d, float strength) {
     if (strength <= 0.0f)
         return;
     BodyInterface& bi = g_world->GetBodyInterface();
-    arms_solid(d, false);
+    free_arms(d, true);
     d.loose = kArmsFree;
     for (const auto& limb : kLimb) {
         int middle = limb.root + 1, end = limb.root + 2;
@@ -1419,13 +1491,34 @@ bool build(Doll& d, const float placement[12]) {
             a = origin[kUpLegL] + pelvis_up * 0.05f;
             b = origin[kUpLegR] + pelvis_up * 0.05f;
         }
-        part.SetShape(capsule(a, b, kRadius[i], inverse));
+        RefConst<Shape> shape = capsule(a, b, kRadius[i], inverse);
+        part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+        part.mMassPropertiesOverride.mMass = kMass[i];
+        if (i == kTorso && d.shoulders) {
+            Vec3 left = origin[kUpArmL] + chest_right * kShoulderInset;
+            Vec3 right_end = origin[kUpArmR] - chest_right * kShoulderInset;
+            for (int k = 0; k < 2; k++)
+                d.way_out[k] = inverse.Multiply3x3(((k ? -chest_right : chest_right) + chest_forward * 0.5f).Normalized());
+            d.shoulder_a = inverse * left;
+            d.shoulder_b = inverse * right_end;
+            StaticCompoundShapeSettings both;
+            both.SetEmbedded();
+            both.AddShape(Vec3::sZero(), Quat::sIdentity(), shape.GetPtr());
+            both.AddShape(Vec3::sZero(), Quat::sIdentity(),
+                capsule(left, right_end, kShoulderRadius, inverse).GetPtr());
+            /* The shoulders only take up room: the trunk weighs and turns as
+               its own capsule does. */
+            MassProperties own = shape->GetMassProperties();
+            own.ScaleToMass(kMass[i]);
+            Vec3 middle = shape->GetCenterOfMass();
+            shape = both.Create().Get();
+            shape = new OffsetCenterOfMassShape(shape, middle - shape->GetCenterOfMass());
+            part.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+            part.mMassPropertiesOverride = own;
+        }
+        part.SetShape(shape);
         d.axis_a[i] = inverse * a;
         d.axis_b[i] = inverse * b;
-        if (i == kTorso && d.shoulders) {
-            d.shoulder_a = inverse * (origin[kUpArmL] + chest_right * kShoulderInset);
-            d.shoulder_b = inverse * (origin[kUpArmR] - chest_right * kShoulderInset);
-        }
         part.mPosition = RVec3(origin[i]);
         part.mRotation = q;
         part.mMotionType = EMotionType::Dynamic;
@@ -1437,8 +1530,6 @@ bool build(Doll& d, const float placement[12]) {
         part.mAngularDamping = 0.20f;
         part.mMaxLinearVelocity = top_speed(i);
         part.mMaxAngularVelocity = 12.0f;
-        part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-        part.mMassPropertiesOverride.mMass = kMass[i];
 
         Joint& j = d.joint[i];
         j = Joint();
@@ -1504,18 +1595,22 @@ bool build(Doll& d, const float placement[12]) {
         m.mInertia *= ratio;
         m.mInertia.SetColumn4(3, Vec4(0, 0, 0, 1));
     }
-    settings->DisableParentChildCollisions(rest);
-    d.filter = const_cast<GroupFilterTable*>(static_cast<const GroupFilterTable*>(
-        settings->mParts[0].mCollisionGroup.GetGroupFilter()));
+    /* Only parts joined to each other never collide. */
+    Ref<GroupFilterTable> filter = new GroupFilterTable(count);
+    for (int k = 0; k < count; k++) {
+        int parent = kBoneParent[order[k]];
+        if (parent >= 0)
+            filter->DisableCollision(k, joint_of[parent]);
+        settings->mParts[k].mCollisionGroup.SetSubGroupID(k);
+        settings->mParts[k].mCollisionGroup.SetGroupFilter(filter);
+    }
+    d.filter = filter;
     d.loose = 0.0f;
+    d.parting = kPartTime;
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         d.group_of[i] = joint_of[i];
-        d.solid[i] = 0;
+        d.apart[i] = 0;
     }
-    for (int i = kUpArmR; i <= kHandL; i++)
-        for (int j = 0; j < RAGDOLL_PARTS; j++)
-            if (!is_arm(j) && joint_of[i] >= 0 && joint_of[j] >= 0 && d.filter->IsCollisionEnabled(joint_of[i], joint_of[j]))
-                d.solid[i] |= 1u << j;
 
     d.ragdoll = settings->CreateRagdoll(g_group++, d.born, g_world);
     if (d.ragdoll == nullptr)
@@ -1532,6 +1627,13 @@ bool build(Doll& d, const float placement[12]) {
                 d.constraint[i] = constraint;
     }
     d.ease = kEase;
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
+        for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
+            Vec3 from;
+            if (!d.body[i].IsInvalid() && !d.body[k].IsInvalid() && !joined(i, k) && overlap(d, i, k, from) > kTouching)
+                part(d, i, k);
+        }
+    }
     for (int n = 0; n < d.skel.count; n++)
         d.part_of_node[n] = -1;
     for (int k = 0; k < count; k++)
@@ -2071,6 +2173,10 @@ extern "C" void ragdoll_advance(float seconds) {
             if (man.top)
                 brush(man.walk);
         brush(g_player_walk);
+        for (Doll& d : g_doll)
+            if (d.live && d.built)
+                part_ways(d);
+
         /* Hard hits need substeps of 1/120 s to keep the joints shut. */
         g_world->Update(kStep, 2, g_temp, g_jobs);
         g_ahead += kStep;
@@ -2086,7 +2192,7 @@ extern "C" void ragdoll_advance(float seconds) {
                 set_limits(d, max(d.ease, 0.0f) / kEase);
             }
             if (d.loose > 0.0f && (d.loose -= kStep) <= 0.0f)
-                arms_solid(d, true);
+                free_arms(d, false);
             if (d.age < d.next_log || d.next_log > 6.0f)
                 continue;
             RagdollState s;
