@@ -49,6 +49,8 @@ enum {
     kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
     kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
     kCharacterTickRva = 0x00287F20, /* X_Character simulation, one call per actor */
+    kAccessoriesTickRva = 0x00347590, /* skin items updated inside the character tick */
+    kAccessoryBoneReturn = 0x0034772E, /* after the item's call to X_Character for its bone */
     kWeaponCheckRva = 0x0028A7DE,   /* later equipment pass tests and consumes +21D */
     kCpuCheckRva = 0x000255D0,    /* in rlmfc.dll: what the processor can do, asked once */
     kJpegRva = 0x000256ED,        /* and where that goes wrong */
@@ -91,6 +93,9 @@ static const unsigned char kPlaySig[] = {
 static const unsigned char kCharacterTickSig[] = {
     0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x2F, 0x74, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
 };
+static const unsigned char kAccessoriesTickSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xD0, 0x44, 0x7C, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
 static const unsigned char kWeaponCheckSig[] = {
     0x8A, 0x86, 0x1D, 0x02, 0, 0, 0x84, 0xC0, 0x89, 0x75, 0xEC, 0x0F,
     0x84, 0x40, 0x12, 0, 0, 0xC6, 0x86, 0x1D, 0x02, 0, 0, 0
@@ -111,6 +116,8 @@ enum {
     kPlaceOff = 0x4E,     /* its rotation and position, 12 floats */
     kRoomOff = 0x7E,      /* and its room */
     kIdOff = 0x198,       /* the number projectiles know their shooter by */
+    kAccessoriesOff = 0x39C, /* backpack, pouches and other skin items */
+    kAccessoriesOwner = 0x1C, /* character queried by the accessories for each mount */
     kAnimsOff = 0x3A0,    /* what plays his animations */
     kSkinOff = 0x718,     /* X_Character's database skin */
     kSkinRadius = 0x4C,   /* CapsuleRadius */
@@ -182,6 +189,8 @@ static ThisFn g_remove;
 static int g_dive_enabled;
 typedef void (__fastcall *CharacterTickFn)(void* character, void* edx, void* time);
 static CharacterTickFn g_character_tick;
+typedef void (__fastcall *AccessoriesTickFn)(void* items, void* edx, void* time, void* placed);
+static AccessoriesTickFn g_accessories_tick;
 static int g_knock_enabled;
 /* Log the input to the dive detector even when no dive is recognized. */
 static struct {
@@ -1457,9 +1466,9 @@ int game_bone_point(void* character, const char* name, float out[3]) {
 
 /* The game asks where a bone is to hang things on it: the backpack and pouches
    of a skin, effects. It wants the bone relative to the character's own place
-   and puts that place on top afterwards. Its answer comes from the death
-   animation, so for a corpse of ours it is replaced with the physics pose. */
-static void bone_asked(void* character, const char* name, float* out) {
+   and puts that place on top afterwards. During a fall or recovery the
+   mount must follow the displayed pose, just as it does on a corpse. */
+static void bone_asked(void* character, const char* name, float* out, int accessory) {
     static int shown_alive, shown_dead;
     char bone[32];
     float m[12], game[12], ours[12], place[12];
@@ -1470,12 +1479,13 @@ static void bone_asked(void* character, const char* name, float* out) {
         wr(out, game, 48);
     } else if (ragdoll_bone(character, bone, place, m)) {
         if (g_knock_enabled && config_log() && ragdoll_downed(character) &&
-            (!_stricmp(bone, "Gun") || !_stricmp(bone, "Hand-L") || !_stricmp(bone, "Hand-R"))) {
-            static DWORD tick;
+            (accessory || !_stricmp(bone, "Gun") || !_stricmp(bone, "Hand-L") || !_stricmp(bone, "Hand-R"))) {
+            static DWORD tick[2];
             DWORD now = GetTickCount();
-            if (now - tick >= 300) {
-                tick = now;
-                game_log("knock mount %p %s relative %.3f %.3f %.3f", character, bone, m[9], m[10], m[11]);
+            if (now - tick[accessory] >= 300) {
+                tick[accessory] = now;
+                game_log("knock %smount %p %s relative %.3f %.3f %.3f", accessory ? "skin " : "",
+                    character, bone, m[9], m[10], m[11]);
             }
         }
         if (shown_dead < 12) {
@@ -1500,7 +1510,7 @@ static void bone_asked(void* character, const char* name, float* out) {
 static void __fastcall bone_detour(void* character, void* edx, const char* name, float* out, int flag) {
     g_bone(character, edx, name, out, flag);
     stats_enter(STAT_HOOKS);
-    bone_asked(character, name, out);
+    bone_asked(character, name, out, (unsigned char*)_ReturnAddress() == g_base + kAccessoryBoneReturn);
     stats_leave();
 }
 
@@ -1814,8 +1824,23 @@ int game_knock_target(void* actor, float at[3], float* radius) {
     return 1;
 }
 
+/* Unlike weapons, skin items have no later pass. Mirror the call at
+   0x688B06 with the original time and embedded placed object. The game
+   asks bone_detour for each item's mount and updates its room as well. */
+static void tick_accessories(void* actor, void* time) {
+    unsigned char* items = rd_ptr(actor, kAccessoriesOff);
+    if (!g_accessories_tick || !time || !items || rd_ptr(items, kAccessoriesOwner) != actor)
+        return;
+    __try {
+        g_accessories_tick(items, NULL, time, (unsigned char*)actor + kPlacedOff);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_accessories_tick = NULL;
+        game_log("knock skin update failed; it is off");
+    }
+}
+
 /* Suspend only the fallen character's actions. Damage, death, the camera
-   clock and weapon mounts remain live. No persistent input flag to clear. */
+   clock and equipment remain live. No persistent input flag to clear. */
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
     float radius, at[3];
     if (g_knock_enabled && ragdoll_downed(actor)) {
@@ -1838,8 +1863,10 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
                 game_log("knock player actions paused %p", actor);
             }
         }
-        if (wr((unsigned char*)actor + kUpdateEquipment, &refresh, 1))
+        if (wr((unsigned char*)actor + kUpdateEquipment, &refresh, 1)) {
+            tick_accessories(actor, time);
             return;
+        }
     }
     g_character_tick(actor, edx, time);
     if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
@@ -2276,11 +2303,13 @@ static void install_hooks(void) {
     played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
     game_log("hooks settle %d play %d", settled, played);
     if (config_knockdown() || config_any_blast(0) || config_any_blast(1)) {
+        g_accessories_tick = (AccessoriesTickFn)find_sig(kAccessoriesTickRva, kAccessoriesTickSig, sizeof kAccessoriesTickSig);
         g_knock_enabled = played && view && camera && add && die && bone && g_mesh && g_mesh_count &&
             find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig) &&
             install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
                 (void*)character_tick_detour, (void**)&g_character_tick);
         game_log("knockdown %s", g_knock_enabled ? "on" : "off (missing hooks)");
+        game_log("knock skin items %s", g_knock_enabled && g_accessories_tick ? "on" : "off");
         game_log("grenade impact %s", g_knock_enabled && bullet && flight && config_grenade_impact() ? "on" : "off");
         game_log("grenade blast enemies %d player %d", g_knock_enabled && bullet && flight && explosion &&
             config_grenade_blast(0), g_knock_enabled && bullet && flight && explosion && config_grenade_blast(1));
