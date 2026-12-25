@@ -7,6 +7,7 @@
 #include <iterator>
 #include "config.h"
 #include "dive.h"
+#include "jump.h"
 #include "knockdown.h"
 #include "ragdoll.h"
 extern "C" {
@@ -67,12 +68,10 @@ Vec3 point(const float* p) {
 }
 
 Move action(int id) {
-    if (id < 0 || id >= 280)
-        return None;
-    id %= 70; // normal, wounded and both two-handed animation sets
-    if (id >= 18 && id <= 25) return Roll;
-    if (id >= 26 && id <= 33) return Dive;
-    if (id >= 38 && id <= 41) return Jump;
+    JumpKind kind = jump_kind(id);
+    if (kind == JumpShootDodge) return Dive;
+    if (kind == JumpNormal) return Jump;
+    if (id >= 0 && id < 280 && id % 70 >= 18 && id % 70 <= 25) return Roll;
     return None;
 }
 

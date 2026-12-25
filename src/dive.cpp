@@ -15,6 +15,7 @@ extern "C" {
 #include "config.h"
 #include "active.h"
 #include "dive.h"
+#include "jump.h"
 #include "stats.h"
 
 using namespace JPH;
@@ -91,12 +92,6 @@ Vec3 point(const float* p) {
 
 Vec3 flat(Vec3Arg v) {
     return Vec3(v.GetX(), 0, v.GetZ());
-}
-
-// characteranimid.h has four sets of eight directions. The next four
-// animations in each set are getting up, not part of the flight.
-bool flight(int id) {
-    return id >= 26 && id <= 243 && (id - 26) % 70 < 8;
 }
 
 void scan(const GameSkeleton& skel, Vec3Arg at) {
@@ -959,7 +954,7 @@ extern "C" int dive_active(void) {
 extern "C" void dive_animation(void* player, int lower, int upper) {
     if (!config_shoot_dodge() || !player)
         return;
-    if (!flight(lower) && !flight(upper)) {
+    if (jump_kind(lower) != JumpShootDodge && jump_kind(upper) != JumpShootDodge) {
         if (lower >= 0 && player == d.player && !d.ending) {
             game_log("dive stop: lower animation changed to %d at %.3f", lower, d.time);
             d.ending = true;

@@ -21,9 +21,12 @@ static const char kDefaults[] =
     "; 1 writes MaxRagdolls.log to the game folder, 0 turns it off.\r\n"
     "Enabled=0\r\n"
     "\r\n"
-    "[Display]\r\n"
-    "; Frame rate limit of the mod, 0 is no limit. From 20 to 1000.\r\n"
-    "MaxFPS=0\r\n"
+    "[PhysicsFixes]\r\n"
+    "; Stabilize jumps and shoot dodges above 60 FPS without a frame cap. 0 turns it off.\r\n"
+    "HighFPSFix=1\r\n"
+    "; Height multipliers for Max at any FPS. From 0.25 to 2.0, 1.0 is original.\r\n"
+    "JumpHeight=1.0\r\n"
+    "ShootDodgeHeight=2.0\r\n"
     "\r\n"
     "[ShootDodge]\r\n"
     "; 1 makes Max brace and bounce slightly off walls and furniture in slow motion.\r\n"
@@ -91,7 +94,9 @@ static float g_weight = 1.0f;
 static float g_gravity = 1.0f;
 static float g_blast_time = 0.2f;
 static float g_burn_time = 2.5f;
-static int g_max_fps;
+static int g_high_fps_fix = 1;
+static float g_jump_height = 1.0f;
+static float g_shoot_dodge_height = 2.0f;
 static int g_shoot_dodge;
 static int g_active_ragdoll;
 static int g_knockdown;
@@ -141,11 +146,9 @@ void config_load(const wchar_t* path) {
     g_blast_player = number(path, L"Knockdown", L"GrenadeBlastPlayer", 0.0f) == 1.0f;
     g_object_enemies = number(path, L"Knockdown", L"ObjectBlastEnemies", 0.0f) == 1.0f;
     g_object_player = number(path, L"Knockdown", L"ObjectBlastPlayer", 0.0f) == 1.0f;
-    g_max_fps = (int)number(path, L"Display", L"MaxFPS", 0.0f);
-    if (g_max_fps <= 0)
-        g_max_fps = 0;
-    else
-        g_max_fps = (int)clamped((float)g_max_fps, 20.0f, 1000.0f);
+    g_high_fps_fix = number(path, L"PhysicsFixes", L"HighFPSFix", 1.0f) == 1.0f;
+    g_jump_height = clamped(number(path, L"PhysicsFixes", L"JumpHeight", 1.0f), 0.25f, 2.0f);
+    g_shoot_dodge_height = clamped(number(path, L"PhysicsFixes", L"ShootDodgeHeight", 2.0f), 0.25f, 2.0f);
     g_all = bounded(number(path, L"Impulse", L"All", 2.5f));
     for (i = 1; i < kWeapons; i++)
         g_push[i] = bounded(number(path, L"Impulse", kName[i], 1.0f));
@@ -155,8 +158,12 @@ void config_load(const wchar_t* path) {
     g_burn_time = clamped(number(path, L"Molotov", L"AnimationTime", 2.5f), 0.0f, 6.0f);
 }
 
-int config_max_fps(void) {
-    return g_max_fps;
+int config_high_fps_fix(void) {
+    return g_high_fps_fix;
+}
+
+float config_jump_height(int shoot_dodge) {
+    return shoot_dodge ? g_shoot_dodge_height : g_jump_height;
 }
 
 int config_shoot_dodge(void) {

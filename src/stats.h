@@ -9,8 +9,8 @@ extern "C" {
    measured while the log is off. */
 
 /* Our hooks, the physics step, posing a corpse, reading the level around one,
-   showing the frame, waiting for the frame rate limit. */
-enum { STAT_HOOKS, STAT_PHYSICS, STAT_POSE, STAT_LEVEL, STAT_PRESENT, STAT_WAIT, STAT_PARTS };
+   showing the frame. */
+enum { STAT_HOOKS, STAT_PHYSICS, STAT_POSE, STAT_LEVEL, STAT_PRESENT, STAT_PARTS };
 
 /* Each part counts its own time only: entering one stops the clock of the one
    around it. */

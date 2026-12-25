@@ -1,6 +1,6 @@
 # MaxRagdolls
 
-Ragdoll physics for Max Payne (2001).
+Ragdoll physics, shoot dodge collisions and knockdowns for Max Payne (2001).
 
 [![Build](../../actions/workflows/release.yml/badge.svg)](../../actions/workflows/release.yml)
 ![Max Payne 1.05 (Steam)](https://img.shields.io/badge/Max%20Payne-1.05%20Steam-b22222)
@@ -9,15 +9,22 @@ Ragdoll physics for Max Payne (2001).
 
 ### [Download the latest release](../../releases/latest)
 
+## Built-in fixes
+
+- **JPEG fix** prevents `Failed to decode JPG image` on modern CPUs.
+- **High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without limiting the frame rate. Enabled by default.
+
 ## Features
 
 - Enemies and Max fall as ragdolls when they die.
-- Bullets push the part of the body they hit.
+- Shots into bodies on the ground move the struck limb and can produce blood effects. Fatal shots keep their original force.
 - Explosions throw bodies into the air, including those already on the ground.
 - The player and enemies push bodies with their legs.
 - A body that flies into a living enemy bounces off him.
 - Max can brace and bounce off walls and furniture during a slow-motion shoot dodge while continuing to aim and fire. This experimental option is off by default.
-- A jump, roll or shoot dodge into an enemy can knock him over. He gets back up if he survives. This option is independent of wall collisions.
+- Max can knock down several enemies in a jump, roll or shoot dodge, or when an explosion throws him into them.
+- Blast survivors can tumble and get back up. Backpacks stay attached and the camera follows Max through landing and recovery.
+- Ordinary jumps and shoot dodges have separate height settings.
 - Burning enemies play the original animation before they fall.
 - Weapon force, body weight and gravity are configurable.
 
@@ -42,9 +49,7 @@ To update, overwrite `d3d8.dll`. Do not rename the old one.
 
 To uninstall, delete `d3d8.dll` and rename the backup back, if you have one.
 
-The mod also fixes the `Failed to decode JPG image` error that the game shows on
-current processors. The fix is applied in memory, so it works only while the mod
-is installed. No game files are changed.
+Both built-in fixes run in memory and leave the game executable unchanged.
 
 ## Settings
 
@@ -67,12 +72,33 @@ the game after editing it.
 | `[Knockdown]` | `GrenadeBlastPlayer` | `0` | 0 or 1 | Knock Max down with hand grenades and M79 blasts. |
 | `[Knockdown]` | `ObjectBlastEnemies` | `0` | 0 or 1 | Knock enemies down when a level object deals explosion damage. |
 | `[Knockdown]` | `ObjectBlastPlayer` | `0` | 0 or 1 | Knock Max down when a level object explodes. |
-| `[Display]` | `MaxFPS` | `0` | 0, or 20 to 1000 | Frame rate limit. 0 means no limit. |
+| `[PhysicsFixes]` | `HighFPSFix` | `1` | 0 or 1 | Stabilize takeoff above 60 FPS for Max's jumps and shoot dodges. |
+| `[PhysicsFixes]` | `JumpHeight` | `1.0` | 0.25 to 2.0 | Height multiplier for Max's ordinary jumps. |
+| `[PhysicsFixes]` | `ShootDodgeHeight` | `2.0` | 0.25 to 2.0 | Height multiplier for Max's shoot dodges in all directions. |
 | `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxRagdolls.log`. |
 
 Weapon names: `LeadPipe`, `BaseballBat`, `Beretta`, `DualBeretta`,
 `DesertEagle`, `SawedOff`, `PumpShotgun`, `Ingram`, `DualIngram`,
 `ColtCommando`, `Jackhammer`, `Molotov`, `Grenade`, `M79`, `Sniper`.
+
+### Jump physics
+
+These are the defaults, including for keys missing from an older INI.
+Edit or add this section to change them. The old `MaxFPS` setting is ignored.
+
+```ini
+[PhysicsFixes]
+HighFPSFix=1
+JumpHeight=1.0
+ShootDodgeHeight=2.0
+```
+
+Set `HighFPSFix=0` to disable the timing correction. Both height settings
+work independently at any FPS. Shoot dodges default to double height.
+Set `ShootDodgeHeight=1.0` for the original height. Ordinary jumps use
+`JumpHeight` even during bullet time. Rolls and blast reactions are unaffected.
+
+### Shoot dodge collisions
 
 If you already have an INI, add the following lines to try shoot dodge collisions.
 Restart the game after editing. Set `Enabled=0` in this section to turn them off.
@@ -199,7 +225,7 @@ For other problems, set `Enabled=1` under `[Log]`, reproduce the problem and
 - Many moving bodies can lower the frame rate.
 - Loose clothing is not simulated.
 - Bodies sometimes end up partly inside furniture.
-- Enemies hit by a flying body are not moved or hurt.
+- Flying corpses bounce off enemies without hurting them. Max can knock enemies down when thrown by a blast with movement knockdowns enabled.
 - A flying body can pass through an enemy who is off screen, or between an
   enemy's legs.
 

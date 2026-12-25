@@ -204,45 +204,10 @@ static HMONITOR WINAPI p_GetAdapterMonitor(D3D8Proxy* self, UINT adapter) {
 typedef HRESULT (WINAPI *DevicePresentFn)(void*, const void*, const void*, HWND, const void*);
 static DevicePresentFn g_real_present;
 
-/* Holds the frame rate to the player's limit, when there is one. */
-static void pace_frame(void) {
-    static LARGE_INTEGER freq;
-    static LONGLONG next;
-    static int armed;
-    LARGE_INTEGER now;
-    LONGLONG step;
-    int cap = config_max_fps();
-    if (!cap)
-        return;
-    if (!armed) {
-        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart < 1000)
-            return;
-        QueryPerformanceCounter(&now);
-        next = now.QuadPart;
-        armed = 1;
-    }
-    step = freq.QuadPart / cap;
-    QueryPerformanceCounter(&now);
-    if (now.QuadPart < next) {
-        DWORD ms = (DWORD)(((next - now.QuadPart) * 1000) / freq.QuadPart);
-        if (ms > 1)
-            Sleep(ms - 1);
-        do {
-            QueryPerformanceCounter(&now);
-        } while (now.QuadPart < next);
-    }
-    next += step;
-    if (next < now.QuadPart)
-        next = now.QuadPart + step;
-}
-
 static HRESULT WINAPI p_DevicePresent(void* device, const void* src, const void* dst, HWND wnd, const void* dirty) {
     HRESULT hr;
     stats_enter(STAT_PRESENT);
     hr = g_real_present(device, src, dst, wnd, dirty);
-    stats_leave();
-    stats_enter(STAT_WAIT);
-    pace_frame();
     stats_leave();
     stats_frame();
     return hr;
@@ -251,9 +216,6 @@ static HRESULT WINAPI p_DevicePresent(void* device, const void* src, const void*
 static void hook_present(void* device) {
     void** vt;
     DWORD old = 0;
-    HMODULE winmm;
-    typedef UINT (WINAPI *BeginFn)(UINT);
-    BeginFn begin;
     if (!device)
         return;
     vt = *(void***)device;
@@ -264,10 +226,6 @@ static void hook_present(void* device) {
     g_real_present = (DevicePresentFn)vt[15];
     vt[15] = (void*)p_DevicePresent;
     VirtualProtect(&vt[15], sizeof(void*), old, &old);
-    winmm = LoadLibraryA("winmm.dll");
-    begin = winmm ? (BeginFn)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
-    if (begin)
-        begin(1);
 }
 
 static void boot_once(void) {
@@ -279,10 +237,10 @@ static void boot_once(void) {
 static HRESULT WINAPI p_CreateDevice(D3D8Proxy* self, UINT adapter, DWORD devtype, HWND window, DWORD flags, void* present, void** device) {
     typedef HRESULT (WINAPI *Fn)(void*, UINT, DWORD, HWND, DWORD, void*, void**);
     HRESULT hr = ((Fn)real_vt(self)[15])(self->real, adapter, devtype, window, flags, present, device);
-    if (hr >= 0 && device && *device)
-        hook_present(*device);
     if (hr >= 0)
         boot_once();
+    if (hr >= 0 && device && *device && config_log())
+        hook_present(*device);
     return hr;
 }
 

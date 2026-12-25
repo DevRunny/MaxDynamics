@@ -1,19 +1,23 @@
-Ragdoll physics for Max Payne (2001), Steam version 1.05. Nothing to build, no installer.
+Ragdoll physics for Max Payne (2001), Steam version 1.05.
 
-No other fix is required: the cure for `Failed to decode JPG image` on current processors is built in.
+**JPEG fix** prevents `Failed to decode JPG image` on modern CPUs. Always on.
 
 ### New in 1.2.0
 
-- Max braces and rebounds when a slow-motion shoot dodge hits a wall or furniture. Optional Active Ragdoll uses Jolt Physics to carry the impact through his joints while you aim and fire.
-- A roll, jump or shoot dodge can knock down several enemies in one move. A direct hit with a hand grenade can knock an enemy down before it explodes.
-- Hand grenades, M79 rounds and exploding objects can throw Max and surviving enemies off their feet. Choose which blasts affect Max and enemies separately. The camera follows Max to his landing spot and control returns when he gets up.
-- Max and enemies use one of the game's four shoot dodge get-up animations based on how they land. Enemies push off with both hands. If killed while getting up, they fall from their current pose.
+**High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without a frame cap. Enabled by default (`HighFPSFix=1`).
 
-**All eight new settings are off by default.** See `[ShootDodge]` and `[Knockdown]` in `MaxRagdolls.txt` for examples. The four blast settings work even with `Enabled=0` under `[Knockdown]`.
+- Adjust jump heights independently at any FPS. Defaults are `JumpHeight=1.0` and `ShootDodgeHeight=2.0`. Set both to `1.0` for original heights.
+- Max can brace and rebound off walls and furniture while firing. Active Ragdoll uses Jolt Physics to move his joints on impact.
+- Max can knock down several enemies in a roll, jump or shoot dodge, or when a blast throws him into them. A direct grenade hit can knock an enemy down before detonation.
+- Grenades, M79 rounds and exploding objects can knock down survivors. The camera follows Max through landing and recovery. Falls over 5 m can deal extra damage.
+- Characters get up according to their landing pose. Backpacks stay attached. Enemies killed mid-rise fall from their current pose.
+- Shots into bodies on the ground move the part hit and can produce blood effects. Fatal shots retain their original force.
+
+The eight options under `[ShootDodge]` and `[Knockdown]` default to off. See `MaxRagdolls.txt` for examples.
 
 ### Update
 
-Close the game and replace only the mod's `d3d8.dll`. Keep your existing `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Add missing sections or settings to the INI by hand, then restart the game.
+Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Missing settings use the defaults. The old `MaxFPS` setting is ignored.
 
 ### Install
 

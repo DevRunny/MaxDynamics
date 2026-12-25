@@ -27,6 +27,7 @@
 #include "park.h"
 #include "ragdoll.h"
 #include "dive.h"
+#include "jump.h"
 #include "knockdown.h"
 #include "config.h"
 #include "stats.h"
@@ -56,6 +57,11 @@ enum {
     kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
     kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
     kCharacterTickRva = 0x00287F20, /* X_Character simulation, one call per actor */
+    kGravityStepRva = 0x0032C540,   /* gravity displacement, then velocity integration */
+    kGravityCallRva = 0x0028CEF6,   /* character movement, before the collision sweep */
+    kJumpRva = 0x00299820,          /* X_Character: C_Jump animation message */
+    kJumpCallRva = 0x002998FA,      /* C_Jump sets velocity and arms a half-second timer */
+    kJumpTimerRva = 0x0029585E,
     kAccessoriesTickRva = 0x00347590, /* skin items updated inside the character tick */
     kAccessoryBoneReturn = 0x0034772E, /* after the item's call to X_Character for its bone */
     kWeaponCheckRva = 0x0028A7DE,   /* later equipment pass tests and consumes +21D */
@@ -115,6 +121,21 @@ static const unsigned char kPlayEffectSig[] = {
 static const unsigned char kCharacterTickSig[] = {
     0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x2F, 0x74, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
 };
+static const unsigned char kGravityStepSig[] = {
+    0x8B, 0x44, 0x24, 0x04, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10, 0x8B, 0xF1, 0x33, 0xC9
+};
+static const unsigned char kGravityCallSig[] = {
+    0x53, 0x8D, 0x55, 0xAC, 0x52, 0x8D, 0x8F, 0x04, 0x04, 0, 0, 0xE8, 0x3A, 0xF6, 0x09, 0
+};
+static const unsigned char kJumpSig[] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14, 0x56, 0x57, 0x8B, 0xF9, 0x8D, 0xB7, 0x04, 0x04, 0, 0
+};
+static const unsigned char kJumpCallSig[] = {
+    0xE8, 0xA1, 0x2C, 0x09, 0, 0x68, 0, 0, 0, 0x3F, 0x8B, 0xCF, 0xE8, 0x35, 0xBF, 0xFF, 0xFF
+};
+static const unsigned char kJumpTimerSig[] = {
+    0x8B, 0x44, 0x24, 0x04, 0x89, 0x81, 0x28, 0x02, 0, 0, 0xC2, 0x04, 0
+};
 static const unsigned char kAccessoriesTickSig[] = {
     0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xD0, 0x44, 0x7C, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
 };
@@ -137,6 +158,10 @@ enum {
     kPlacedOff = 0x1E,    /* the placed object inside him */
     kPlaceOff = 0x4E,     /* its rotation and position, 12 floats */
     kRoomOff = 0x7E,      /* and its room */
+    kJumpTimerOff = 0x228,
+    kGravityOff = 0x404,  /* embedded motion, acceleration at +1, velocity at +0xD */
+    kGravityY = 0x05,
+    kVelocityY = 0x11,
     kIdOff = 0x198,       /* the number projectiles know their shooter by */
     kParticlesOff = 0x15B, /* X_Character's particle receiver */
     kParticlesHead = 0x04, /* its most recently attached particle system */
@@ -230,6 +255,20 @@ static ThisFn g_remove;
 static int g_dive_enabled;
 typedef void (__fastcall *CharacterTickFn)(void* character, void* edx, void* time);
 static CharacterTickFn g_character_tick;
+typedef void (__fastcall *JumpFn)(void* actor, void* edx, void* message);
+static JumpFn g_jump_start;
+static void* g_jump_player;
+static enum JumpKind g_jump_kind;
+typedef void (__fastcall *GravityStepFn)(void* motion, void* edx, float* delta, const void* time);
+static GravityStepFn g_gravity_step;
+static int g_jump_enabled;
+static const void* g_player_frame;
+static struct {
+    void* actor;
+    JumpRise rise;
+    int trace;
+    float start, peak;
+} g_jump;
 typedef void (__fastcall *AccessoriesTickFn)(void* items, void* edx, void* time, void* placed);
 static AccessoriesTickFn g_accessories_tick;
 static int g_knock_enabled;
@@ -1940,6 +1979,97 @@ static void tick_accessories(void* actor, void* time) {
     }
 }
 
+/* The selected lower animation identifies the next launch. A roll can send
+   the same message, and bullet time alone says nothing about the move.
+   Apply height once, before the first gravity step at any frame rate. */
+static void __fastcall jump_detour(void* actor, void* edx, void* message) {
+    float before, after, adjusted, height;
+    unsigned char* velocity;
+    enum JumpKind kind = JumpNone;
+    if (actor && actor == g_player && actor == g_jump_player) {
+        kind = g_jump_kind;
+        g_jump_player = NULL;
+    }
+    if (kind == JumpNone || game_is_dead(actor) || (g_knock_enabled && ragdoll_downed(actor))) {
+        g_jump_start(actor, edx, message);
+        return;
+    }
+    height = config_jump_height(kind == JumpShootDodge);
+    velocity = (unsigned char*)actor + kGravityOff + kVelocityY;
+    if (!rd(velocity, &before, 4)) {
+        g_jump_start(actor, edx, message);
+        return;
+    }
+    g_jump_start(actor, edx, message);
+    if (!rd(velocity, &after, 4))
+        return;
+    adjusted = jump_velocity(before, after, height);
+    if (adjusted != after && !wr(velocity, &adjusted, 4))
+        adjusted = after;
+    game_log("jump height %s x%.3f vy %.3f -> %.3f (before %.3f)",
+        kind == JumpShootDodge ? "shoot dodge" : "normal", height, after, adjusted, before);
+}
+
+/* Only C_Jump sets the timer to exactly 0.5. Movement decrements it after
+   the sweep, even for the short slice left over at an animation message.
+   The outer tick supplies the real frame duration. Leave the game's time,
+   velocity, horizontal motion and collision response intact. */
+static void __fastcall gravity_step_detour(void* motion, void* edx, float* delta, const void* time) {
+    const unsigned char* actor = g_player;
+    const unsigned char* step = time;
+    const unsigned char* frame = g_player_frame;
+    float timer, dt, speed, gravity, seconds, real, place[12], original;
+    g_gravity_step(motion, edx, delta, time);
+    if (!frame || !actor || motion != actor + kGravityOff ||
+        (unsigned char*)_ReturnAddress() != g_base + kGravityCallRva + sizeof kGravityCallSig)
+        return;
+    if (!rd(actor + kJumpTimerOff, &timer, 4) || !(timer > 0.0f && timer <= 0.5f) ||
+        (timer < 0.5f && g_jump.actor != actor))
+        return;
+    if (rd_ptr(step, 0) != g_base + kTimeVtableRva || !rd(step + 4, &dt, 4) || !(dt > 0 && dt < 0.2f))
+        return;
+    if (timer < 0.5f) {
+        if (g_jump.rise.remaining > 0.0f)
+            delta[1] = jump_continue(&g_jump.rise, dt, delta[1]);
+        return;
+    }
+    g_jump.actor = NULL;
+    if (rd_ptr(frame, 0) != g_base + kTimeVtableRva || !rd(frame + 4, &seconds, 4) ||
+        !rd(frame + 0x10, &real, 4) || !rd(actor + kGravityOff + kGravityY, &gravity, 4) ||
+        !rd(actor + kGravityOff + kVelocityY, &speed, 4) || game_is_dead(actor))
+        return;
+    /* The original call already advanced velocity by g * dt. */
+    speed -= gravity * dt;
+    original = delta[1];
+    delta[1] = jump_takeoff(&g_jump.rise, seconds, real, dt, speed, gravity, original);
+    g_jump.trace = config_log() && character_place(actor, place);
+    if (g_jump.trace) {
+        g_jump.start = place[10];
+        g_jump.peak = 0.0f;
+        game_log("high fps jump frame %.6f real %.6f slice %.6f vy %.3f gravity %.3f dy %.5f -> %.5f advance %.5f",
+            seconds, real, dt, speed, gravity, original, delta[1], g_jump.rise.advance);
+    }
+    if (g_jump.trace || g_jump.rise.remaining > 0.0f)
+        g_jump.actor = g_player;
+}
+
+static void jump_after_move(const unsigned char* actor) {
+    float speed, timer, place[12];
+    if (g_jump.actor != actor)
+        return;
+    if (!rd(actor + kGravityOff + kVelocityY, &speed, 4) || !rd(actor + kJumpTimerOff, &timer, 4)) {
+        g_jump.actor = NULL;
+        return;
+    }
+    if (g_jump.trace && character_place(actor, place))
+        g_jump.peak = fmaxf(g_jump.peak, place[10] - g_jump.start);
+    if (!(speed > 0.0f && timer > 0.0f) || (!g_jump.trace && g_jump.rise.remaining <= 0.0f)) {
+        if (g_jump.trace)
+            game_log("high fps jump rise %.3f m at %.4f s, vy %.3f", g_jump.peak, 0.5f - timer, speed);
+        g_jump.actor = NULL;
+    }
+}
+
 /* Suspend only the fallen character's actions. Damage, death, the camera
    clock and equipment remain live. No persistent input flag to clear. */
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
@@ -1951,6 +2081,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         unsigned char refresh = 1;
         if (actor == g_player) {
             float place[12];
+            g_jump_player = NULL;
+            g_jump.actor = NULL;
             if (character_place(actor, place) && ragdoll_landing(actor, place + 9)) {
                 g_character_tick(actor, edx, time);
                 return;
@@ -1968,6 +2100,13 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
             tick_accessories(actor, time);
             return;
         }
+    }
+    if (g_jump_enabled && actor == g_player && !game_is_dead(actor)) {
+        g_player_frame = time;
+        g_character_tick(actor, edx, time);
+        g_player_frame = NULL;
+        jump_after_move(actor);
+        return;
     }
     g_character_tick(actor, edx, time);
     if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
@@ -2074,7 +2213,12 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
     any |= starts(upper, &b);
     if (config_log() && config_shoot_dodge())
         trace_dive_play(anims, lower, upper, any, a, b);
-    if ((g_dive_enabled || g_knock_enabled) && any && g_player && anims && rd_ptr(g_player, kAnimsOff) == anims) {
+    if ((g_dive_enabled || g_knock_enabled || g_jump_start) && any && g_player && anims &&
+        rd_ptr(g_player, kAnimsOff) == anims) {
+        if (g_jump_start && a >= 0) {
+            g_jump_kind = jump_kind(a);
+            g_jump_player = g_jump_kind != JumpNone ? g_player : NULL;
+        }
         /* A jump can finish under the physics pose. The selector sends
            its return to idle only once. Let g_play consume it, or the
            falling animation sticks until the next movement command. */
@@ -2111,6 +2255,8 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
 static void __fastcall die_detour(void* character, void* edx) {
     stats_enter(STAT_HOOKS);
     if (character == g_player) {
+        g_jump_player = NULL;
+        g_jump.actor = NULL;
         if (dive_active())
             game_log("dive stop: player died");
         dive_reset();
@@ -2483,6 +2629,7 @@ static int install_hook(void* target, void* detour, void** original) {
 static void install_hooks(void) {
     HMODULE e2;
     int die, camera, add, explosion, bullet, flight, bone, view, settled, played;
+    int tick = 0, knock = config_knockdown() || config_any_blast(0) || config_any_blast(1);
     if (g_hooks)
         return;
     g_base = (unsigned char*)GetModuleHandleW(NULL);
@@ -2527,12 +2674,29 @@ static void install_hooks(void) {
         die, camera, explosion, bullet, flight, bone, g_set_place && g_refresh);
     played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
     game_log("hooks settle %d play %d", settled, played);
-    if (config_knockdown() || config_any_blast(0) || config_any_blast(1)) {
+    if (config_jump_height(0) != 1.0f || config_jump_height(1) != 1.0f) {
+        int height = camera && die && played && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
+            install_hook(find_sig(kJumpRva, kJumpSig, sizeof kJumpSig), (void*)jump_detour, (void**)&g_jump_start);
+        if (!height)
+            g_jump_start = NULL;
+        game_log("jump height %s normal %.3f shoot dodge %.3f", height ? "on" : "off (missing hooks)",
+            config_jump_height(0), config_jump_height(1));
+    }
+    if (camera && die && (knock || config_high_fps_fix()))
+        tick = install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
+            (void*)character_tick_detour, (void**)&g_character_tick);
+    if (config_high_fps_fix()) {
+        g_jump_enabled = tick && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
+            find_sig(kJumpTimerRva, kJumpTimerSig, sizeof kJumpTimerSig) &&
+            find_sig(kGravityCallRva, kGravityCallSig, sizeof kGravityCallSig) &&
+            install_hook(find_sig(kGravityStepRva, kGravityStepSig, sizeof kGravityStepSig),
+                (void*)gravity_step_detour, (void**)&g_gravity_step);
+        game_log("high fps jump %s", g_jump_enabled ? "on" : "off (missing hooks)");
+    }
+    if (knock) {
         g_accessories_tick = (AccessoriesTickFn)find_sig(kAccessoriesTickRva, kAccessoriesTickSig, sizeof kAccessoriesTickSig);
-        g_knock_enabled = played && view && camera && add && die && bone && g_mesh && g_mesh_count &&
-            find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig) &&
-            install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
-                (void*)character_tick_detour, (void**)&g_character_tick);
+        g_knock_enabled = tick && played && view && add && bone && g_mesh && g_mesh_count &&
+            find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig);
         game_log("knockdown %s", g_knock_enabled ? "on" : "off (missing hooks)");
         game_log("knock skin items %s", g_knock_enabled && g_accessories_tick ? "on" : "off");
         game_log("grenade impact %s", g_knock_enabled && bullet && flight && config_grenade_impact() ? "on" : "off");

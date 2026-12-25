@@ -1,34 +1,51 @@
 MaxRagdolls {version}
 Ragdoll physics for Max Payne (2001), Steam version 1.05.
 
+Max and his enemies can fall, collide with the scenery and get back up
+after a blast. Shots at bodies on the ground move the part hit and can
+produce blood effects. Fatal shots keep their original force.
+
+
+BUILT-IN FIXES
+
+JPEG fix (automatic) prevents "Failed to decode JPG image" on modern CPUs.
+High FPS jump fix stabilizes jumps and shoot dodges above 60 FPS without
+limiting the frame rate. It is on by default.
+
 
 INSTALL
 
-Install either on a vanilla game with no fixes, or only after ALL your fixes
-are installed. MaxRagdolls goes in last. A fix added later may replace its
-d3d8.dll; if that happens, rename the new d3d8.dll to
-d3d8.MaxRagdolls-backup.dll and copy d3d8.dll from this archive again.
+Install MaxRagdolls last if you use other fixes. A graphics wrapper installed
+later may replace the mod's d3d8.dll. In that case, repeat steps 3 and 4.
 
 1. Close the game.
-2. Open the game folder, the one with maxpayne.exe. In Steam: right-click
-   Max Payne > Manage > Browse local files.
+2. Open the game folder, the one with maxpayne.exe. In Steam, right-click
+   Max Payne and choose Manage > Browse local files.
 3. IS THERE A d3d8.dll ALREADY? Rename it to d3d8.MaxRagdolls-backup.dll
    before going on. It is usually dgVoodoo or DXVK; MaxRagdolls keeps the game
    drawing through it. Do not overwrite it.
 4. Copy d3d8.dll from this archive into the game folder.
 
-That is all. Start the game.
-
-No other fix or mod is needed. On current processors the unmodified game stops
-while loading a level with "Failed to decode JPG image"; MaxRagdolls corrects
-this in memory, for as long as it is installed. No game file is changed.
+Start the game. No other fix or mod is needed.
 
 
 SETTINGS
 
 MaxRagdolls.ini appears next to maxpayne.exe the first time you play. Open it
-in Notepad; every setting is explained inside. Restart the game to apply
-changes. Delete the file to get the defaults back.
+in Notepad. Restart the game to apply changes. Rename the file to get a
+fresh copy with the defaults on the next launch.
+
+Jump settings default to the following values.
+
+[PhysicsFixes]
+HighFPSFix=1
+JumpHeight=1.0
+ShootDodgeHeight=2.0
+
+HighFPSFix=0 disables the timing correction. The height settings work at
+any frame rate with either value. JumpHeight controls ordinary jumps.
+ShootDodgeHeight controls shoot dodges in all directions. Both accept 0.25
+to 2.0. Use 1.0 for original height or 2.0 for double height.
 
 For experimental shoot dodge collisions, set Enabled=1 under [ShootDodge].
 Add these lines if your file predates the option.
@@ -55,6 +72,8 @@ GrenadeImpact=1
 
 This works independently of wall collisions. Each enemy in Max's path
 can be pushed back and knocked down once per move without impact damage.
+With player blast reactions enabled, Max can also knock enemies down when
+an explosion throws him into them. Backpacks stay attached during recovery.
 Max and enemies use the game's four shoot dodge get-ups from the
 first knockdown. The mod picks one based on how the character landed.
 Enemies push off with both hands. If a custom skeleton lacks a usable
@@ -81,18 +100,20 @@ ObjectBlastPlayer=1
 Enemies get up after about 2 to 3.1 seconds of game time. Max's
 actions pause while he tumbles, settles and gets up. The camera follows
 his body. He can get up on a lower floor when there is room to land.
-The game still handles damage and death. A barrel that only ignites
-causes no knockdown.
+After a blast, a fall over 5 m can deal extra damage, up to 100% of Max's
+maximum health at 10 m. Invulnerability still works. A barrel that only
+ignites causes no knockdown.
 If a script gives no blast position, the character recoils backwards.
 
 
 UPDATE
 
-Replace d3d8.dll with the new one. Your MaxRagdolls.ini stays. To get new
-default settings, delete it.
+Replace d3d8.dll with the new one. Keep your MaxRagdolls.ini and add any
+missing settings by hand. Missing keys use the defaults shown above.
+The old MaxFPS setting is ignored.
 
-If d3d8.dll in the game folder is already MaxRagdolls, do not rename it to
-d3d8.MaxRagdolls-backup.dll: just replace it.
+Keep any existing d3d8.MaxRagdolls-backup.dll. Only replace the mod's
+d3d8.dll when updating.
 
 
 UNINSTALL

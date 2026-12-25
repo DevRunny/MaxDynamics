@@ -19,6 +19,7 @@ extern "C" {
 #include "bones.h"
 #include "config.h"
 #include "dive.h"
+#include "jump.h"
 #include "knockdown.h"
 #include "game.h"
 #include "policy.h"
@@ -1502,14 +1503,91 @@ void defaults(const char* what) {
     bool push = true;
     for (int i = 0; i < 16; i++)
         push = push && config_push(i) == 2.5f;
-    bool rest = !config_log() && !config_max_fps() && !config_shoot_dodge() && !config_active_ragdoll()
+    bool rest = !config_log() && config_high_fps_fix() && !config_shoot_dodge() && !config_active_ragdoll()
+        && config_jump_height(0) == 1.0f && config_jump_height(1) == 2.0f
         && !config_knockdown() && !config_grenade_impact() && !config_any_blast(0) && !config_any_blast(1)
         && config_weight() == 1.0f && config_gravity() == 1.0f
         && config_blast_time() == 0.2f && config_burn_time() == 2.5f;
     if (!push || !rest)
         printf("  defaults from %s\n", what);
     check(push, "every weapon starts at 2.5");
-    check(rest, "the log is off, there is no frame rate limit, the rest is as usual");
+    check(rest, "defaults enable high FPS correction, keep ordinary height and double shoot dodge height");
+}
+
+void jump_heights(const wchar_t* path) {
+    for (int set : {0, 70, 140, 210}) {
+        for (int id = 26; id <= 33; ++id)
+            check(jump_kind(set + id) == JumpShootDodge, "all shoot dodge directions use the same height");
+        for (int id = 38; id <= 41; ++id)
+            check(jump_kind(set + id) == JumpNormal, "standing and moving jumps use ordinary height");
+        for (int id : {18, 20, 25, 34, 37, 42, 43})
+            check(jump_kind(set + id) == JumpNone, "rolls, recovery, falls and landings keep native motion");
+    }
+    check(jump_kind(-1) == JumpNone && jump_kind(308) == JumpNone, "ignore unknown animation sets");
+    write_ini(path, "[PhysicsFixes]\r\nHighFPSFix=0\r\nJumpHeight=1.0\r\nShootDodgeHeight=1.3\r\n");
+    config_load(path);
+    check(!config_high_fps_fix() && !config_shoot_dodge() && config_jump_height(1) == 1.3f,
+        "jump heights work without the FPS fix or wall reactions");
+    check(jump_velocity(0.f, 7.5f, config_jump_height(0)) == 7.5f, "a regular jump stays unchanged");
+    float v = jump_velocity(0.f, 4.5f, config_jump_height(1));
+    check(fabsf(v*v / (4.5f*4.5f) - 1.3f) < 1.e-6f, "a shoot dodge gains 30 percent in free height");
+    check(fabsf(jump_velocity(-1.f, 3.5f, 1.3f) - (v - 1.f)) < 1.e-6f &&
+        jump_velocity(2.f, -1.f, 1.3f) == -1.f, "only new upward motion is scaled");
+    write_ini(path, "[PhysicsFixes]\r\nHighFPSFix=1\r\nJumpHeight=0,64\r\nShootDodgeHeight=bad\r\n");
+    config_load(path);
+    check(config_high_fps_fix() && fabsf(jump_velocity(0.f, 7.5f, config_jump_height(0)) - 6.f) < 1.e-5f &&
+        config_jump_height(1) == 2.f, "an invalid shoot dodge height falls back to double height");
+    write_ini(path, "[PhysicsFixes]\r\nShootDodgeHeight=1.0\r\n");
+    config_load(path);
+    check(config_jump_height(1) == 1.f, "explicit original shoot dodge height overrides the default");
+    write_ini(path, "[PhysicsFixes]\r\nJumpHeight=99\r\nShootDodgeHeight=-1\r\n");
+    config_load(path);
+    check(config_jump_height(0) == 2.f && config_jump_height(1) == 0.25f, "jump height settings stay in range");
+    printf("jump heights checked, shoot dodge x1.3 launch speed %.4f m/s\n", v);
+}
+
+void jump_timing() {
+    JumpRise rise = {};
+    for (float fps : {25.f, 30.f, 60.f, 90.f, 120.f, 144.f, 165.f, 240.f, 360.f}) {
+        for (float scale : {1.f, 0.4f}) {
+            for (float velocity : {3.f, 4.5f, 7.5f, jump_velocity(0, 4.5f, 2.f), jump_velocity(0, 7.5f, 2.f)}) {
+                for (float gravity : {0.f, -20.f}) {
+                    // Launch halfway through a frame, then alternate short and long steps.
+                    const float frame = scale / fps, dt = frame * 0.5f;
+                    const float dy = dt * (velocity + 0.5f * gravity * dt);
+                    float y = jump_takeoff(&rise, frame, 1.f / fps, dt, velocity, gravity, dy);
+                    if (fps <= 60.f) {
+                        check(y == dy && rise.remaining == 0.f, "short animation slices at low FPS are untouched");
+                        continue;
+                    }
+                    const float ref = scale / 60.f;
+                    check(fabsf(y - ref * (velocity + 0.5f * gravity * ref)) < 1.e-6f,
+                        "the first upward sweep has 60 Hz clearance");
+                    float v = velocity + gravity * dt;
+                    for (int i = 0; v > 0.f; i++) {
+                        float h = fminf(i % 2 ? 1.f / 75.f : 0.4f / 240.f, v / 20.f);
+                        float native = h * (v - 10.f * h);
+                        float adjusted = jump_continue(&rise, h, native);
+                        check(adjusted >= 0.f && adjusted <= native, "no second kick on a change of FPS or slow motion");
+                        y += adjusted;
+                        if (h >= v / 20.f)
+                            break;
+                        v -= 20.f * h;
+                    }
+                    float expected = velocity * velocity / 40.f;
+                    if (gravity == 0.f)
+                        expected += velocity * ref * 0.5f;
+                    check(fabsf(y - expected) < 0.0001f, "a free jump reaches the reference apex");
+                }
+            }
+        }
+    }
+    jump_takeoff(&rise, 0.005f, 0.005f, 0.005f, 4.5f, -20.f, 0.02225f);
+    check(rise.advance > 0 && jump_continue(&rise, 0.005f, -0.01f) == -0.01f &&
+        jump_continue(&rise, 0.005f, 0.02f) == 0.02f, "a ceiling stops the adjustment");
+    check(jump_takeoff(&rise, 0.f, 0.f, 0.f, 4.5f, -20.f, 0.f) == 0.f,
+        "pause leaves the player in place");
+    printf("high fps jump timing checked at 25 to 360 fps\n");
 }
 
 /* How high a grenade tosses a lying body with the given settings. */
@@ -3284,6 +3362,10 @@ void settings() {
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, path);
     config_load(path);
     defaults("the new file");
+    check(GetPrivateProfileIntW(L"PhysicsFixes", L"HighFPSFix", -1, path) == 1,
+        "new INI enables the high FPS jump fix");
+    check(GetPrivateProfileIntW(L"PhysicsFixes", L"JumpHeight", -1, path) == 1 &&
+        GetPrivateProfileIntW(L"PhysicsFixes", L"ShootDodgeHeight", -1, path) == 2, "new file documents both heights");
     check(GetPrivateProfileIntW(L"ShootDodge", L"Enabled", -1, path) == 0, "new file documents shoot dodges");
     check(GetPrivateProfileIntW(L"ShootDodge", L"ActiveRagdoll", -1, path) == 0, "new file defaults to standard rebound");
     check(GetPrivateProfileIntW(L"Knockdown", L"Enabled", -1, path) == 0, "enemy knockdown is opt-in");
@@ -3300,15 +3382,19 @@ void settings() {
     surviving_blast(path);
     getup_track();
     shared_rise(path);
-    write_ini(path, "[Display]\r\nMaxFPS=144\r\n");
+    jump_heights(path);
+    jump_timing();
+    write_ini(path, "[PhysicsFixes]\r\nJumpHeight=1.0\r\nShootDodgeHeight=1.0\r\n");
     config_load(path);
-    check(config_max_fps() == 144, "a frame rate limit can be set");
-    write_ini(path, "[Display]\r\nMaxFPS=5\r\n");
+    check(config_high_fps_fix() && config_jump_height(1) == 1.f,
+        "a missing high FPS switch defaults to on with custom heights");
+    write_ini(path, "[PhysicsFixes]\r\nHighFPSFix=1\r\n");
     config_load(path);
-    check(config_max_fps() == 20, "a frame rate limit is not too low to play");
-    write_ini(path, "[Display]\r\nMaxFPS=-1\r\n");
+    check(config_high_fps_fix() && !config_shoot_dodge() && !config_knockdown(),
+        "high FPS jumps work independently of collisions and knockdowns");
+    write_ini(path, "[PhysicsFixes]\r\nHighFPSFix=2\r\n");
     config_load(path);
-    check(!config_max_fps(), "below zero is no limit");
+    check(!config_high_fps_fix(), "only 1 enables the jump fix");
     write_ini(path, "[Body]\r\nWeight=0\r\nGravity=50\r\n[Explosion]\r\nAnimationTime=-1\r\n"
         "[Molotov]\r\nAnimationTime=60\r\n");
     config_load(path);
