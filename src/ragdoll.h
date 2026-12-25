@@ -72,6 +72,7 @@ struct RagdollState {
     float min_flex;   /* knees and elbows, degrees; negative bends backwards */
     float max_flex;
     float max_speed;
+    float vertical_speed; /* centre of mass, positive upwards, m/s */
     float over_limit; /* most a joint is past what a human body allows, degrees */
     int over_part;    /* the part hanging on that joint */
     float depth;      /* deepest one part of the body is inside another, m */

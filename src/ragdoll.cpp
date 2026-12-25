@@ -91,6 +91,8 @@ constexpr float kFlailFrom = 2.0f;
 constexpr float kFlailFull = 6.0f;
 constexpr float kArmSwing = 9.0f;           /* rad/s */
 constexpr float kLegSwing = 4.5f;
+constexpr float kShoulderFriction = 6.0f;   /* N m */
+constexpr float kTossShoulderFriction = 1.5f;
 constexpr float kArmsFree = 0.35f;          /* seconds tossed arms pass through the rest */
 constexpr float kArmReach = 1.3f;           /* radians from the middle of the shoulder's reach */
 constexpr float kArmFarEnough = 1.9f;       /* radians of swing that need not be bettered */
@@ -107,6 +109,7 @@ constexpr float kLevelReach = 9.0f;          /* thrown corpses travel metres */
 constexpr float kRescan = 4.0f;              /* a corpse thrown further gets new level geometry */
 constexpr float kNetDepth = 13.5f;           /* the safety net lies this far under a level */
 constexpr float kDrop = 13.0f;               /* a floor this far below still counts as one */
+constexpr float kEdgeReturn = 0.5f;         /* m/s back towards supported ground */
 constexpr float kUnderside = 1.1f;           /* and this far under the underside of a thing; a storey is higher */
 constexpr float kSameFloor = 0.3f;           /* a height this near the last floor's is that floor going on */
 constexpr float kLevelWith = 0.02f;
@@ -2357,6 +2360,13 @@ void keep_apart(Doll& d, int i, int k) {
    the arms pass through the rest of it, so that they can get out. */
 void free_arms(Doll& d, bool free) {
     for (int i = kUpArmR; i <= kHandL; i++) {
+        /* A folded arm has little inertia about the shoulder. Normal friction
+           can stop it before it unfolds. Ease it only during a corpse's toss,
+           then restore it when the arm can collide with the torso again. */
+        if (!d.down && (i == kUpArmR || i == kUpArmL) && d.constraint[i]) {
+            auto* shoulder = static_cast<SwingTwistConstraint*>(d.constraint[i]);
+            shoulder->SetMaxFrictionTorque(free ? kTossShoulderFriction : kShoulderFriction);
+        }
         for (int k = 0; k < RAGDOLL_PARTS; k++) {
             if (is_arm(k) || joined(i, k) || d.body[i].IsInvalid() || d.body[k].IsInvalid())
                 continue;
@@ -2461,11 +2471,56 @@ void flail(Doll& d, float strength) {
             to = reach(rest.NormalizedOr(spread), along, out);
         }
         Vec3 axis = along.Cross(to).NormalizedOr(along.GetNormalizedPerpendicular());
-        float rate = limb.rate * strength * (0.8f + 0.2f * chance());
+        /* A folded arm loses more of its swing to joint friction. Keep
+           the same peak, but allow a smaller random loss on a toss. */
+        bool tossed_arm = !d.down && is_arm(limb.root);
+        float variation = tossed_arm ? 0.1f : 0.2f;
+        float rate = limb.rate * strength * ((1.0f - variation) + variation * chance());
         swing(d, limb.root, end, pivot, axis * rate);
         Vec3 joint = Vec3(bi.GetPosition(d.body[middle]));
-        swing(d, middle, end, joint, Vec3(chance(), chance(), chance()) * (rate * 0.5f));
+        Vec3 bend(chance(), chance(), chance());
+        if (tossed_arm) {
+            /* An elbow can only turn about its hinge. Other components
+               would feed straight back into the shoulder. */
+            Vec3 hinge = bi.GetRotation(d.body[limb.root]) * d.joint[middle].axis;
+            bend = hinge * bend.Dot(hinge);
+        }
+        swing(d, middle, end, joint, bend * (rate * 0.5f));
     }
+}
+
+/* Mass-weighted speed of the whole body, including only the parts present
+   on this skeleton. Diagnostics also need the fastest part. */
+float vertical_speed(const Doll& d, float* fastest = nullptr) {
+    BodyInterface& bi = g_world->GetBodyInterface();
+    float momentum = 0.0f, mass = 0.0f;
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
+        if (d.body[i].IsInvalid())
+            continue;
+        Vec3 velocity = bi.GetLinearVelocity(d.body[i]);
+        momentum += kMass[i] * velocity.GetY();
+        if (fastest)
+            *fastest = max(*fastest, velocity.Length());
+        mass += kMass[i];
+    }
+    return mass > 0.0f ? momentum / mass : 0.0f;
+}
+
+/* The scatter in the blast and the swinging limbs can add up to a second
+   lift. Take only the surplus off every part together, preserving their
+   relative velocities, spin and sideways motion. */
+void toss_body(Doll& d, Vec3Arg up) {
+    float limit = max(up.GetY(), vertical_speed(d));
+    apply_blow(d, up, kTossTumble);
+    flail(d, Clamp((up.GetY() - kFlailFrom) / (kFlailFull - kFlailFrom), 0.0f, 1.0f));
+    float excess = vertical_speed(d) - limit;
+    if (excess <= 0.0f)
+        return;
+    BodyInterface& bi = g_world->GetBodyInterface();
+    Vec3 correction(0.0f, excess, 0.0f);
+    for (BodyID id : d.body)
+        if (!id.IsInvalid())
+            bi.SetLinearVelocity(id, bi.GetLinearVelocity(id) - correction);
 }
 
 /* The game's own animation still moves the dead man: note the pose and how fast
@@ -2593,7 +2648,8 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
         Vec3 pivot = origin[i];
         j.anchor = parent_inverse * pivot;
 
-        float friction = i == kTorso || i == kUpArmR || i == kUpArmL ? 6.0f
+        float friction = i == kTorso ? 6.0f
+            : i == kUpArmR || i == kUpArmL ? kShoulderFriction
             : i == kLoLegR || i == kLoLegL ? 1.5f : 3.0f;
         if (i == kLoArmR || i == kLoArmL || i == kLoLegR || i == kLoLegL) {
             const Bend& bend = i == kLoLegR || i == kLoLegL ? kKnee : i == kLoArmR ? kElbowR : kElbowL;
@@ -2762,12 +2818,12 @@ void measure(const Doll& d, RagdollState& s) {
     if (!d.built)
         return;
     s.awake = d.ragdoll->IsActive();
+    s.vertical_speed = vertical_speed(d, &s.max_speed);
     s.lowest = 1.0e6f;
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         if (d.body[i].IsInvalid())
             continue;
         Mat44 body = body_matrix(d.body[i]);
-        s.max_speed = max(s.max_speed, bi.GetLinearVelocity(d.body[i]).Length());
         s.lowest = min(s.lowest, float(bi.GetCenterOfMassPosition(d.body[i]).GetY()) - d.floor_y);
         for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
             if (d.body[k].IsInvalid() || joined(i, k))
@@ -3644,15 +3700,15 @@ extern "C" int ragdoll_bone(void* character, const char* name, const float place
 
 namespace {
 
-/* Moves the whole body and takes away its speed against `normal`. */
-void put_back(Doll& d, Vec3Arg by, Vec3Arg normal, const char* why) {
+/* Move the body back and keep at least `separation` m/s along the normal. */
+void put_back(Doll& d, Vec3Arg by, Vec3Arg normal, const char* why, float separation = 0.0f) {
     BodyInterface& bi = g_world->GetBodyInterface();
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         if (d.body[i].IsInvalid())
             continue;
         Vec3 v = bi.GetLinearVelocity(d.body[i]);
         bi.SetPosition(d.body[i], bi.GetPosition(d.body[i]) + RVec3(by), EActivation::Activate);
-        bi.SetLinearVelocity(d.body[i], v - normal * min(v.Dot(normal), 0.0f));
+        bi.SetLinearVelocity(d.body[i], v - normal * min(v.Dot(normal) - separation, 0.0f));
     }
     if (d.caught++ < 5)
         game_log("rag %p %s, moved back %.2f", d.character, why, by.Length());
@@ -3675,7 +3731,7 @@ void hold_limbs(Doll& d) {
         Vec3 v = bi.GetLinearVelocity(d.body[i]);
         float out = -v.Dot(in);
         if (out > 0.3f && !over_floor(d, at)) {
-            bi.SetLinearVelocity(d.body[i], v + in * (out + 0.5f));
+            bi.SetLinearVelocity(d.body[i], v + in * (out + kEdgeReturn));
             d.look = true;
         }
     }
@@ -3719,13 +3775,17 @@ void hold_inside(Doll& d) {
                     now.GetX(), now.GetY(), now.GetZ(), some ? fraction * (kDrop + 0.3f) : -1.0f,
                     some ? normal.GetY() : 0.0f);
             }
+            float below = floor_below(d, d.over, kDrop + 0.3f);
+            /* A corpse stopped exactly on the lip can pivot below the floor.
+               Give it the same small inward speed as an overhanging limb. */
+            Vec3 inward = back.Normalized();
+            float separation = !d.down && below >= 0.0f ? kEdgeReturn : 0.0f;
             /* Slipped over a brink and already under that floor: moving him
                sideways alone would leave him beneath it for good. */
-            float below = floor_below(d, d.over, kDrop + 0.3f);
             float floor = d.over.GetY() - below;
             if (below >= 0.0f && now.GetY() < floor)
                 back.SetY(floor + kRadius[kPelvis] + 0.02f - now.GetY());
-            put_back(d, back, Vec3(back.GetX(), 0.0f, back.GetZ()).Normalized(), "kept over the floor");
+            put_back(d, back, inward, "kept over the floor", separation);
             now += back;
             d.lost = 0;
         }
@@ -3961,9 +4021,7 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
             if (blow.IsNearZero() || sheltered(d, w, pelvis))
                 continue;
             if (w.lift > 0.0f && lying(d, pelvis)) {
-                Vec3 up = toss(w, blow);
-                apply_blow(d, up, kTossTumble);
-                flail(d, Clamp((up.GetY() - kFlailFrom) / (kFlailFull - kFlailFrom), 0.0f, 1.0f));
+                toss_body(d, toss(w, blow));
             } else {
                 apply_blow(d, blow);
             }

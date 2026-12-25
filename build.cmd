@@ -47,6 +47,12 @@ cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\div
 if errorlevel 1 exit /b 1
 build\ragdoll_test.exe
 if not "%ERRORLEVEL%"=="0" exit /b 1
+rem At 25 FPS the half-second pose check falls between two frames.
+build\ragdoll_test.exe 25
+if not "%ERRORLEVEL%"=="0" exit /b 1
+rem At 30 FPS a second blast can catch both arms folded against the body.
+build\ragdoll_test.exe 30
+if not "%ERRORLEVEL%"=="0" exit /b 1
 rem The game has no frame rate limit of its own here: the same scenes at 144.
 build\ragdoll_test.exe 144
 if not "%ERRORLEVEL%"=="0" exit /b 1

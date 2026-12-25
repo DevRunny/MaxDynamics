@@ -1248,8 +1248,13 @@ float blown(float away, Beyond beyond = kOpen, float throw_speed = 2.0f) {
 
     /* A second grenade, on the lying body. */
     float again[3] = { pelvis[0], kFloor + 0.1f, pelvis[2] - 1.5f };
+    /* A close grenade gives the whole body 7 m/s with a lift of 0.9.
+       Test the launch itself, before gravity or the landing pose can hide it. */
+    float limit_up = fmaxf(s.vertical_speed, 7.0f * 0.9f);
     policy_before_explosion(BLAST_EXPLOSION, nullptr);
     policy_after_explosion(BLAST_EXPLOSION, 13, again, 5.0f);
+    ragdoll_state(&g_actor[0], &s);
+    check(s.vertical_speed <= limit_up + 0.001f, "flailing limbs do not boost the grenade's lift");
     float low = pelvis[1], top = pelvis[1], lain[3] = { pelvis[0], pelvis[1], pelvis[2] };
     /* How far the arms and legs leave the way they lay, against the trunk. */
     static const char* const kLimbs[4][3] = {
@@ -1968,9 +1973,13 @@ void dive_scenes(Actor& a, float dt) {
         for (int frame = 0; frame * dt < 0.85f; ++frame) {
             if (frame == 2)
                 dive_animation(&a, -1, 8); // only the upper track changed
-            at[0] += (scene == Along ? 5.0f : scene == Wall ? 1.5f : 0.0f) * dt;
-            if (scene != Along)
-                at[2] = fminf(1.52f, at[2] + dt * 5);
+            /* Sample the starting position before integrating movement.
+               In the tight corridor the whole approach is only 7 cm. */
+            if (frame > 0) {
+                at[0] += (scene == Along ? 5.0f : scene == Wall ? 1.5f : 0.0f) * dt;
+                if (scene != Along)
+                    at[2] = fminf(1.52f, at[2] + dt * 5);
+            }
             if (dive_frame(&a, at, dt, scene != NormalTime && frame * dt < 0.70f, shift)) {
                 sliding &= std::abs(shift[0]) < 0.0001f && shift[1] == 0 && shift[2] < 0;
                 touched = true;
@@ -3566,10 +3575,21 @@ Outcome die(const float pos[][3], int effect) {
     for (int frame = 0; frame < frames(9.0f); frame++) {
         if (effect == kDieBurst && frame < frames(1.0f) && frame % frames(1.0f / 12.0f) == 0)
             ragdoll_hit(&g_actor[0], 1, burst, 2.0f);
-        ragdoll_advance(1.0f / g_fps);
+        /* A frame may straddle the half-second mark. Sample at the
+           boundary, then advance the rest of that frame before drawing. */
+        const float cutoff = 0.5f * g_fps;
+        float dt = 1.0f / g_fps;
+        if (effect == kDieFall && frame < cutoff && frame + 1 > cutoff) {
+            float before = (cutoff - frame) / g_fps;
+            ragdoll_advance(before);
+            ragdoll_state(&g_actor[0], &s);
+            o.early = fmaxf(o.early, s.max_speed);
+            dt -= before;
+        }
+        ragdoll_advance(dt);
         draw(0, home);
         ragdoll_state(&g_actor[0], &s);
-        if (frame < frames(0.5f))
+        if (frame + 1 <= cutoff)
             o.early = fmaxf(o.early, s.max_speed);
         o.flex = fmaxf(o.flex, s.max_flex);
         o.back = fminf(o.back, s.min_flex);
@@ -3607,7 +3627,7 @@ void death_poses() {
             worst_over = fmaxf(worst_over, o.over);
             worst_depth = fmaxf(worst_depth, o.depth);
         }
-        printf("%s\n", row);
+        printf("%s  fall peak in first 0.5 s %.3f m/s\n", row, all[kDieFall].early);
         for (int effect = 0; effect < kDieEffects; effect++) {
             const Outcome& o = all[effect];
             check(o.over <= 5.0f, "a lying body is inside the joint limits");
