@@ -10,6 +10,10 @@ int ragdoll_has(void* character);
 /* Temporary physics for a living opponent. It does not mark a kill. */
 int ragdoll_knock(void* character, const float direction[3], float speed, int low);
 int ragdoll_blast_knock(void* character, const float center[3], float strength);
+/* Contacts between a blast-thrown player and the standing models. Consume
+   the strongest contact once, after Jolt has finished its simulation step. */
+int ragdoll_player_thrown(void);
+int ragdoll_player_contact(void* top, float direction[3], float* speed, int* low);
 /* Camera target in level coordinates while the body controls the view.
    On normal recovery the lens can still use the landing mesh briefly. */
 int ragdoll_camera_target(void* player, float target[3]);
@@ -47,6 +51,9 @@ int ragdoll_bone(void* character, const char* name, const float place[12], float
 /* Adds `velocity` in m/s to one part; the joints drag the rest along. Hits add
    up, but never drive the body as a whole faster than `limit` that way. */
 void ragdoll_hit(void* character, int part, const float velocity[3], float limit);
+/* Follow-up shots on the ground can move a single limb. Keep killing
+   shots and the rest of their volley on the regular ragdoll_hit path. */
+void ragdoll_corpse_hit(void* character, int part, const float velocity[3], float limit);
 /* Does the path pass through this corpse as it lies now, within `margin` of a
    part? Gives the first such part and how far down the path it is, 0..1. */
 int ragdoll_segment(void* character, const float from[3], const float to[3], float margin,

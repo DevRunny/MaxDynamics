@@ -35,20 +35,24 @@ static __inline void park_ease(float at[3], float speed[3], const float want[3],
     }
 }
 
-/* The native camera may still be aimed at the launch point even after
-   the controller has been placed on the floor. Wait for the engine to
-   catch up before easing away the remaining difference in framing. */
+/* The camera may still be aimed at the launch point when the controller
+   lands. Give it time to catch up. The original framing is only an
+   estimate, especially if a wall shortened the view before the blast. */
 struct ParkLanding {
     float pivot[3];
-    float elapsed, aligned;
+    float elapsed, aligned, blend;
 };
+
+static __inline float park_camera_share(float blend) {
+    return (1.0f - blend) * (1.0f - blend) * (1.0f + 2.0f * blend);
+}
 
 static __inline float park_camera_follow(struct ParkLanding* state, float focus[3], float velocity[3],
     const float pivot[3], const float native[3], const float* falling, float dt) {
-    float gap2 = 0.0f, x;
+    float gap2 = 0.0f, duration;
     int i;
     if (falling)
-        state->elapsed = state->aligned = 0.0f;
+        state->elapsed = state->aligned = state->blend = 0.0f;
     for (i = 0; i < 3; ++i) {
         float delta = native[i] - pivot[i];
         gap2 += delta * delta;
@@ -62,18 +66,21 @@ static __inline float park_camera_follow(struct ParkLanding* state, float focus[
     if (falling)
         return 1.0f;
     state->elapsed += dt;
-    /* Allow for a tighter framing near a wall. A persistently distant
-       camera must never pull the view back to the point of impact. */
-    if (gap2 <= 0.45f * 0.45f || (state->elapsed > 0.20f && gap2 <= 1.0f))
-        state->aligned += dt;
-    else
-        state->aligned = 0.0f;
-    x = (state->aligned - 0.04f) / 0.24f;
-    if (x <= 0.0f)
-        return 1.0f;
-    if (x >= 1.0f)
-        return 0.0f;
-    return (1.0f - x) * (1.0f - x) * (1.0f + 2.0f * x);
+    /* Check alignment only before the handoff. Turning or aiming may
+       move the estimate outside the tolerance again during the blend.
+       A different camera distance must not keep the correction forever. */
+    if (state->blend == 0.0f && state->elapsed < 0.90f) {
+        if (gap2 <= 0.45f * 0.45f || (state->elapsed > 0.20f && gap2 <= 1.0f))
+            state->aligned += dt;
+        else
+            state->aligned = 0.0f;
+        if (state->aligned <= 0.04f)
+            return 1.0f;
+    }
+    /* Ease larger offsets out more slowly, including the timed handoff. */
+    duration = fminf(0.65f, fmaxf(0.24f, 0.40f * sqrtf(gap2)));
+    state->blend = fminf(1.0f, state->blend + dt / duration);
+    return park_camera_share(state->blend);
 }
 
 static __inline void park_blend_eye(const float eye[3], float to[3], float share) {

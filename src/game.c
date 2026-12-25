@@ -41,7 +41,14 @@ enum {
     kTimeVtableRva = 0x003D142C,  /* X_TimeUpdate */
     kModelVtableRva = 0x003D1074, /* KF2::KF_VertexAnimationLODs */
     kBulletRva = 0x00295EB0,      /* X_Character: a bullet hit a named bone */
+    kDamageRva = 0x00295B10,      /* X_Character: subtract damage, including falls */
+    kMaxHealthRva = 0x00291BD0,
     kFlightRva = 0x00307070,      /* X_Projectile: one frame of flight */
+    kCreateProjectileRva = 0x0025AE10, /* X_ProjectileImplementation, slot +2C */
+    kCreateMessageVtableRva = 0x003D8C50, /* X_ProjectileMessage_CreateProjectile */
+    kParticleCacheRva = 0x002740B0, /* X_ParticleSystemImplementation, slot +10 */
+    kPlayEffectRva = 0x00268AF0,    /* play a named particle animation on its receiver */
+    kParticleBoneReturn = 0x00294347, /* particle receiver asking for an attachment */
     kBoneRva = 0x00293BC0,        /* X_Character: where a named bone is */
     kSetPlaceRva = 0x00242ED0,    /* placed object: room, position, rotation */
     kRefreshRva = 0x002461C0,     /* placed object: list it in the rooms it touches */
@@ -90,6 +97,21 @@ static const unsigned char kSettleSig[] = {
 static const unsigned char kPlaySig[] = {
     0x51, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x10, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0xCD, 0x33, 0xFF, 0xE8
 };
+static const unsigned char kCreateProjectileSig[] = {
+    0x6A, 0xFF, 0x68, 0xA2, 0x48, 0x7B, 0x00, 0x64, 0xA1, 0, 0, 0, 0, 0x50, 0x64, 0x89, 0x25
+};
+static const unsigned char kDamageSig[] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x48, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x89, 0x75, 0xF4, 0xE8, 0x8D
+};
+static const unsigned char kMaxHealthSig[] = {
+    0x51, 0x56, 0x8B, 0xF1, 0xE8, 0x27, 0xFB, 0xFF, 0xFF, 0x8B, 0xC8, 0xE8, 0xC0, 0xF4, 0xE9, 0xFF
+};
+static const unsigned char kParticleCacheSig[] = {
+    0x64, 0xA1, 0, 0, 0, 0, 0x6A, 0xFF, 0x68, 0x7B, 0x64, 0x7B, 0, 0x50, 0xA0, 0x78, 0x41, 0x8B, 0
+};
+static const unsigned char kPlayEffectSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x10, 0x5A, 0x7B, 0, 0x64, 0xA1, 0, 0, 0, 0
+};
 static const unsigned char kCharacterTickSig[] = {
     0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x2F, 0x74, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
 };
@@ -116,6 +138,10 @@ enum {
     kPlaceOff = 0x4E,     /* its rotation and position, 12 floats */
     kRoomOff = 0x7E,      /* and its room */
     kIdOff = 0x198,       /* the number projectiles know their shooter by */
+    kParticlesOff = 0x15B, /* X_Character's particle receiver */
+    kParticlesHead = 0x04, /* its most recently attached particle system */
+    kParticleManager = 0x16,
+    kParticleBone = 0x377, /* mount name copied into a playing effect */
     kAccessoriesOff = 0x39C, /* backpack, pouches and other skin items */
     kAccessoriesOwner = 0x1C, /* character queried by the accessories for each mount */
     kAnimsOff = 0x3A0,    /* what plays his animations */
@@ -126,8 +152,14 @@ enum {
     kChoiceStarts = 0x09, /* an animation chosen for him: it is to be started, */
     kChoiceNumber = 0x0A, /* its number, */
     kChoiceSpeaks = 0x1C, /* and its messages, sounds among them, start as well */
+    kShotAxesOff = 0x6D,  /* projectile's placed object, rotation followed by position */
     kShotPosOff = 0x91,   /* projectile: place in the level */
     kShotRoomOff = 0x9D,  /* and its room */
+    kShotSystemOff = 0x16F,
+    kCharacterHitBegin = 0x291, /* pointers to the projectile's CharacterHit messages */
+    kCharacterHitEnd = 0x295,
+    kCreateName = 0x30,   /* inline projectile name, 28 bytes */
+    kCreateCount = 0x4C,
     kShotOwnerOff = 0x1FD,
     kShotTypeOff = 0x1F1, /* projectile: the database entry it was made from */
     kTypeHarmsOff = 0x74, /* and in that entry: DamagesCharacter */
@@ -178,8 +210,17 @@ typedef void (__fastcall *ExplodeFn)(void* projectile, void* edx, void* message)
 static ExplodeFn g_explode;
 typedef int (__fastcall *BulletFn)(void* character, void* edx, float damage, int type, void* shooter, void* bone);
 static BulletFn g_bullet;
+typedef float (__fastcall *MaxHealthFn)(void* actor, void* edx);
+typedef unsigned char (__fastcall *DamageFn)(void* actor, void* edx, float amount, int type);
+static MaxHealthFn g_max_health;
+static DamageFn g_damage;
 typedef int (__fastcall *FlightFn)(void* projectile, void* edx, void* time);
 static FlightFn g_flight;
+typedef void (__fastcall *CreateProjectileFn)(void* system, void* edx, void* message, unsigned owner,
+    void* room, const float* from, const float* at, const float* axes, void* extra);
+static CreateProjectileFn g_create_projectile;
+typedef void (__fastcall *ParticleFn)(void* self, void* edx, const void* request);
+static ParticleFn g_cache_particle, g_play_effect;
 typedef void (__fastcall *BoneFn)(void* character, void* edx, const char* name, float* out, int flag);
 static BoneFn g_bone;
 typedef void (__fastcall *DieFn)(void* character, void* edx);
@@ -602,7 +643,7 @@ struct Gather {
     const float* body;
     int points;
     const float* center;
-    float reach;
+    float reach, depth;
     float* out;
     int max, count;
     int nodes;
@@ -610,7 +651,7 @@ struct Gather {
 
 static int near_box(const struct Gather* g, const float lo[3], const float hi[3]) {
     return lo[0] <= g->center[0] + g->reach && hi[0] >= g->center[0] - g->reach
-        && lo[1] <= g->center[1] + 2.0f && hi[1] >= g->center[1] - 13.0f
+        && lo[1] <= g->center[1] + 2.0f && hi[1] >= g->center[1] - g->depth
         && lo[2] <= g->center[2] + g->reach && hi[2] >= g->center[2] - g->reach;
 }
 
@@ -807,6 +848,7 @@ int game_level_triangles(void* character, const float* body, int points, const f
     g.points = points;
     g.center = center;
     g.reach = reach;
+    g.depth = character == g_player && ragdoll_downed(character) ? RAG_PLAYER_DROP : 13.0f;
     g.out = out;
     g.max = max_triangles;
     if (!g_scene || !g_mesh || !g_mesh_count)
@@ -1464,11 +1506,36 @@ int game_bone_point(void* character, const char* name, float out[3]) {
     return 1;
 }
 
+/* The receiver asks for the bone once at creation and again while emitting.
+   Keep the entry point in that bone's frame, even when the arm swings.
+   The key is the address of the mount name. Never change the bone returned
+   for a weapon or for another particle system on the same limb. */
+enum { kBloodMounts = 32 };
+static struct BloodMount {
+    const void* actor;
+    const char* key;
+    DWORD started;
+    float offset[12];
+} g_blood_mount[kBloodMounts];
+static unsigned g_next_mount;
+
+static void blood_mount(void* actor, const char* key, float m[12]) {
+    unsigned i;
+    /* The game can reuse a finished emitter during a burst. */
+    for (i = 0; i < kBloodMounts; ++i) {
+        const struct BloodMount* mount = &g_blood_mount[(g_next_mount - 1 - i) % kBloodMounts];
+        if (mount->key == key && mount->actor == actor && GetTickCount() - mount->started < 1500) {
+            rooms_compose(m, mount->offset, m);
+            return;
+        }
+    }
+}
+
 /* The game asks where a bone is to hang things on it: the backpack and pouches
    of a skin, effects. It wants the bone relative to the character's own place
    and puts that place on top afterwards. During a fall or recovery the
    mount must follow the displayed pose, just as it does on a corpse. */
-static void bone_asked(void* character, const char* name, float* out, int accessory) {
+static void bone_asked(void* character, const char* name, float* out, const unsigned char* caller) {
     static int shown_alive, shown_dead;
     char bone[32];
     float m[12], game[12], ours[12], place[12];
@@ -1478,6 +1545,9 @@ static void bone_asked(void* character, const char* name, float* out, int access
     if (g_dive_enabled && character == g_player && dive_attachment(character, bone, place, game)) {
         wr(out, game, 48);
     } else if (ragdoll_bone(character, bone, place, m)) {
+        int accessory = caller == g_base + kAccessoryBoneReturn;
+        if (caller == g_base + kParticleBoneReturn)
+            blood_mount(character, name, m);
         if (g_knock_enabled && config_log() && ragdoll_downed(character) &&
             (accessory || !_stricmp(bone, "Gun") || !_stricmp(bone, "Hand-L") || !_stricmp(bone, "Hand-R"))) {
             static DWORD tick[2];
@@ -1510,7 +1580,7 @@ static void bone_asked(void* character, const char* name, float* out, int access
 static void __fastcall bone_detour(void* character, void* edx, const char* name, float* out, int flag) {
     g_bone(character, edx, name, out, flag);
     stats_enter(STAT_HOOKS);
-    bone_asked(character, name, out, (unsigned char*)_ReturnAddress() == g_base + kAccessoryBoneReturn);
+    bone_asked(character, name, out, (const unsigned char*)_ReturnAddress());
     stats_leave();
 }
 
@@ -1576,7 +1646,7 @@ static void end_fall_camera(void) {
 
 static void follow_fall(void) {
     float want[3], frame[12], back[12], turn[12], place[12], camera[12], world[12];
-    float inverse[12], pivot[3], native[3], to[3], share, elapsed, aligned;
+    float inverse[12], pivot[3], native[3], to[3], share, elapsed, blend;
     unsigned char* room;
     int i, falling, same;
     if (!g_knock_enabled || !config_any_blast(1))
@@ -1599,10 +1669,19 @@ static void follow_fall(void) {
         return;
     }
     rooms_compose(frame, camera, world);
-    if (!same) {
+    elapsed = g_fall_cam.landing.elapsed;
+    blend = g_fall_cam.landing.blend;
+    if (!same || (falling && blend > 0)) {
+        float local[3];
         if (!rooms_invert(world, inverse))
             return;
-        rooms_point(inverse, pivot, g_fall_cam.local);
+        rooms_point(inverse, pivot, local);
+        /* A second blast during handoff starts from the blended framing.
+           Restoring the first blast's full offset would jerk the view. */
+        if (same)
+            park_blend_eye(local, g_fall_cam.local, park_camera_share(blend));
+        else
+            memcpy(g_fall_cam.local, local, sizeof local);
         memcpy(g_fall_cam.focus, pivot, 12);
         memset(g_fall_cam.velocity, 0, sizeof g_fall_cam.velocity);
         g_fall_cam.actor = g_player;
@@ -1611,14 +1690,12 @@ static void follow_fall(void) {
     /* Compare the game camera's current framing with the live controller,
        not with the last point on the animated chest. */
     rooms_point(world, g_fall_cam.local, native);
-    elapsed = g_fall_cam.landing.elapsed;
-    aligned = g_fall_cam.landing.aligned;
     share = park_camera_follow(&g_fall_cam.landing, g_fall_cam.focus, g_fall_cam.velocity,
         pivot, native, falling ? want : NULL, fminf(g_world_dt, 0.05f));
-    if (!falling && config_log() && (elapsed == 0 || (aligned == 0 && g_fall_cam.landing.aligned > 0) || share == 0)) {
+    if (!falling && config_log() && (elapsed == 0 || (blend == 0 && g_fall_cam.landing.blend > 0) || share == 0)) {
         float x = native[0] - pivot[0], y = native[1] - pivot[1], z = native[2] - pivot[2];
         game_log("knock camera %s after %.3f s native gap %.3f m",
-            share == 0 ? "released" : g_fall_cam.landing.aligned > 0 ? "aligned" : "waiting",
+            share == 0 ? "released" : g_fall_cam.landing.blend > 0 ? "blending" : "waiting",
             g_fall_cam.landing.elapsed, sqrtf(x * x + y * y + z * z));
     }
     if (share <= 0.0f) {
@@ -1778,28 +1855,52 @@ static void player_dive(float dt, int slow) {
 
 int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
-    unsigned char* room;
+    unsigned char *room, *there;
     if (!g_knock_enabled || !g_set_place || !g_refresh || (actor == g_player && !config_any_blast(1)) ||
         !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor) ||
         !read_place(actor, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, back))
         return 0;
     rooms_point(frame, place + 9, at);
     // The model origin is at the feet. Only a verified lower landing
-    // can change height. Keep facing and room and respect script moves.
+    // can change height. Keep facing and respect script moves.
     if (fabsf(at[0] - from[0]) > 0.14f || fabsf(at[2] - from[2]) > 0.14f)
         return 0;
     at[0] += to[0] - from[0];
     at[2] += to[2] - from[2];
     if (to[1] != from[1]) {
         float drop = from[1] - to[1];
-        if (actor != g_player || !ragdoll_downed(actor) || !(drop > 0.18f && drop <= 3.2f) ||
+        if (actor != g_player || !ragdoll_downed(actor) || !(drop > 0.18f && drop <= RAG_PLAYER_DROP) ||
             fabsf(at[1] - from[1] - 0.975f) > 0.06f)
             return 0;
         at[1] -= drop;
     }
     rooms_point(back, at, dest);
-    return room_after(room, place + 9, dest, turn) == room && room_holds(room, dest) &&
-        set_place(actor, room, dest, place);
+    there = room_after(room, place + 9, dest, turn);
+    if (!there || !room_holds(there, dest) || (room != there && to[1] == from[1]))
+        return 0;
+    if (room != there)
+        rooms_compose(turn, place, place);
+    return set_place(actor, there, dest, place);
+}
+
+/* Use the same health and damage calls as the game's landing at 0x68DD39.
+   The engine owns invulnerability, the damage flash and any resulting death. */
+void game_fall_damage(void* actor, float fraction) {
+    float maximum, hp, after;
+    if (actor != g_player || !g_damage || !g_max_health || !(fraction > 0 && fraction <= 1) ||
+        !health_of(actor, &hp) || hp <= 0 || marked_dead(actor) || !ragdoll_downed(actor))
+        return;
+    __try {
+        maximum = g_max_health(actor, NULL);
+        if (!(maximum > 0 && maximum < 1.0e5f))
+            return;
+        g_damage(actor, NULL, maximum * fraction, 3);
+        if (health_of(actor, &after))
+            game_log("knock fall damage %p amount %.2f hp %.3f -> %.3f", actor, maximum * fraction, hp, after);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_damage = NULL;
+        game_log("knock fall damage failed; it is off");
+    }
 }
 
 int game_knock_target(void* actor, float at[3], float* radius) {
@@ -2142,6 +2243,122 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
     return g_bullet(character, edx, damage, type, shooter, bone);
 }
 
+/* PS_StartEffect and P_CreateProjectile are separate effects. The latter
+   only leaves a decal. Use the same non-looping particle receiver the
+   character uses for animation events, including its content/detail checks. */
+static void blood_spray(void* actor, int part, const float hit[3], const float dir[3]) {
+    /* The receiver reads these three inline strings synchronously from
+       X_ParticleSystemMessage_PlayAnimation (+2F, +4D and +6D). */
+    struct {
+        unsigned char header[0x2F];
+        char tag[30], effect[32], bone[12];
+        unsigned char ready;
+    } msg = { {0}, "", "blood_medium", "", 1 };
+    static int missed;
+    unsigned char* receiver = (unsigned char*)actor + kParticlesOff;
+    unsigned char* manager = rd_ptr(receiver, kParticleManager);
+    unsigned char *before, *after;
+    struct BloodMount* mount;
+    float bone[12], inverse[12], at[12];
+    int i;
+    if (!g_play_effect || !g_cache_particle ||
+        rd_ptr(rd_ptr(manager, 0), 0x10) != (unsigned char*)g_cache_particle) {
+        if (config_log() && missed < 5) {
+            ++missed;
+            game_log("corpse spray unavailable %p play %d cache %d manager %p", actor,
+                g_play_effect != NULL, g_cache_particle != NULL, manager);
+        }
+        return;
+    }
+    if (part < 0 || part >= RAGDOLL_PARTS)
+        part = kTorso;
+    strcpy_s(msg.bone, sizeof msg.bone, kBoneName[part]);
+    mount = &g_blood_mount[g_next_mount++ % kBloodMounts];
+    rooms_identity(mount->offset);
+    if (hit && ragdoll_bone(actor, msg.bone, NULL, bone) && rooms_invert(bone, inverse)) {
+        // Just outside the skin on the shooter's side, clear of the mesh.
+        rooms_identity(at);
+        for (i = 0; i < 3; ++i)
+            at[9 + i] = hit[i] - 0.035f * dir[i];
+        rooms_compose(inverse, at, mount->offset);
+    }
+    mount->actor = actor;
+    mount->key = msg.bone;
+    mount->started = GetTickCount();
+    before = rd_ptr(receiver, kParticlesHead);
+    __try {
+        g_cache_particle(manager, NULL, msg.effect);
+        g_play_effect(receiver, NULL, &msg);
+        after = rd_ptr(receiver, kParticlesHead);
+        mount->key = after && after != before ? (const char*)after + kParticleBone : NULL;
+        game_log("corpse spray %p %s %s %s", actor, msg.effect, msg.bone, mount->key ? "started" : "skipped");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        mount->key = NULL;
+        g_play_effect = NULL;
+        game_log("corpse spray failed; it is off");
+    }
+}
+
+/* The normal impact code at 0x70A068 sends CharacterHit messages with the
+   victim as owner. Use only its one-drop blood request, never replay damage
+   or arbitrary scripts. As in 0x708340, the projectile manager handles the
+   game's effects settings. Supply the actual contact without moving the shot. */
+void game_corpse_blood(void* projectile, void* character, int part, const float hit[3], const float dir[3], int decal) {
+    static int missed;
+    unsigned char* system = rd_ptr(projectile, kShotSystemOff);
+    unsigned char* first = rd_ptr(projectile, kCharacterHitBegin);
+    unsigned char* last = rd_ptr(projectile, kCharacterHitEnd);
+    unsigned char* room = rd_ptr(character, kRoomOff);
+    unsigned owner;
+    float frame[12], shot[12], world[12], back[12], local[12];
+    int i, count;
+    blood_spray(character, part, hit, dir);
+    if (!decal || !hit || !g_create_projectile)
+        return;
+    count = (int)(((ULONG_PTR)last - (ULONG_PTR)first) / sizeof(void*));
+    if (!first || !last || count < 1 || count > 32 ||
+        rd_ptr(rd_ptr(system, 0), 0x2C) != (unsigned char*)g_create_projectile ||
+        !rd((unsigned char*)character + kIdOff, &owner, sizeof owner) ||
+        !rd((unsigned char*)projectile + kShotAxesOff, shot, sizeof shot) || !matrix_ok(shot) ||
+        !room_frame(rd_ptr(projectile, kShotRoomOff), frame))
+        goto unavailable;
+    rooms_compose(frame, shot, world);
+    memcpy(world + 9, hit, 3 * sizeof(float));
+    if (!room_frame(room, frame) || !rooms_invert(frame, back))
+        goto unavailable;
+    rooms_compose(back, world, local);
+    if (!matrix_ok(local))
+        return;
+    for (i = 0; i < count; ++i) {
+        unsigned char* message = rd_ptr(first, i * sizeof(void*));
+        char name[28];
+        int amount;
+        if (rd_ptr(message, 0) != g_base + kCreateMessageVtableRva ||
+            !rd(message + kCreateCount, &amount, sizeof amount) || amount != 1)
+            continue;
+        read_text((const char*)message + kCreateName, name, sizeof name);
+        if (_stricmp(name, "blood_bullet") && _stricmp(name, "blood_bullet_small") &&
+            _stricmp(name, "blood_bullet_large"))
+            continue;
+        __try {
+            g_create_projectile(system, NULL, message, owner, room, local + 9, local + 9, local, NULL);
+            game_log("corpse blood %p %s at %.2f %.2f %.2f", character, name, hit[0], hit[1], hit[2]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_create_projectile = NULL;
+            game_log("corpse blood creation failed; it is off");
+        }
+        return;
+    }
+unavailable:
+    if (config_log() && missed < 5) {
+        char kind[80];
+        class_name(rd_ptr(first, 0), kind, sizeof kind);
+        game_log("corpse blood skipped %p messages %d first %s manager %d", character, count, kind,
+            rd_ptr(rd_ptr(system, 0), 0x2C) == (unsigned char*)g_create_projectile);
+        ++missed;
+    }
+}
+
 static int shot_place(const void* projectile, float out[3]) {
     float frame[12];
     int i;
@@ -2293,6 +2510,14 @@ static void install_hooks(void) {
     explosion = install_hook(find_sig(kExplosionRva, kExplosionSig, sizeof kExplosionSig),
         (void*)explosion_detour, (void**)&g_explode);
     bullet = install_hook(find_sig(kBulletRva, kBulletSig, sizeof kBulletSig), (void*)bullet_detour, (void**)&g_bullet);
+    if (config_any_blast(1) && die) {
+        g_damage = (DamageFn)find_sig(kDamageRva, kDamageSig, sizeof kDamageSig);
+        g_max_health = (MaxHealthFn)find_sig(kMaxHealthRva, kMaxHealthSig, sizeof kMaxHealthSig);
+        game_log("knock player fall damage %d", g_damage && g_max_health);
+    }
+    g_create_projectile = (CreateProjectileFn)find_sig(kCreateProjectileRva, kCreateProjectileSig, sizeof kCreateProjectileSig);
+    g_cache_particle = (ParticleFn)find_sig(kParticleCacheRva, kParticleCacheSig, sizeof kParticleCacheSig);
+    g_play_effect = (ParticleFn)find_sig(kPlayEffectRva, kPlayEffectSig, sizeof kPlayEffectSig);
     flight = install_hook(find_sig(kFlightRva, kFlightSig, sizeof kFlightSig), (void*)flight_detour, (void**)&g_flight);
     bone = install_hook(find_sig(kBoneRva, kBoneSig, sizeof kBoneSig), (void*)bone_detour, (void**)&g_bone);
     g_set_place = (SetPlaceFn)find_sig(kSetPlaceRva, kSetPlaceSig, sizeof kSetPlaceSig);

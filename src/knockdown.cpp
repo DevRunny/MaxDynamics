@@ -54,6 +54,8 @@ struct Tracker {
     void* handled[kCandidates]{}; // already knocked down or shielded by a wall this move
     int handledCount = 0, hits = 0;
     Candidate enemies[kCandidates];
+    void* thrownTargets[kCandidates];
+    int thrownCount = 0;
     Contact contacts[kCandidates];
     int contactsCount = 0;
     GrenadeHit grenades[kCandidates];
@@ -82,6 +84,7 @@ void finish() {
     t.handledCount = t.hits = 0;
     t.count = 0;
     t.contactsCount = 0;
+    t.thrownCount = 0;
 }
 
 // Run with the renderer's current room transform. A nearby opponent may
@@ -148,7 +151,7 @@ extern "C" void knock_animation(void* player, int lower) {
 }
 
 extern "C" int knock_tracking(void) {
-    return t.move != None && t.handledCount < kCandidates;
+    return (t.move != None && t.handledCount < kCandidates) || ragdoll_player_thrown();
 }
 
 extern "C" void knock_candidate(void* character, const float at[3], float radius) {
@@ -226,9 +229,11 @@ extern "C" void knock_grenade(void* actor, int part, const float direction[3], f
 
 extern "C" void knock_frame(void* player, const float at[3], float seconds) {
     t.contactsCount = 0; // never keep a candidate past the next simulation frame
+    t.thrownCount = 0;
     int count = t.count;
     t.count = 0;
-    if (!player || !at || game_is_dead(player) ||
+    bool thrown = ragdoll_player_thrown();
+    if (!player || !at || (!thrown && game_is_dead(player)) ||
         !(seconds >= 0 && seconds <= 0.1f) || (t.player && t.player != player)) {
         knock_reset();
         return;
@@ -244,6 +249,13 @@ extern "C" void knock_frame(void* player, const float at[3], float seconds) {
             game_log("knock grenade expired %p", t.grenades[i].actor);
             t.grenades[i] = t.grenades[--t.grenadeCount];
         }
+    }
+    if (thrown) {
+        // The controller can stay on the launch platform while the body
+        // flies. Jolt supplies the contacts in the following physics pass.
+        for (int i = 0; i < count; ++i)
+            t.thrownTargets[t.thrownCount++] = t.enemies[i].actor;
+        return;
     }
     if (t.move == None || ragdoll_downed(player))
         return;
@@ -290,8 +302,13 @@ extern "C" void knock_frame(void* player, const float at[3], float seconds) {
 
 extern "C" void knock_draw(void* top, const float placement[12]) {
     for (int i = 0; i < t.grenadeCount; ++i) {
-        if (t.grenades[i].top != top || (t.grenades[i].waitFor && t.grenades[i].remaining > 0.15f))
+        if (t.grenades[i].top != top)
             continue;
+        if (t.grenades[i].waitFor && t.grenades[i].remaining > 0.15f) {
+            if (t.thrownCount)
+                return; // the pending blast already owns this fall
+            continue;
+        }
         GrenadeHit hit = t.grenades[i];
         t.grenades[i] = t.grenades[--t.grenadeCount];
         GameSkeleton skel;
@@ -307,6 +324,25 @@ extern "C" void knock_draw(void* top, const float placement[12]) {
             }
         } else if (ragdoll_knock(hit.actor, dir, hit.strength, hit.part >= kUpLegR))
             game_log("knock hit grenade actor %p part %d way %.2f %.2f", hit.actor, hit.part, dir[0], dir[2]);
+        return;
+    }
+    if (t.thrownCount) {
+        float dir[3], speed;
+        int low;
+        if (!ragdoll_player_contact(top, dir, &speed, &low))
+            return;
+        Vec3 at = point(placement + 9) + Vec3(0, 0.975f, 0);
+        for (int i = 0; i < t.thrownCount; ++i) {
+            void* actor = t.thrownTargets[i];
+            GameSkeleton skel;
+            float current[3], radius;
+            if (!game_knock_target(actor, current, &radius) || (point(current) - at).LengthSq() > 0.55f * 0.55f ||
+                !game_skeleton(actor, &skel) || skel.top != top)
+                continue;
+            if (ragdoll_knock(actor, dir, speed, low))
+                game_log("knock hit thrown player -> %p closing %.2f m/s low %d", actor, speed, low);
+            return;
+        }
         return;
     }
     int index = 0;

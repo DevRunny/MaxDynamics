@@ -317,7 +317,10 @@ static void hit_corpse(void* character, int part, int weapon, const float dir[3]
     if (speed <= 0.0f)
         return;
     push_of(dir, speed, push);
-    ragdoll_hit(character, part < 0 ? 1 : part, push, volley ? kill_limit(weapon) : corpse_limit(weapon));
+    if (volley)
+        ragdoll_hit(character, part < 0 ? kTorso : part, push, kill_limit(weapon));
+    else
+        ragdoll_corpse_hit(character, part < 0 ? kTorso : part, push, corpse_limit(weapon));
     game_log("corpse hit %p weapon %d part %d way %.2f %.2f %.2f", character, weapon, part, dir[0], dir[1], dir[2]);
 }
 
@@ -358,7 +361,7 @@ void policy_flight_begin(void* projectile, const float from[3], int by_player, i
 
 /* The corpse the path reaches first. Gives the part and the direction. */
 static void* first_on_path(const struct flight* f, const float from[3], const float to[3],
-    int* part, float dir[3]) {
+    int* part, float dir[3], float hit[3]) {
     void* character = NULL;
     float way[3], end[3], length, best = 2.0f;
     int i;
@@ -385,6 +388,9 @@ static void* first_on_path(const struct flight* f, const float from[3], const fl
             character = dead;
         }
     }
+    if (character)
+        for (i = 0; i < 3; i++)
+            hit[i] = from[i] + (end[i] - from[i]) * best;
     return character;
 }
 
@@ -392,7 +398,8 @@ void policy_flight_end(const float from[3], const float to[3]) {
     struct flight* f = g_moving;
     void* reported = g_reported;
     void* character = NULL;
-    float dir[3] = { 0, 0, 0 };
+    float dir[3] = { 0, 0, 0 }, hit[3];
+    const float* contact = NULL;
     int part = -1;
 
     g_moving = NULL;
@@ -401,9 +408,11 @@ void policy_flight_end(const float from[3], const float to[3]) {
         return;
     if (from && to) {
         memcpy(f->end, to, sizeof f->end);
-        character = first_on_path(f, from, to, &part, dir);
+        character = first_on_path(f, from, to, &part, dir, hit);
     }
-    if (!character) {
+    if (character)
+        contact = hit;
+    else {
         /* The game says it hit a corpse the path missed: a coat, a skirt, or a
            bullet it did not move in the frame it struck. */
         if (!reported || passed(f, reported))
@@ -415,6 +424,10 @@ void policy_flight_end(const float from[3], const float to[3]) {
             return;
     }
     mark(f, character);
+    /* Native CharacterHit already leaves a decal, but does not spray.
+       Visuals are independent of the configured impulse strength. */
+    if (weapon_of(f->weapon).speed > 0.0f)
+        game_corpse_blood(f->projectile, character, part, contact, dir, character != reported);
     hit_corpse(character, part, f->weapon, dir);
 }
 

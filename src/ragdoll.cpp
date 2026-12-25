@@ -11,6 +11,7 @@
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Geometry/RayCapsule.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
@@ -107,7 +108,6 @@ constexpr int kMaxTriangles = 20000;
 constexpr int kMaxSteps = 8;                 /* a frame longer than that slows the bodies down */
 constexpr float kLevelReach = 9.0f;          /* thrown corpses travel metres */
 constexpr float kRescan = 4.0f;              /* a corpse thrown further gets new level geometry */
-constexpr float kNetDepth = 13.5f;           /* the safety net lies this far under a level */
 constexpr float kDrop = 13.0f;               /* a floor this far below still counts as one */
 constexpr float kEdgeReturn = 0.5f;         /* m/s back towards supported ground */
 constexpr float kUnderside = 1.1f;           /* and this far under the underside of a thing; a storey is higher */
@@ -148,6 +148,7 @@ const float kPointKg[RAGDOLL_PARTS] = {
 const float kSpin = 0.2513f;
 const float kOffCentre = 0.06f;     /* m from the pelvis, sideways */
 const float kSpinLimit = 6.0f;      /* rad/s, for a whole volley */
+const float kLocalImpulse = 14.0f;  /* N s, a follow-up hit on a grounded limb */
 
 /* How much faster than the body the struck part may fly, m/s. The heavy
    middle turns the body over, so it gets little; the ends of it may jerk. */
@@ -247,6 +248,12 @@ struct Walk {
     bool known = false;
 };
 
+struct Impact {
+    Vec3 from, to, direction;
+    float speed = 0;
+    bool low = false;
+};
+
 /* A living man: a capsule from above his knees to his head, which pushes bodies
    and never gives way. */
 struct Man {
@@ -259,6 +266,7 @@ struct Man {
     unsigned through[kMaxDolls];    /* corpses he appeared inside, by number */
     int passed = 0;
     Walk walk;
+    Impact impact;
 };
 Man g_man[kMaxMen];
 Walk g_player_walk;
@@ -268,6 +276,44 @@ Walk g_player_walk;
    slot, and the corpses he appeared inside do not feel him. */
 class OwnGround final : public ContactListener {
 public:
+    unsigned thrown = 0;
+    Vec3 travel = Vec3::sZero();
+
+    // The single-threaded solver owns the bodies here. Save the incoming
+    // contact only. Adding another ragdoll must wait until after Update.
+    void OnContactAdded(const Body& a, const Body& b, const ContactManifold& m, ContactSettings&) override {
+        if (!thrown || (a.GetObjectLayer() != kMan && b.GetObjectLayer() != kMan))
+            return;
+        bool first = a.GetObjectLayer() == kMan;
+        const Body& part = first ? b : a;
+        const Body& standing = first ? a : b;
+        if (part.GetUserData() != thrown)
+            return;
+        Vec3 normal = first ? -m.mWorldSpaceNormal : m.mWorldSpaceNormal;
+        float approach = travel.Dot(normal);
+        if (approach < 0.85f)
+            return; // brushing past, a flailing hand, or landing at rest
+        Man& man = g_man[standing.GetUserData()];
+        for (uint i = 0; i < m.mRelativeContactPointsOn1.size(); ++i) {
+            RVec3 p = first ? m.GetWorldSpaceContactPointOn1(i) : m.GetWorldSpaceContactPointOn2(i);
+            float closing = (part.GetPointVelocity(p) - standing.GetPointVelocity(p)).Dot(normal);
+            if (closing < 1.15f || m.mPenetrationDepth < -closing * (0.5f * kStep))
+                continue; // a speculative contact must reach the surface this substep
+            float speed = min(closing, approach + 1.5f);
+            if (speed <= man.impact.speed)
+                continue;
+            Vec3 dir(normal.GetX(), 0, normal.GetZ());
+            if (dir.LengthSq() < 0.04f)
+                dir = Vec3(travel.GetX(), 0, travel.GetZ());
+            man.impact = { Vec3(part.GetCenterOfMassPosition()), Vec3(p) + normal * kManRadius,
+                dir.NormalizedOr(Vec3::sAxisZ()), speed, p.GetY() < man.walk.feet.GetY() + 0.85f };
+        }
+    }
+
+    void OnContactPersisted(const Body& a, const Body& b, const ContactManifold& m, ContactSettings& s) override {
+        OnContactAdded(a, b, m, s);
+    }
+
     ValidateResult OnContactValidate(const Body& a, const Body& b, RVec3Arg, const CollideShapeResult&) override {
         bool first = a.GetObjectLayer() == kMan;
         if (first || b.GetObjectLayer() == kMan) {
@@ -370,6 +416,9 @@ struct Rise {
     bool ready = false, checked = false, landed = false;
     bool player = false, blast = false, airborne = false;
     float delay = 0, quiet = 0, nextLanding = 0, shownAt = -1;
+    float fallingTime = 0, fallSpeed = 0, nextDrawDrop = 3;
+    float blockedAt = -1;
+    int slides = 0;
 };
 
 struct Doll {
@@ -427,7 +476,7 @@ struct Doll {
     float identity_mm = 0.0f;
     float identity_deg = 0.0f;
     unsigned born = 0;
-    float anchor[12];              /* model placement of the last draw */
+    float anchor[12];              /* base for pose queries, before any temporary player draw offset */
     bool drawn = false;
     bool checked = false;          /* engine agrees with our matrix math */
     bool built = false;
@@ -438,6 +487,7 @@ struct Doll {
 
 constexpr float kBraceTime = 0.35f;
 constexpr float kRiseAt = 0.75f;
+constexpr float kLandingLead = 0.12f; // check support this long before starting a get-up
 constexpr float kRiseTime = 1.55f;
 constexpr float kBackExtra = 0.64f;
 
@@ -455,6 +505,15 @@ ObjectVsBroadPhaseLayerFilter g_vs_broad;
 Pairs g_vs_layer;
 OwnGround g_own_ground;
 Doll g_doll[kMaxDolls];
+Doll* g_thrown;
+float g_throw_end;
+
+void track_throw(Doll& d) {
+    if (config_knockdown() && d.character == game_player()) {
+        g_thrown = &d;
+        g_throw_end = d.age + 2.4f;
+    }
+}
 // Only the static level mesh survives the return of player control.
 // The recovered skeleton and all of its dynamic bodies are released.
 BodyID g_cameraLevel;
@@ -591,6 +650,8 @@ void resume_animation(Doll& d) {
 void destroy(Doll& d) {
     if (!d.live)
         return;
+    if (g_thrown == &d)
+        g_thrown = nullptr;
     if (d.down)
         resume_animation(d);
     d.down = false;
@@ -1541,11 +1602,31 @@ void play_rise(Doll& d, Mat44Arg top, float elapsed, Mat44* local, Mat44* world,
     }
 }
 
+// The engine culls a model by its root. Keep that root near the hips
+// while the bones are simulated far from the character's placement.
+Mat44 body_root(Mat44Arg placement, Vec3Arg pelvis) {
+    Mat44 root = placement;
+    root.SetTranslation(pelvis - Vec3(0, 0.3f, 0));
+    return root;
+}
+
 // Both the renderer and equipment queries sample this exact animation.
-void down_pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* world) {
-    pose(d, top, desired, false, world, nullptr, nullptr);
+void down_pose(Doll& d, Mat44Arg placement, const Mat44* desired, bool write, Mat44* world) {
     Rise& r = d.rise;
     float elapsed = d.age - g_ahead - kRiseAt - r.delay;
+    Mat44 top = placement;
+    if (r.player && !r.landed && elapsed <= 0) {
+        // Move only the transient draw root. Recompute the local pose
+        // against it so the bones stay at their Jolt world positions.
+        // The controller and the get-up still use the real placement.
+        top = body_root(placement, desired[kPelvis].GetTranslation());
+        if (write) {
+            float m[12];
+            store(top, m);
+            game_write_top(d.skel.top, m);
+        }
+    }
+    pose(d, top, desired, false, world, nullptr, nullptr);
     if (elapsed > 0 && !r.ready)
         prepare_rise(d, top, world);
     float time = elapsed - (r.onBack ? kBackExtra : 0);
@@ -1681,7 +1762,7 @@ void down_pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* w
             Vec3 head = world[d.skel.part[kHead]].GetTranslation();
             Vec3 follow = hips * 0.50f + chest * 0.25f + head * 0.25f;
             follow.SetY(max(d.ground + 0.38f, follow.GetY() - 0.13f));
-            Vec3 upright = top.GetTranslation() + Vec3(0, 0.975f, 0);
+            Vec3 upright = placement.GetTranslation() + Vec3(0, 0.975f, 0);
             r.focus = follow + (upright - follow) * smooth((elapsed - rise_length(r) + 0.40f) / 0.32f);
         }
         for (int n = 0; n < d.skel.count; ++n) {
@@ -1735,22 +1816,36 @@ float floor_below(const Doll& d, Vec3Arg at, float depth) {
     return -1.0f;
 }
 
+float drop_depth(const Doll& d) {
+    return d.down && d.character == game_player() ? RAG_PLAYER_DROP : kDrop;
+}
+
 bool over_floor(const Doll& d, Vec3Arg at) {
-    return floor_below(d, at, kDrop + 0.3f) >= 0.0f;
+    return floor_below(d, at, drop_depth(d) + 0.3f) >= 0.0f;
 }
 
 // The hips have already travelled a collision-tested arc under Jolt.
 // Check the short move from where they landed and the room to stand
 // there. Sweeping a standing man across the roof instead can hit a lip
 // that the falling body cleared and send him back up to the roof.
+// Return true both on landing and while Jolt still owns the descent.
 bool lower_landing(Doll& d) {
     float controller[3], radius;
     if (d.level.IsInvalid() || !game_knock_target(d.character, controller, &radius))
         return false;
     Vec3 from(controller[0], controller[1] - 0.975f, controller[2]);
     Vec3 pelvis = body_matrix(d.body[kPelvis]).GetTranslation();
-    if (pelvis.GetY() >= from.GetY() || (from - d.rise.feet).LengthSq() > 0.50f * 0.50f)
+    Vec3 shift = from - d.rise.feet;
+    // On a narrow railing the ground probe can see a walkway below
+    // the controller. Use the actual controller height for the landing.
+    if (d.rise.airborne)
+        shift.SetY(0);
+    if (pelvis.GetY() >= from.GetY() || shift.LengthSq() > 0.50f * 0.50f)
         return false;
+    // The animation pivot can be less than a sweep radius above the
+    // surface when upside down. Start inside the physical hip capsule.
+    BodyInterface& bi = g_world->GetBodyInterface();
+    Vec3 center(bi.GetCenterOfMassPosition(d.body[kPelvis]));
     SphereShape hips(0.055f), standing(0.48f);
     hips.SetEmbedded();
     standing.SetEmbedded();
@@ -1765,21 +1860,20 @@ bool lower_landing(Doll& d) {
         return !hit.HadHit();
     };
     int supportBlocked = 0, pathBlocked = 0, occupied = 0, rejected = 0;
-    auto land = [&](Vec3 to) {
+    auto land = [&](Vec3 to, bool slide) {
         Vec3 travel = to - d.rise.initialFeet;
         travel.SetY(0);
-        if (travel.LengthSq() > 6.0f * 6.0f)
-            return false;
         // A single ray beneath the pelvis can hit the edge of a bumper.
         // Measure the ground independently under each proposed footprint.
-        float below = floor_below(d, to + Vec3(0, 0.12f, 0), 0.82f);
-        if (below < 0.12f) {
+        float below = floor_below(d, to + Vec3(0, 0.12f, 0), slide ? 4.12f : 0.82f);
+        if (below < 0.12f || (slide && below <= 0.82f)) {
             ++supportBlocked;
             return false;
         }
         float floor = to.GetY() + 0.12f - below;
         float drop = from.GetY() - floor;
-        if (!(drop > 0.18f && drop <= 3.2f)) {
+        float reach = 6.0f + max(0.0f, drop - 3.2f) * 0.5f;
+        if (!(drop > 0.18f && drop <= RAG_PLAYER_DROP) || travel.LengthSq() > reach * reach) {
             ++supportBlocked;
             return false;
         }
@@ -1794,7 +1888,9 @@ bool lower_landing(Doll& d) {
         }
         // A vertical sphere sweep covers precisely the standing capsule.
         // The small sweep cannot cross a car panel or a thin partition.
-        if (!clear(hips, pelvis, to + Vec3(0, 0.16f, 0)) ||
+        Vec3 edge(to.GetX(), center.GetY(), to.GetZ());
+        if ((slide && !clear(hips, center, edge)) ||
+            !clear(hips, slide ? edge : center, to + Vec3(0, 0.16f, 0)) ||
             !clear(standing, to + Vec3(0, 0.515f, 0), to + Vec3(0, 1.435f, 0))) {
             ++pathBlocked;
             return false;
@@ -1807,6 +1903,18 @@ bool lower_landing(Doll& d) {
             if (&other != &d && other.live && other.down && (other.rise.feet - to).LengthSq() < 0.80f * 0.80f)
                 return false;
         --occupied;
+        if (slide) {
+            // Jolt still owns the entire drop. Bias a stalled body off
+            // the lip towards a clear footprint, then check support anew.
+            Vec3 dir = (edge - center).Normalized();
+            float speed = 1.8f + 0.45f * d.rise.slides;
+            for (BodyID id : d.body)
+                if (!id.IsInvalid())
+                    bi.AddLinearVelocity(id, dir * speed + Vec3(0, 0.65f, 0));
+            ++d.rise.slides;
+            game_log("knock slide %p attempt %d ground %.2f below", d.character, d.rise.slides, below - 0.12f);
+            return true;
+        }
         float a[] = {from.GetX(), from.GetY(), from.GetZ()};
         float b[] = {to.GetX(), to.GetY(), to.GetZ()};
         if (!game_knock_shift(d.character, a, b)) {
@@ -1815,13 +1923,24 @@ bool lower_landing(Doll& d) {
         }
         d.rise.feet = to;
         d.rise.airborne = false;
+        d.rise.landed = true;
         d.floor_y = floor;
         Vec3 gap = to - pelvis;
         gap.SetY(0);
         game_log("knock lower landing %p drop %.3f travel %.3f gap %.3f", d.character, drop, travel.Length(), gap.Length());
+        // Only charge for the descent that Jolt took over from the game.
+        // The controller may already have fallen under native jump gravity.
+        // The stock level settings describe 5 m as safe and 10 m as lethal.
+        if (drop > 5.0f && d.rise.fallingTime >= 0.30f) {
+            float fraction = min(1.0f, (drop - 5.0f) / 5.0f);
+            game_log("knock fall impact %p drop %.2f time %.2f speed %.2f fraction %.3f", d.character,
+                drop, d.rise.fallingTime, d.rise.fallSpeed, fraction);
+            // This can synchronously turn the same rig into a dead body.
+            game_fall_damage(d.character, fraction);
+        }
         return true;
     };
-    if (land(pelvis))
+    if (land(pelvis, false))
         return true;
     // The hips fit closer to a bumper than a standing capsule. Search
     // outwards on the same patch of ground, preferring the throw direction.
@@ -1829,14 +1948,55 @@ bool lower_landing(Doll& d) {
     forward.SetY(0);
     forward = forward.NormalizedOr(Vec3::sAxisZ());
     Vec3 side = forward.Cross(Vec3::sAxisY());
-    for (float distance : {0.17f, 0.34f, 0.51f, 0.68f, 0.85f}) {
-        for (Vec3 dir : {forward, side, -side, -forward, (forward + side) * 0.7071f, (forward - side) * 0.7071f,
-                         (side - forward) * 0.7071f, (-side - forward) * 0.7071f})
-            if (land(pelvis + dir * distance))
-                return true;
+    float height = from.GetY() - pelvis.GetY();
+    int rings = height > 3.0f ? 10 : 5;
+    auto search = [&](bool slide) {
+        if (slide) {
+            // A body draped over a panel has limbs on both sides.
+            // Slide along its face towards the nearest open end.
+            Vec3 at = pelvis - Vec3(0, 0.32f, 0);
+            for (Vec3 axis : {forward, side}) {
+                Vec3 normal;
+                float fraction;
+                if (!meets(d, at - axis * 0.35f, axis * 0.70f, fraction, normal) || std::abs(normal.GetY()) > 0.3f)
+                    continue;
+                Vec3 along = normal.Cross(Vec3::sAxisY()).Normalized();
+                for (int ring = 4; ring <= rings; ++ring) {
+                    Vec3 move = along * (ring * 0.17f);
+                    if (land(pelvis + move, true) || land(pelvis - move, true))
+                        return true;
+                }
+            }
+        }
+        for (int ring = slide ? 4 : 1; ring <= rings; ++ring) {
+            float distance = ring * 0.17f;
+            for (Vec3 dir : {forward, side, -side, -forward, (forward + side) * 0.7071f, (forward - side) * 0.7071f,
+                             (side - forward) * 0.7071f, (-side - forward) * 0.7071f})
+                if (land(pelvis + dir * distance, slide))
+                    return true;
+        }
+        return false;
+    };
+    if (search(false))
+        return true;
+    Rise& r = d.rise;
+    if (height > 2.0f && r.blockedAt < 0)
+        r.blockedAt = d.age;
+    float waiting = r.blockedAt < 0 ? 0 : d.age - r.blockedAt;
+    if (waiting == 0 || d.age >= kRiseAt + r.delay)
+        game_log("knock lower blocked %p height %.3f support %d path %d occupied %d rejected %d wait %.2f",
+            d.character, height, supportBlocked, pathBlocked, occupied, rejected, waiting);
+    // A leg can catch on a door or rail and slow the body almost to
+    // rest several metres above the road. Allow time to slide clear.
+    // Keep a finite timeout for invalid geometry or a lost game room.
+    if (height > 2.0f && waiting < 2.2f) {
+        if (!rejected && !occupied && r.slides < 3 && waiting >= 0.25f + 0.55f * r.slides &&
+            bi.GetLinearVelocity(d.body[kPelvis]).LengthSq() < 1.0f)
+            search(true);
+        r.nextLanding = d.age + 0.10f;
+        r.delay = max(r.delay, r.nextLanding + kLandingLead - kRiseAt);
+        return true;
     }
-    game_log("knock lower blocked %p height %.3f support %d path %d occupied %d rejected %d", d.character,
-        from.GetY() - pelvis.GetY(), supportBlocked, pathBlocked, occupied, rejected);
     return false;
 }
 
@@ -1846,14 +2006,15 @@ void settle_knock(Doll& d, float seconds, bool landing) {
     Rise& r = d.rise;
     r.landed = landing && !r.player;
     if (r.player && landing && (d.age >= r.nextLanding || d.age >= kRiseAt + r.delay)) {
-        if (lower_landing(d)) {
-            r.landed = true;
+        if (lower_landing(d))
             return;
-        }
         // A failed attempt can precede the last bounce. Retry until
         // the first frame of the get-up, without polling every draw.
         r.nextLanding = d.age + 0.05f;
     }
+    // Do not walk the controller along the launch ledge between retries.
+    if (r.player && r.blockedAt >= 0)
+        return;
     Vec3 way = body_matrix(d.body[kPelvis]).GetTranslation() - r.pelvis;
     way.SetY(0);
     float travel = way.Length();
@@ -2024,6 +2185,7 @@ void remove_man(Man& man) {
         return;
     drop_body(man.body);
     man.top = nullptr;
+    man.impact.speed = 0;
     man.passed = 0;
 }
 
@@ -2123,7 +2285,7 @@ void add_level(Doll& d, Vec3Arg at) {
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
     bool first = !d.scanned;
     float under = first ? d.floor_y : at.GetY() - 0.3f;
-    float depth = first && !(d.down && d.character == game_player()) ? 0.6f : kDrop;
+    float depth = first && !(d.down && d.character == game_player()) ? 0.6f : drop_depth(d);
     float center[3] = { at.GetX(), under, at.GetZ() };
     if (first)
         d.ground = d.floor_y;
@@ -2174,22 +2336,21 @@ void add_level(Doll& d, Vec3Arg at) {
     BodyID body = bi.CreateAndAddBody(settings, EActivation::DontActivate);
     if (body.IsInvalid())
         return;
-    bi.SetPosition(d.floor, RVec3(at.GetX(), under - 0.25f - kNetDepth, at.GetZ()),
+    bi.SetPosition(d.floor, RVec3(at.GetX(), under - 0.75f - drop_depth(d), at.GetZ()),
         EActivation::DontActivate);
     drop_body(d.level);
     d.level = body;
     d.level_shape = static_cast<const MeshShape*>(shape.Get().GetPtr());
     /* The search for floors above takes a point just past an edge too. */
-    if (floor_below(d, at, kDrop + 0.3f) >= 0.0f)
+    if (over_floor(d, at))
         d.over = at;
     d.lost = 0;
     game_log("rag %p level %d triangles, floors %d", d.character, int(triangles.size()), floors);
 }
 
-/* The struck part jerks ahead of the body by at most its kSnap; the rest of the
-   bullet's momentum moves every part alike, so a heavy bullet throws the body
-   instead of spinning it. */
-void apply_hit(Doll& d, const Push& push) {
+/* A killing shot or a hit to the trunk can throw the body. A follow-up
+   shot to a grounded extremity only drives the struck part. */
+void apply_hit(Doll& d, const Push& push, bool local = false) {
     BodyInterface& bi = g_world->GetBodyInterface();
     int part = d.body[push.part].IsInvalid() ? int(kTorso) : push.part;
     float size = push.velocity.Length();
@@ -2212,6 +2373,17 @@ void apply_hit(Doll& d, const Push& push) {
     float gain = kMass[part] * size / mass;
     float added = size * Clamp((push.limit - along) / gain, 0.0f, 1.0f);
     float ahead = bi.GetLinearVelocity(d.body[part]).Dot(way) - along;
+    if (local) {
+        // A grounded limb absorbs a bounded impulse. Leave the torso and
+        // other limbs to the joints and contacts, including any rotation.
+        // Limit momentum as well as speed so a thigh cannot tow the pelvis.
+        float cap = min(kSnap[part], kLocalImpulse / kMass[part]);
+        float kick = cap * added / (cap + added);
+        kick = min(kick, max(0.0f, cap - ahead));
+        if (kick > 0.0f)
+            bi.AddImpulse(d.body[part], way * (kMass[part] * kick));
+        return;
+    }
     float snap = Clamp(kSnap[part] - ahead, 0.0f, added);
     float shared = (added - snap) * kMass[part] / mass;
 
@@ -3163,7 +3335,8 @@ extern "C" int ragdoll_camera_clear(void* player, const float eye[3], float to[3
     Vec3 start(eye[0], eye[1], eye[2]);
     Vec3 delta = Vec3(to[0], to[1], to[2]) - start;
     float length = delta.Length();
-    if (!(length > 0.0001f && length < 6.0f))
+    if (!(length > 0.0001f && (length < 6.0f ||
+        (delta.GetY() < -3.2f && length < RAG_PLAYER_DROP + 3.0f))))
         return 0;
     SphereShape lens(0.10f);
     lens.SetEmbedded();
@@ -3197,6 +3370,8 @@ extern "C" int ragdoll_landing(void* player, const float controller[3]) {
     }
     if (feet.GetY() <= d.floor_y + 0.01f || d.age >= kRiseAt + r.delay - 0.14f) {
         r.airborne = false;
+        r.feet.SetY(feet.GetY());
+        r.initialFeet.SetY(feet.GetY());
         game_log("knock player landing %p t %.3f floor gap %.3f", player, d.age, feet.GetY() - d.floor_y);
     }
     return r.airborne;
@@ -3350,6 +3525,10 @@ static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool 
     d.rise.airborne = false;
     d.rise.delay = explosion ? 0.16f : 0.0f;
     d.rise.quiet = 0;
+    d.rise.fallingTime = d.rise.fallSpeed = 0;
+    d.rise.nextDrawDrop = 3;
+    d.rise.blockedAt = -1;
+    d.rise.slides = 0;
     d.rise.nextLanding = 0;
     d.rise.shownAt = -1;
     d.rise.initialFeet = d.rise.feet;
@@ -3466,6 +3645,7 @@ extern "C" int ragdoll_blast_knock(void* character, const float center[3], float
     float attenuation = Clamp(1.0f - 0.08f * (distance - 2.0f), 0.30f, 1.0f);
     float scale = Clamp(strength * attenuation / 2.5f, 0.24f, 1.10f);
     launch_knock(d, away.NormalizedOr(Vec3::sAxisZ()), scale, false, true);
+    track_throw(d);
     if (player && !d.level.IsInvalid()) {
         Rise& r = d.rise;
         float below = floor_below(d, r.feet + Vec3(0, 0.12f, 0), 5.2f);
@@ -3482,6 +3662,34 @@ extern "C" int ragdoll_blast_knock(void* character, const float center[3], float
     game_log("knock blast hit %p%s at %.2f m scale %.2f repeat %d", character,
         player ? " (player)" : "", distance, scale, repeat);
     return 1;
+}
+
+extern "C" int ragdoll_player_thrown(void) {
+    return g_thrown && g_thrown->built && g_thrown->age < g_throw_end &&
+        (!g_thrown->down || (!g_thrown->rise.ready && !g_thrown->rise.landed &&
+            g_thrown->age < kRiseAt + g_thrown->rise.delay));
+}
+
+extern "C" int ragdoll_player_contact(void* top, float direction[3], float* speed, int* low) {
+    if (!ragdoll_player_thrown())
+        return 0;
+    for (Man& man : g_man) {
+        if (man.top != top || man.impact.speed <= 0)
+            continue;
+        Impact impact = man.impact;
+        man.impact.speed = 0;
+        // A thin wall can separate two capsules even when their radii overlap.
+        float fraction;
+        Vec3 normal;
+        if (meets(*g_thrown, impact.from, impact.to - impact.from, fraction, normal))
+            return 0;
+        for (int i = 0; i < 3; ++i)
+            direction[i] = impact.direction[i];
+        *speed = impact.speed;
+        *low = impact.low;
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" void ragdoll_moving(void* character, const float velocity[3]) {
@@ -3635,7 +3843,8 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         }
         Vec3 now = body_matrix(d.body[kPelvis]).GetTranslation();
         Vec3 moved = now - d.scan_at;
-        moved.SetY(0.0f);
+        if (!d.down || !d.rise.player)
+            moved.SetY(0.0f);
         if (!d.scanned || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) || (d.look && moved.Length() > 0.5f))
             add_level(d, now);
         d.look = false;
@@ -3644,13 +3853,21 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         for (int i = 0; i < RAGDOLL_PARTS; i++)
             if (!d.body[i].IsInvalid())
                 desired[i] = shown_matrix(d, i) * d.offset[i];
-        /* The engine culls by the model position, so keep it with the body. */
         Mat44 anchor = load(placement);
-        Vec3 pelvis = desired[kPelvis].GetTranslation();
         if (d.down) {
             down_pose(d, anchor, desired, true, world);
+            if (d.rise.player && !d.rise.landed && config_log()) {
+                Vec3 hips = world[d.skel.part[kPelvis]].GetTranslation();
+                float drop = placement[10] - hips.GetY();
+                if (drop >= d.rise.nextDrawDrop) {
+                    float m[12];
+                    float gap = game_engine_world(top, m) ? (load(m).GetTranslation() - hips).Length() : -1;
+                    game_log("knock fall draw %p drop %.2f root gap %.3f", d.character, drop, gap);
+                    d.rise.nextDrawDrop = drop + 4;
+                }
+            }
         } else {
-            anchor.SetTranslation(Vec3(pelvis.GetX(), pelvis.GetY() - 0.3f, pelvis.GetZ()));
+            anchor = body_root(anchor, desired[kPelvis].GetTranslation());
             pose(d, anchor, desired, true, world, nullptr, nullptr);
         }
         store(anchor, d.anchor);
@@ -3755,7 +3972,8 @@ void hold_inside(Doll& d) {
         put_back(d, back, normal, "kept from passing a surface");
         now += back;
     }
-    float under = floor_below(d, now, kDrop + 0.3f);
+    float depth = drop_depth(d) + 0.3f;
+    float under = floor_below(d, now, depth);
     if (under >= 0.0f) {
         d.over = now;
         d.ground = now.GetY() - under;
@@ -3770,12 +3988,12 @@ void hold_inside(Doll& d) {
         /* Looked up here already, or not drawn for a while. */
         if (back.Length() > 0.001f && (beside.Length() <= 0.5f || d.lost > 12)) {
             if (d.caught < 5) {
-                bool some = meets(d, now, Vec3(0.0f, -kDrop - 0.3f, 0.0f), fraction, normal);
+                bool some = meets(d, now, Vec3(0.0f, -depth, 0.0f), fraction, normal);
                 game_log("rag %p no floor at %.2f %.2f %.2f, first below %.2f facing %.2f", d.character,
-                    now.GetX(), now.GetY(), now.GetZ(), some ? fraction * (kDrop + 0.3f) : -1.0f,
+                    now.GetX(), now.GetY(), now.GetZ(), some ? fraction * depth : -1.0f,
                     some ? normal.GetY() : 0.0f);
             }
-            float below = floor_below(d, d.over, kDrop + 0.3f);
+            float below = floor_below(d, d.over, depth);
             /* A corpse stopped exactly on the lip can pivot below the floor.
                Give it the same small inward speed as an overhanging limb. */
             Vec3 inward = back.Normalized();
@@ -3797,6 +4015,8 @@ void hold_inside(Doll& d) {
 } // namespace
 
 extern "C" void ragdoll_advance(float seconds) {
+    for (Man& man : g_man)
+        man.impact.speed = 0;
     if (g_capture.player && seconds > 0 && (g_capture.age += seconds) > 2.1f)
         g_capture.player = nullptr;
     if (!g_world || !(seconds > 0.0f))
@@ -3852,6 +4072,13 @@ extern "C" void ragdoll_advance(float seconds) {
             if (d.live && d.built)
                 part_ways(d);
 
+        g_own_ground.thrown = 0;
+        if (ragdoll_player_thrown()) {
+            BodyInterface& bi = g_world->GetBodyInterface();
+            g_own_ground.thrown = g_thrown->born;
+            g_own_ground.travel = (bi.GetLinearVelocity(g_thrown->body[kPelvis]) +
+                bi.GetLinearVelocity(g_thrown->body[kTorso])) * 0.5f;
+        }
         /* Hard hits need substeps of 1/120 s to keep the joints shut. */
         g_world->Update(kStep, 2, g_temp, g_jobs);
         g_ahead += kStep;
@@ -3862,16 +4089,27 @@ extern "C" void ragdoll_advance(float seconds) {
             if (!d.live || !d.built)
                 continue;
             d.age += kStep;
-            if (d.down && d.rise.player && !d.rise.ready && d.age >= 0.5f && d.age < kRiseAt + d.rise.delay) {
+            if (d.down && d.rise.player && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
+                d.age < kRiseAt + d.rise.delay) {
                 // Stay fully simulated through the first bounce. Wait
                 // for both the hips and the trunk to slow near the floor.
                 Rise& r = d.rise;
                 BodyInterface& bi = g_world->GetBodyInterface();
-                float speed = max(bi.GetLinearVelocity(d.body[kPelvis]).Length(),
-                    bi.GetLinearVelocity(d.body[kTorso]).Length());
-                bool resting = speed < 1.05f && lying(d, body_matrix(d.body[kPelvis]).GetTranslation());
+                Vec3 hips = bi.GetLinearVelocity(d.body[kPelvis]), chest = bi.GetLinearVelocity(d.body[kTorso]);
+                Vec3 at = body_matrix(d.body[kPelvis]).GetTranslation();
+                float down = -0.5f * (hips.GetY() + chest.GetY());
+                bool falling = down > 2.0f && !lying(d, at);
+                if (falling) {
+                    r.fallingTime += kStep;
+                    r.fallSpeed = max(r.fallSpeed, down);
+                }
+                bool resting = max(hips.Length(), chest.Length()) < 1.05f && lying(d, at);
                 r.quiet = resting ? r.quiet + kStep : 0.0f;
-                if (r.quiet < 0.15f)
+                // A finite bounce timeout is useful on debris, but must
+                // never start a get-up while still dropping past a storey.
+                if (falling)
+                    r.delay = max(r.delay, d.age + 0.32f - kRiseAt);
+                else if (r.quiet < 0.15f)
                     r.delay = max(r.delay, min(1.50f, d.age + 0.16f - kRiseAt));
             }
             if (d.down && !d.rise.player && d.age >= kBraceTime && d.age - kStep < kBraceTime) {
@@ -3914,7 +4152,7 @@ extern "C" void ragdoll_advance(float seconds) {
     for (Doll& d : g_doll) {
         if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready &&
             (d.rise.player || d.age < kRiseAt + d.rise.delay)) {
-            bool landing = d.age >= 0.63f + d.rise.delay;
+            bool landing = d.age >= kRiseAt - kLandingLead + d.rise.delay;
             if (d.rise.player || landing)
                 settle_knock(d, seconds, landing);
         }
@@ -3958,6 +4196,19 @@ extern "C" void ragdoll_hit(void* character, int part, const float velocity[3], 
         d.follow = 0.0f;
 }
 
+extern "C" void ragdoll_corpse_hit(void* character, int part, const float velocity[3], float limit) {
+    int slot = find(character);
+    if (slot < 0 || part < 0 || part >= RAGDOLL_PARTS)
+        return;
+    Doll& d = g_doll[slot];
+    if (part != kTorso && part != kPelvis && d.built && !d.body[part].IsInvalid() &&
+        lying(d, body_matrix(d.body[kPelvis]).GetTranslation())) {
+        apply_hit(d, { Vec3(velocity[0], velocity[1], velocity[2]), limit, part }, true);
+        return;
+    }
+    ragdoll_hit(character, part, velocity, limit);
+}
+
 /* Does the path from `from` to `to` pass through a part of this corpse? The
    first part on the way wins; `along` is how far down the path, 0..1. */
 extern "C" int ragdoll_segment(void* character, const float from[3], const float to[3], float margin,
@@ -3978,18 +4229,19 @@ extern "C" int ragdoll_segment(void* character, const float from[3], const float
         Mat44 body = body_matrix(d.body[i]);
         Vec3 a = body * d.axis_a[i];
         Vec3 axis = body * d.axis_b[i] - a;
-        /* Closest points of the path and the capsule's axis. */
-        Vec3 r = p - a;
-        float e = axis.LengthSq(), c = way.Dot(r), f = axis.Dot(r), b = way.Dot(axis);
-        float denom = length_sq * e - b * b;
-        float s = denom > 1.0e-10f ? Clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
-        float t = e > 1.0e-10f ? (b * s + f) / e : 0.0f;
-        if (t < 0.0f || t > 1.0f) {
-            t = Clamp(t, 0.0f, 1.0f);
-            s = Clamp((b * t - c) / length_sq, 0.0f, 1.0f);
-        }
-        float reach = kRadius[i] + margin;
-        if ((p + way * s - a - axis * t).LengthSq() > reach * reach || s >= best)
+        // Use the entry point at the skin for both hit selection and the
+        // blood effect. The closest point on the axis is inside the mesh.
+        Vec3 center = a + axis * 0.5f;
+        float half = 0.5f * axis.Length();
+        if (RaySphere(p, way, center, half + kRadius[i] + margin) > 1.0f)
+            continue;
+        Quat turn = Quat::sFromTo(axis.NormalizedOr(Vec3::sAxisY()), Vec3::sAxisY());
+        Vec3 start = turn * (p - center);
+        Vec3 direction = turn * way;
+        float s = RayCapsule(start, direction, half, kRadius[i]);
+        if (s > 1.0f && margin > 0.0f)
+            s = RayCapsule(start, direction, half, kRadius[i] + margin);
+        if (s > 1.0f || s >= best)
             continue;
         best = s;
         *part = i;
@@ -4020,6 +4272,8 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
             Vec3 blow = blast(w, pelvis);
             if (blow.IsNearZero() || sheltered(d, w, pelvis))
                 continue;
+            if (bursting)
+                track_throw(d);
             if (w.lift > 0.0f && lying(d, pelvis)) {
                 toss_body(d, toss(w, blow));
             } else {
@@ -4028,6 +4282,8 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
         } else if (d.sampled) {
             /* Killed by this very explosion: it is felt when the bodies take over. */
             Vec3 blow = blast(w, d.sample[kPelvis].GetTranslation());
+            if (bursting && !blow.IsNearZero())
+                track_throw(d);
             if (d.burning && bursting && !blow.IsNearZero()) {
                 d.burning = false;
                 d.follow = 0.0f;

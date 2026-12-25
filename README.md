@@ -61,7 +61,7 @@ the game after editing it.
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
-| `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock an enemy down on contact during a roll, jump or shoot dodge. Works at normal speed and in slow motion. |
+| `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock enemies down on contact during a roll, jump, shoot dodge or when an explosion throws Max into them. Works at normal speed and in slow motion. |
 | `[Knockdown]` | `GrenadeImpact` | `0` | 0 or 1 | Knock enemies down on direct hits from Max's hand grenades. Requires `Enabled=1` in this section. |
 | `[Knockdown]` | `GrenadeBlastEnemies` | `0` | 0 or 1 | Throw surviving enemies away from hand grenades and M79 blasts. |
 | `[Knockdown]` | `GrenadeBlastPlayer` | `0` | 0 or 1 | Knock Max down with hand grenades and M79 blasts. |
@@ -112,6 +112,11 @@ GrenadeImpact=1
 Each opponent in Max's path can be knocked down once per move, including
 several opponents in the same frame. The impact deals no damage.
 A roll sweeps the shins, while a jump or shoot dodge pushes the upper body.
+When an explosion throws Max, his body can also knock over enemies outside
+the blast radius. Jolt measures the speed and height of each collision.
+For a surviving Max, enable `GrenadeBlastPlayer` or `ObjectBlastPlayer` for
+the corresponding blast source. Direct blast reactions on enemies can stay off.
+
 Jolt handles the fall, with brief resistance at the knees and elbows.
 The mod reads the four `ShootDodge*_Getup.kf2` motions through the game's
 file system. Max and his opponents can use them from the first knockdown.
@@ -159,14 +164,24 @@ and deals fire damage causes no knockdown.
 Enemies can move up to 1.65 m and get up after about 2 to 3.1 seconds
 of game time. Max tumbles freely under physics. His actions pause while
 he settles and gets up. The camera follows him through the landing.
-Control resumes as soon as he stands. The mod keeps the view on Max
-until the game's camera catches up at his new position. On level ground he
-can move up to 4 m. If he falls off a raised surface, the mod checks
-where his hips landed for a supported spot with room to stand. It can
-use a lower floor in the same room up to 6 m away and 3.2 m below the
-start. If the spot is blocked, it checks within 85 cm of the hips and
-retries before the get-up starts. Without a safe landing he recovers at
-the last safe position. Damage still applies and a lethal hit ends recovery.
+Control resumes as soon as he stands. The view stays on Max while the
+game's camera catches up. The correction starts fading within 0.9 seconds
+of game time, even if a close blast changed the camera distance.
+
+On level ground Max can move up to 4 m. If a blast throws him off a
+ledge, the mod looks for ground up to 64 m below him and delays his
+get-up while he falls. It checks for a supported spot with room to
+stand near his hips, searching out to 85 cm on small drops and 1.7 m
+on high drops. If Max catches on a narrow edge during a long fall,
+the mod gives him up to 2.2 extra seconds to slide off. When there is
+clear space to land below, a small push helps him slip free. If no
+safe spot is available, Max recovers at his last safe position.
+
+When Max lands after a long fall under ragdoll physics, the first 5 m
+cause no extra damage. Each additional metre costs 20% of his maximum
+health, up to 100% at 10 m. A 7.5 m fall can therefore kill Max if he
+has half his health or less. The mod applies this damage once through
+the game's own fall damage routine, which handles invulnerability.
 
 ## Troubleshooting
 

@@ -7,6 +7,9 @@
    floats: the X, Y and Z axes, then the translation. world = parent * local. */
 
 #define RAG_MAX_NODES 128
+/* Keep the street in the player's collision mesh when a blast sends
+   him over a rooftop or fire escape. */
+#define RAG_PLAYER_DROP 64.0f
 
 /* All positions are in one system for the whole level, whatever room a thing
    is in. */
@@ -52,12 +55,16 @@ int game_level_triangles(void* character, const float* body, int points, const f
    draws only those who stand in a room that is in sight. `ground` is the height
    of the floor under him. */
 void game_follow(void* character, const float at[3], float ground);
-/* Shift a living opponent only within his current room, on a tested path. */
+/* Only a verified lower landing can move the player into another room. */
 int game_knock_shift(void* character, const float from[3], const float to[3]);
+void game_fall_damage(void* character, float fraction);
 /* Living auto-aim target with a valid controller in the current level. */
 int game_knock_target(void* character, float at[3], float* radius);
 /* Some level scripts pass the exploding object along with the damage. */
 int game_blast_center(const void* source, float at[3]);
+/* Spray at the contact (or the reported bone if hit is NULL). Only add a
+   decal when the engine did not handle CharacterHit itself. */
+void game_corpse_blood(void* projectile, void* character, int part, const float hit[3], const float dir[3], int decal);
 
 void* game_player(void);
 /* WEAPONID_* of the weapon a character holds, 0 when unknown. */

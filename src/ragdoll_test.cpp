@@ -87,6 +87,11 @@ bool g_desk;
 bool g_door_edge;
 bool g_ledge;
 bool g_platform;
+float g_platformHeight = 1.55f;
+float g_vanDoor;
+float g_fallHP = 100, g_fallLoss;
+int g_fallHits;
+bool g_invincible;
 bool g_bumper;
 bool g_roofLip, g_holdLanding, g_heldLanding;
 bool g_porch;
@@ -121,6 +126,8 @@ char g_player_object;
 void* g_test_player = &g_player_object;
 int g_weapon;
 float g_eye[3], g_dir[3] = { 0, 0, -1 };
+int g_blood, g_sprays, g_boneOnly;
+float g_bloodAt[3];
 
 void mul(const float a[12], const float b[12], float out[12]) {
     float r[12];
@@ -443,7 +450,7 @@ int game_level_triangles(void*, const float* body, int points, const float*, flo
         count += 4;
     }
     if (g_platform) {
-        float h = y + 1.55f;
+        float h = y + g_platformHeight;
         const float ledge[] = {
             -r,h,-r, -r,h,2.7f, r,h,2.7f,
             -r,h,-r, r,h,2.7f, r,h,-r,
@@ -473,6 +480,21 @@ int game_level_triangles(void*, const float* body, int points, const float*, flo
             };
             memcpy(out + count * 9, side, sizeof side);
             count += 2;
+        }
+        if (g_vanDoor) {
+            // The open rear door can catch a leg, but its edge is too
+            // narrow to support a standing player.
+            float z = g_vanDoor, rear = z + 0.10f, top = y + 2.6f, base = y + 0.45f;
+            const float door[] = {
+                -0.65f,base,z, 0.65f,top,z, 0.65f,base,z,
+                -0.65f,base,z, -0.65f,top,z, 0.65f,top,z,
+                -0.65f,top,z, -0.65f,top,rear, 0.65f,top,rear,
+                -0.65f,top,z, 0.65f,top,rear, 0.65f,top,z,
+                -0.65f,base,rear, 0.65f,base,rear, 0.65f,top,rear,
+                -0.65f,base,rear, 0.65f,top,rear, -0.65f,top,rear
+            };
+            memcpy(out + count * 9, door, sizeof door);
+            count += 6;
         }
     }
     if (g_desk) {
@@ -546,6 +568,17 @@ int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     return 1;
 }
 
+void game_fall_damage(void* actor, float fraction) {
+    check(actor == game_player() && ragdoll_downed(actor), "fall damage only on a live player under physics");
+    check(fabsf(((Actor*)actor)->top[10] - kFloor) < 0.05f, "land before applying fall damage");
+    ++g_fallHits;
+    g_fallLoss = fraction * 100;
+    if (!g_invincible && (g_fallHP -= g_fallLoss) <= 0) {
+        ragdoll_spawn(actor, 0);
+        ((Actor*)actor)->alive_dead = true;
+    }
+}
+
 int game_knock_target(void* actor, float at[3], float* radius) {
     Actor& a = *(Actor*)actor;
     if (a.alive_dead || (!a.target && actor != game_player()))
@@ -557,11 +590,16 @@ int game_knock_target(void* actor, float at[3], float* radius) {
 }
 
 int game_engine_world(void* node, float m[12]) {
-    for (Actor& a : g_actor)
+    for (Actor& a : g_actor) {
+        if (node == a.top) {
+            memcpy(m, a.top, sizeof a.top);
+            return 1;
+        }
         if (node >= (void*)a.node && node < (void*)(a.node + kNodes)) {
             world_of(a, (int)((Node*)node - a.node), m);
             return 1;
         }
+    }
     return 0;
 }
 
@@ -575,6 +613,18 @@ void* game_player(void) {
 
 int game_weapon_id(const void*) {
     return g_weapon;
+}
+
+void game_corpse_blood(void* projectile, void* character, int part, const float hit[3], const float dir[3], int decal) {
+    check(projectile && character && ragdoll_has(character), "blood belongs to a hit on an existing body");
+    check(part < RAGDOLL_PARTS && dir, "a spray has an incoming direction and a valid part or fallback");
+    ++g_sprays;
+    if (!hit)
+        ++g_boneOnly;
+    if (decal)
+        ++g_blood;
+    if (hit)
+        memcpy(g_bloodAt, hit, sizeof g_bloodAt);
 }
 
 static int g_barrel;
@@ -1028,6 +1078,7 @@ void corpse() {
     RagdollState s = {};
     ragdoll_state(&g_actor[0], &s);
     float x = s.pelvis[0], y = s.pelvis[1], z = s.pelvis[2];
+    g_blood = g_sprays = g_boneOnly = 0;
 
     float over[3] = { x - 3.0f, y + 1.0f, z }, past[3] = { x + 3.0f, y + 1.0f, z };
     fly(&bullet[0], over, past);
@@ -1036,7 +1087,11 @@ void corpse() {
     float muzzle[3] = { x - 3.0f, y, z }, near_it[3] = { x - 1.5f, y, z }, beyond[3] = { x + 1.5f, y, z };
     fly(&bullet[1], muzzle, near_it);
     check(moved_in(0.3f, home) < 0.01f, "a bullet on its way does not move the body yet");
+    check(!g_blood && !g_sprays, "a miss or a bullet still in flight makes no blood");
     fly(&bullet[1], near_it, beyond);
+    check(g_blood == 1 && g_bloodAt[0] > near_it[0] && g_bloodAt[0] < x &&
+        fabsf(g_bloodAt[1] - y) < 0.001f && fabsf(g_bloodAt[2] - z) < 0.001f,
+        "a physics hit emits blood at the entry side of the body");
     float first = moved_in(1.5f, home);
     printf("  corpse: moved %.2f\n", first);
     check(first > 0.2f, "a bullet moves the corpse when it gets there");
@@ -1049,12 +1104,19 @@ void corpse() {
     fly(&bullet[2], a, b);
     moved_in(1.5f, home);
     fly(&bullet[2], b, c);
+    check(g_blood == 2 && g_sprays == 2, "one spray and decal per shot even when crossing in two frames");
     check(moved_in(0.5f, home) < 0.03f, "one bullet pushes a body once");
-    /* The game uses the projectile again for the next shot. */
-    ragdoll_state(&g_actor[0], &s);
-    float d[3] = { s.pelvis[0] - 1.0f, s.pelvis[1], s.pelvis[2] };
-    float e[3] = { s.pelvis[0] + 1.0f, s.pelvis[1], s.pelvis[2] };
+    /* Reuse the projectile for a chest hit. A long ray across the hips can
+       catch a thigh first, which should no longer move the whole body. */
+    float d[3], e[3];
+    game_bone_point(&g_actor[0], "Torso", d);
+    game_bone_point(&g_actor[0], "Head", e);
+    for (int i = 0; i < 3; ++i)
+        d[i] = e[i] = (d[i] + e[i]) * 0.5f;
+    d[0] -= 0.1f;
+    e[0] += 1.0f;
     fly(&bullet[2], d, e);
+    check(g_blood == 3 && g_sprays == 3 && !g_boneOnly, "a reused projectile can produce blood again");
     float next = moved_in(1.0f, home);
     printf("  corpse: the next shot moved it %.2f\n", next);
     check(next > 0.05f, "the next shot from the same projectile counts");
@@ -1068,11 +1130,13 @@ void corpse() {
     fly(&bullet[6], h, m);
     g_weapon = 5;
     fly(&bullet[6], m, n);
+    check(g_sprays == 3 && g_blood == 3, "a grenade has no bullet spray or decal");
     check(moved_in(0.5f, home) < 0.03f, "a thrown grenade does not hit like a bullet");
 
     /* The game reports a hit the capsules miss. */
     float f[3] = { 50.0f, 50.0f, 50.0f }, g[3] = { 50.0f, 50.0f, 49.0f };
     fly(&bullet[3], f, g, &g_actor[0], "Torso");
+    check(g_blood == 3 && g_sprays == 4 && g_boneOnly == 1, "an engine-only hit sprays from the reported bone");
     check(moved_in(1.0f, home) > 0.2f, "the game's own hit still counts");
 
     /* Two seconds of Ingram fire that follows the body. */
@@ -1091,11 +1155,17 @@ void corpse() {
     }
     printf("  corpse under fire: dragged %.2f\n", dist(s.pelvis, start));
     check(dist(s.pelvis, start) > 0.3f && dist(s.pelvis, start) < 5.0f, "a burst drags the corpse, not across the room");
+    int effects = g_blood, sprays = g_sprays;
+    float above[3] = { s.pelvis[0], s.pelvis[1] + 1.0f, s.pelvis[2] };
+    fly(&bullet[5], above, s.pelvis, &g_actor[0], "Pelvis");
+    check(g_blood == effects && g_sprays == sprays + 1 && g_boneOnly == 1,
+        "a matching native report and capsule hit give one spray without a second decal");
 
     /* The bullet that kills must not push the corpse it has just made; the other
        pellets of that shot must, as their paths reach it. */
     float lone = kill("killed by a flying bullet", 3, "Torso", 1).travel;
     float single = shot_dead(&bullet[0], 3, 1);
+    check(g_blood == effects && g_sprays == sprays + 1, "the native killing shot does not get a second effect");
     printf("  killed in flight: travel %.2f, by report alone %.2f\n", single, lone);
     check(std::fabs(single - lone) < 0.25f, "the killing bullet pushes once");
     float pellet = shot_dead(&bullet[0], 7, 1);
@@ -1126,25 +1196,42 @@ float turned(const float a[3]) {
 
 /* Hard bullets into one end of a lying body must not turn it over. */
 void somersaults() {
-    static const char* const kWhere[] = { "Head", "Torso", "Pelvis", "Hand-L", "LoArm-R", "LoLeg-L", "Foot-R" };
-    static const int kPart[] = { 2, 1, 0, 8, 4, 13, 11 };
+    // Measure the far end of each segment so a joint can pivot without sliding.
+    static const struct { int part, tip; } kShots[] = {
+        { kHead, kHead }, { kTorso, kTorso }, { kPelvis, kPelvis }, { kHandL, kHandL },
+        { kLoArmR, kHandR }, { kLoLegL, kFootL }, { kFootR, kFootR },
+        { kUpArmL, kLoArmL }, { kUpLegR, kLoLegR }
+    };
     static const float kSpeed[] = { 20.5f, 35.0f };
     float worst_corpse = 0.0f;
     for (float speed : kSpeed) {
-        for (int w = 0; w < 7; w++) {
+        for (auto [part, tip] : kShots) {
             kill("lying body", 3, "Torso", 1);
             float before[3], home[12];
             placement_at(0.0f, 0.0f, -3.985f, -23.905f, home);
             spine(before);
+            float hips[3], end[3], shift = 0, swing = 0;
+            game_bone_point(&g_actor[0], "Pelvis", hips);
+            game_bone_point(&g_actor[0], kBoneName[tip], end);
             float push[3] = { 0.0f, speed * 0.37f, -speed * 0.93f }, worst = 0.0f;
-            ragdoll_hit(&g_actor[0], kPart[w], push, 4.0f);
+            ragdoll_corpse_hit(&g_actor[0], part, push, 4.0f);
             for (int frame = 0; frame < frames(3.0f); frame++) {
                 ragdoll_advance(1.0f / g_fps);
                 draw(0, home);
                 float now = turned(before);
                 worst = now > worst ? now : worst;
+                float p[3];
+                game_bone_point(&g_actor[0], "Pelvis", p);
+                shift = fmaxf(shift, dist(hips, p));
+                game_bone_point(&g_actor[0], kBoneName[tip], p);
+                swing = fmaxf(swing, dist(end, p));
             }
-            printf("  corpse %s at %.1f: turned %.0f\n", kWhere[w], speed, worst);
+            printf("  corpse %s at %.1f: turned %.0f pelvis %.3f tip %.3f\n",
+                kBoneName[part], speed, worst, shift, swing);
+            if (part != kTorso && part != kPelvis)
+                check(shift < 0.06f && worst < 10, "a shot to the head or a limb does not drag or spin a prone body");
+            if (part == kLoArmR || part == kHandL)
+                check(swing > 0.025f && swing > 3 * shift, "a struck arm moves independently of the pelvis");
             worst_corpse = worst > worst_corpse ? worst : worst_corpse;
         }
     }
@@ -2623,6 +2710,42 @@ void camera_handoff() {
         printf("  camera landing delay %.2f speed %.1f worst relative step %.5f final %.2f\n", wait, scale, worst, last);
         check(worst < 1.3f * dt && last == 0, "camera stays with Max across release and recovers native framing");
     }
+    // At point-blank range the camera can start close to a wall. Even
+    // after Max gets up its normal framing can differ by more than 1 m.
+    for (float scale : {1.0f, 0.2f}) for (bool turning : {false, true}) {
+        ParkLanding state = {};
+        float dt = scale / g_fps, last = 1, released = 0, worst = 0;
+        float focus[3] = {}, velocity[3] = {}, pivot[3] = {}, native[3] = {};
+        bool monotone = true;
+        for (int i = 0; i * dt < 2.0f; ++i) {
+            float t = i * dt;
+            pivot[0] = 2.0f * t;
+            native[0] = pivot[0];
+            native[2] = turning ? 1.0f + 0.025f * sinf(35.0f * t) : 1.716f;
+            float share = park_camera_follow(&state, focus, velocity, pivot, native, nullptr, dt);
+            monotone &= share <= last && share >= 0;
+            worst = fmaxf(worst, fabsf(share - last) * native[2]);
+            last = share;
+            if (share == 0) {
+                released = t + dt;
+                break;
+            }
+        }
+        printf("  camera close blast turning %d speed %.1f release %.3f step %.4f\n", turning, scale, released, worst);
+        check(monotone && worst < 4.0f * dt, "turning near the threshold never restarts or snaps the handoff");
+        check(released > 0 && released < (turning ? 0.95f : 1.60f),
+            "a persistent framing difference cannot keep the camera after control returns");
+        // A second explosion can interrupt a partially completed blend.
+        state.blend = 0.6f;
+        float local[] = {0, 0, 1.4f}, current[] = {0, 0, 3.1f};
+        float shown[] = {0, 0, -local[2]}, eye[] = {0, 0, -current[2]};
+        park_blend_eye(eye, shown, park_camera_share(state.blend));
+        park_blend_eye(current, local, park_camera_share(state.blend));
+        check(fabsf(shown[2] + local[2]) < 0.0001f &&
+            park_camera_follow(&state, focus, velocity, pivot, native, pivot, dt) == 1 &&
+            park_camera_follow(&state, focus, velocity, pivot, native, nullptr, dt) == 1,
+            "a second blast starts from the blended view with a fresh landing timer");
+    }
 }
 
 void surviving_blast(const wchar_t* path) {
@@ -2714,6 +2837,7 @@ void surviving_blast(const wchar_t* path) {
                 float home[12];
                 memcpy(home, g_actor[i].top, sizeof home);
                 draw(i, home);
+                memcpy(g_actor[i].top, home, sizeof home);
             }
         };
         knock_frame(game_player(), g_actor[0].top + 9, dt);
@@ -2768,6 +2892,7 @@ void surviving_blast(const wchar_t* path) {
                 low[i] = fminf(low[i], pelvis[10] - kFloor);
                 if (ragdoll_downed(&g_actor[i]) && frame % 12 == 0)
                     items(g_actor[i]);
+                memcpy(g_actor[i].top, home, sizeof home);
             }
             if (second && frame == frames(3.35f))
                 check(ragdoll_downed(game_player()), "a second grenade interrupts recovery and starts a fresh fall");
@@ -2840,6 +2965,175 @@ void surviving_blast(const wchar_t* path) {
     g_edge_z = 60;
     g_wall_z = 0;
     g_level_on = prevLevel;
+}
+
+// Only Max receives the wave. The opponents have to be hit by his
+// simulated body, even when his controller hasn't left the launch spot.
+void thrown_player(const wchar_t* path) {
+    enum Scene { Direct, Pair, Miss, Wall, Civilian, Disabled, Fatal, Ordinary, Distant, Count };
+    const float dt = 1.0f / g_fps;
+    bool level = g_level_on;
+    g_level_on = true;
+    g_test_player = &g_actor[0];
+    for (int scene = 0; scene < Count; ++scene) {
+        ragdoll_drop_all();
+        knock_reset();
+        write_ini(path, scene == Disabled ? "[Knockdown]\r\nGrenadeBlastPlayer=1\r\n" :
+            "[Knockdown]\r\nEnabled=1\r\nGrenadeBlastPlayer=1\r\n");
+        config_load(path);
+        g_wall_z = scene == Wall ? -0.85f : 0;
+        int enemies = scene == Pair ? 2 : 1;
+        for (int i = 0; i <= enemies; ++i) {
+            Actor& a = g_actor[i];
+            make_actor(a);
+            a.alive_dead = !i && (scene == Fatal || scene == Ordinary);
+            a.target = i && scene != Civilian;
+            float x = scene == Pair ? (i == 1 ? -0.24f : 0.24f) : scene == Miss ? 1.4f : 0;
+            placement_at(i ? 0 : 3.14f, i ? x : 0, kFloor, i ? -1.65f : 0, a.top);
+        }
+        float source[] = {0, kFloor + 1, scene == Distant ? 7.0f : 2.5f};
+        if (scene == Fatal || scene == Ordinary) {
+            check(ragdoll_spawn(game_player(), 0), "dead player is simulated");
+            ragdoll_wave(source, 0, 3, 5, 6, 3, 0, scene == Fatal);
+        } else
+            check(ragdoll_blast_knock(game_player(), source, 2.5f), "player thrown towards standing enemies");
+        int hits = 0;
+        for (int f = 0; f < frames(4.5f); ++f) {
+            for (int i = 1; i <= enemies; ++i) {
+                Actor& a = g_actor[i];
+                float at[3], r;
+                if (knock_tracking() && game_knock_target(&a, at, &r))
+                    knock_candidate(&a, at, r);
+            }
+            knock_frame(game_player(), g_actor[0].top + 9, dt);
+            ragdoll_advance(dt);
+            for (int i = 0; i <= enemies; ++i) {
+                Actor& a = g_actor[i];
+                float home[12];
+                memcpy(home, a.top, sizeof home);
+                bool down = ragdoll_downed(&a) != 0;
+                knock_draw(a.top, home);
+                draw(i, home);
+                memcpy(a.top, home, sizeof home);
+                if (!i)
+                    continue;
+                if (!down && ragdoll_downed(&a))
+                    ++hits;
+                float x = home[9], z = home[11];
+                float knees[] = {x, kFloor + 0.5f, z}, hips[] = {x, kFloor + 1, z}, head[] = {x, kFloor + 1.65f, z};
+                ragdoll_man(a.top, home + 9, knees, hips, head);
+            }
+        }
+        printf("  thrown player scene %d hits %d\n", scene, hits);
+        bool contact = scene == Pair || scene == Direct || scene == Fatal || scene == Distant;
+        check(hits == (contact ? enemies : 0),
+            "only a blast-thrown player knocks down each contacted opponent once");
+        for (int i = 1; i <= enemies; ++i)
+            check(!game_is_dead(&g_actor[i]) && !ragdoll_downed(&g_actor[i]), "opponents recover without damage");
+        check(!ragdoll_player_thrown() && !knock_tracking(), "standing up or settling ends player impacts");
+    }
+    ragdoll_drop_all();
+    knock_reset();
+    g_test_player = &g_player_object;
+    g_actor[0].target = g_actor[1].target = true;
+    g_wall_z = 0;
+    g_level_on = level;
+}
+
+void high_blast(const wchar_t* path) {
+    bool level = g_level_on;
+    g_level_on = g_platform = true;
+    Actor& a = g_actor[0];
+    g_test_player = &a;
+    write_ini(path, "[Knockdown]\r\nGrenadeBlastPlayer=1\r\n");
+    config_load(path);
+    check(!g_fallHits, "a car, a normal jump and a level blast cause no fall damage");
+    struct Drop { float height, rail, hp; bool god; float door = 0; bool retry = false; };
+    for (Drop scene : {Drop{4,0,100,false}, Drop{7.5f,0,100,false}, Drop{7.5f,0,25,false},
+                       Drop{14,0.87f,100,false}, Drop{14,0.87f,0.1f,true}, Drop{32,0,100,true},
+                       Drop{12.64f,0.835f,0.1f,true,8.15f}, Drop{12.64f,0.835f,0.1f,true,8.35f},
+                       Drop{12.64f,0.835f,0.1f,true,8.5f}, Drop{12.64f,0.835f,0.1f,true,8.75f},
+                       Drop{12.64f,0.835f,0.1f,true,0,true}}) {
+        ragdoll_drop_all();
+        knock_reset();
+        g_invincible = scene.god;
+        g_fallHits = 0;
+        g_fallLoss = 0;
+        g_fallHP = scene.hp;
+        g_platformHeight = scene.height - scene.rail;
+        g_vanDoor = scene.door;
+        g_holdLanding = scene.retry;
+        g_heldLanding = false;
+        int blocked = 0;
+        make_actor(a);
+        a.alive_dead = false;
+        placement_at(3.14f, 0, kFloor + scene.height, 2, a.top);
+        float center[] = {0, kFloor + g_platformHeight, 0.8f};
+        check(ragdoll_blast_knock(&a, center, 2.5f), "player thrown off a high ledge");
+        float lowest = scene.height, biggestRise = 0, previous = scene.height + 1, controller = scene.height;
+        float maxRootGap = 0, maxFocusGap = 0;
+        int airborneDraws = 0;
+        for (int i = 0; i < frames(8.0f); ++i) {
+            float at[3], radius;
+            if (game_knock_target(&a, at, &radius))
+                ragdoll_landing(&a, at); // controller stays on the narrow rail
+            // Withhold the first safe spots for longer than the old
+            // get-up timer allowed. A rejected move must not charge HP.
+            if (g_holdLanding && g_heldLanding) {
+                check(!g_fallHits && ragdoll_downed(&a), "keep simulating until the lower landing is accepted");
+                if (++blocked >= frames(0.45f))
+                    g_holdLanding = false;
+            }
+            ragdoll_advance(1.0f / g_fps);
+            float home[12], pelvis[12];
+            memcpy(home, a.top, sizeof home);
+            controller = home[10] - kFloor;
+            draw(0, home);
+            world_of(a, 1, pelvis);
+            if (home[10] - pelvis[10] > 1.0f) {
+                // Visibility is tested against the model root, even though
+                // the controller still has to wait on the ledge.
+                ++airborneDraws;
+                maxRootGap = fmaxf(maxRootGap, dist(a.top + 9, pelvis + 9));
+                float focus[3];
+                if (ragdoll_camera_target(&a, focus))
+                    maxFocusGap = fmaxf(maxFocusGap, dist(focus, pelvis + 9));
+                else
+                    check(false, "camera tracks Max throughout a high fall");
+                if (airborneDraws % 5 == 1)
+                    items(a);
+            }
+            // Removing the model after a draw leaves the game controller intact.
+            memcpy(a.top, home, sizeof home);
+            float height = pelvis[10] - kFloor;
+            lowest = fminf(lowest, height);
+            biggestRise = fmaxf(biggestRise, height - previous);
+            previous = height;
+            if (!ragdoll_downed(&a))
+                break;
+        }
+        bool lethal = !scene.god && (scene.height >= 10 || scene.hp == 25);
+        if (scene.retry)
+            check(blocked >= frames(0.45f), "delayed lower landing was exercised");
+        printf("  high blast %.2f god %d floor %.3f low %.3f step %.3f damage %.1f hits %d dead %d\n",
+            scene.height, scene.god, controller, lowest, biggestRise, g_fallLoss, g_fallHits, a.alive_dead);
+        printf("  airborne draws %d root gap %.3f focus gap %.3f\n", airborneDraws, maxRootGap, maxFocusGap);
+        check(airborneDraws > 0 && maxRootGap < 0.6f && maxFocusGap < 0.8f,
+            "the visibility origin and camera stay with the falling body until landing");
+        check(lowest < 0.5f && fabsf(controller) < 0.05f && biggestRise < 0.55f,
+            "fall all the way to the street without returning to the ledge");
+        check(g_fallHits == (scene.height > 5) && fabsf(g_fallLoss - (scene.height < 5 ? 0 : scene.height < 10 ? 50 : 100)) < 0.1f,
+            "fall damage scales with height and a bounce cannot charge twice");
+        check(!ragdoll_downed(&a) && a.alive_dead == lethal && !!ragdoll_has(&a) == lethal,
+            "fall damage transfers the rig to death or lets a survivor stand");
+    }
+    ragdoll_drop_all();
+    g_platform = g_invincible = false;
+    g_vanDoor = 0;
+    g_holdLanding = g_heldLanding = false;
+    g_platformHeight = 1.55f;
+    g_test_player = &g_player_object;
+    g_level_on = level;
 }
 
 void getup_track() {
@@ -2944,6 +3238,7 @@ void shared_rise(const wchar_t* path) {
                 if (!(i % 5))
                     items(a);
             }
+            memcpy(a.top, home, sizeof home);
         }
     }
     for (int j = 0; j < 3; ++j) {
@@ -3689,6 +3984,9 @@ int main(int argc, char** argv) {
     death_poses();
     settings();
     crowd();
+    thrown_player(base);
+    high_blast(base);
+    DeleteFileW(base);
 
     if (g_failures) {
         printf("ragdoll test: %d failures\n", g_failures);
