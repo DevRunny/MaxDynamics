@@ -30,6 +30,61 @@ MaxRagdolls.ini appears next to maxpayne.exe the first time you play. Open it
 in Notepad; every setting is explained inside. Restart the game to apply
 changes. Delete the file to get the defaults back.
 
+For experimental shoot dodge collisions, set Enabled=1 under [ShootDodge].
+Add these lines if your file predates the option.
+
+[ShootDodge]
+Enabled=1
+ActiveRagdoll=1
+
+Max braces before hitting walls or furniture in a slow-motion shoot dodge.
+The speed and angle of impact determine the rebound. You can still aim
+and fire. Collision checks approximate the shape of the body, so clothing
+and weapons may still clip. Set Enabled=0 in this section to turn it off.
+
+ActiveRagdoll=1 lets Jolt transfer the impact through Max's joints while
+he keeps his grip on the weapon. It requires Enabled=1 in [ShootDodge].
+Set ActiveRagdoll=0 or omit it to keep the original brace and rebound.
+Both settings default to 0. Restart the game after editing the file.
+
+To knock enemies over with a roll, jump or shoot dodge, add this section.
+
+[Knockdown]
+Enabled=1
+GrenadeImpact=1
+
+This works independently of wall collisions. Each enemy in Max's path
+can be pushed back and knocked down once per move without impact damage.
+Max and enemies use the game's four shoot dodge get-ups from the
+first knockdown. The mod picks one based on how the character landed.
+Enemies push off with both hands. If a custom skeleton lacks a usable
+get-up, a normal shoot dodge can supply it for the rest of the session.
+Killing an enemy mid-rise leaves him in physics at his current pose.
+The mod checks the AutoAimTarget flag on the character skin. Set Enabled=0
+in [Knockdown] to disable this feature. It is off by default.
+
+GrenadeImpact=1 also knocks enemies down on a direct hit from Max's
+hand grenade before it explodes. It requires Enabled=1 in [Knockdown].
+The game handles damage and detonation. Survivors get back up. Set
+GrenadeImpact=0 or omit it to keep only the movement knockdowns.
+
+Under [Knockdown], choose which blasts knock down survivors. Each
+option defaults to 0 and works even when Enabled=0.
+
+; Hand grenades and M79 rounds
+GrenadeBlastEnemies=1
+GrenadeBlastPlayer=1
+; Level objects that deal explosion damage
+ObjectBlastEnemies=1
+ObjectBlastPlayer=1
+
+Enemies get up after about 2 to 3.1 seconds of game time. Max's
+actions pause while he tumbles, settles and gets up. The camera follows
+his body. He can get up on a lower floor when there is room to land.
+The game still handles damage and death. A barrel that only ignites
+causes no knockdown.
+If a script gives no blast position, the character recoils backwards.
+
 
 UPDATE
 

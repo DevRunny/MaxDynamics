@@ -4,6 +4,14 @@
 
 #define RAGDOLL_PARTS 15
 
+enum Part {
+    kPelvis, kTorso, kHead,
+    kUpArmR, kLoArmR, kHandR,
+    kUpArmL, kLoArmL, kHandL,
+    kUpLegR, kLoLegR, kFootR,
+    kUpLegL, kLoLegL, kFootL
+};
+
 static const char* const kBoneName[RAGDOLL_PARTS] = {
     "Pelvis",
     "Torso",

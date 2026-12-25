@@ -12,6 +12,7 @@
 #include "bones.h"
 #include "policy.h"
 #include "game.h"
+#include "knockdown.h"
 #include "ragdoll.h"
 #include "config.h"
 
@@ -73,7 +74,7 @@ static struct weapon weapon_of(int id) {
         { 11.5f, 90 },  /* Colt Commando, "mp5" to the game */
         { 4.5f, 250 },  /* Jackhammer, per pellet */
         { 0.0f, 500 },  /* Molotov: thrown, pushes with its wave */
-        { 0.0f, 500 },  /* grenade */
+        { 0.0f, 500 },  /* grenade: separate contact and pressure wave */
         { 0.0f, 500 },  /* M79 */
         { 35.0f, 1500 } /* sniper rifle */
     };
@@ -104,6 +105,12 @@ static float corpse_limit(int id) {
 
 static int g_inside;       /* BLAST_* while the game's explosion code runs */
 static int g_blast_weapon; /* and the weapon it came from */
+/* Damage arrives inside the explosion handler, before health is updated.
+   The centre and final health are both available when the handler returns. */
+static const void* g_blast_projectile;
+static int g_weapon_blast;
+static void* g_blast_targets[64];
+static int g_blast_count;
 
 /* Bullets into the living, kept in case one of them is the last. */
 struct hit {
@@ -420,14 +427,55 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         return;
     weapon = game_weapon_id(shooter);
     part = part_of(character, bone);
-    game_log("hit %p by %p%s weapon %d damage %.0f type %d bone '%s' health %.0f flight %d", character, shooter,
-        shooter == game_player() ? " (player)" : "", weapon, damage, type, bone, health, g_moving != NULL);
+    game_log("hit %p by %p%s weapon %d damage %.0f type %d bone '%s' health %.0f flight %d launch %d", character,
+        shooter, shooter == game_player() ? " (player)" : "", weapon, damage, type, bone, health,
+        g_moving != NULL, g_moving ? g_moving->weapon : 0);
 
     if (!dead)
         set_on_fire(character, type == kFireDamage);
     /* Flames push nothing, whatever the one who lit them holds by now. */
     if (type == kFireDamage)
         return;
+
+    if (!dead && g_inside == BLAST_EXPLOSION && type == 4) {
+        int player = character == game_player();
+        int enabled = g_weapon_blast ? config_grenade_blast(player) : config_object_blast(player);
+        if (damage > 0 && enabled &&
+            g_blast_count < (int)(sizeof g_blast_targets / sizeof g_blast_targets[0]))
+            g_blast_targets[g_blast_count++] = character;
+        return;
+    }
+
+    /* Level scripts can apply explosion damage without a projectile
+       pass. Do not treat the gun that ignited a barrel as the blast. */
+    if (!dead && g_inside == BLAST_NONE && type == 4) {
+        float at[3], victim[3], radius;
+        int known;
+        if (!(damage > 0) || !config_object_blast(character == game_player()))
+            return;
+        known = shooter != character && game_blast_center(shooter, at) && game_knock_target(character, victim, &radius);
+        if (known) {
+            float x = at[0] - victim[0], y = at[1] - victim[1], z = at[2] - victim[2];
+            known = x*x + y*y + z*z < 10.8f * 10.8f;
+        }
+        game_log("knock object blast %p damage %.1f origin %s", character, damage, known ? "placed" : "unknown");
+        knock_blast(character, known ? at : NULL,
+            force(0) * (known ? 1.0f : 0.4f + 0.6f * fminf(1.0f, damage / 45.0f)), NULL);
+        return;
+    }
+
+    /* A hand grenade reports a direct hit as type 0 and its two pressure
+       waves as type 4. Use the weapon at launch even after a switch.
+       Keep the direct hit out of the bullet volley on a subsequent kill. */
+    if (!dead && g_moving && g_moving->weapon == 13 && type == 0 && g_inside == BLAST_NONE) {
+        if (!passed(g_moving, character)) {
+            mark(g_moving, character);
+            if (config_grenade_impact() && shooter && shooter == game_player() &&
+                hit_direction(character, shooter, dir))
+                knock_grenade(character, part, dir, force(13));
+        }
+        return;
+    }
 
     if (dead) {
         if (!ragdoll_has(character))
@@ -509,7 +557,7 @@ void policy_on_death(void* character) {
     float dir[3] = { 0, 0, 0 };
     float pelvis[3] = { 0, 0, 0 };
     struct dead* dead;
-    int weapon, part = 1, known, count, burning, i;
+    int weapon, part = 1, known, count, burning, i, was_down;
     int player = character == game_player();
 
     if (!character)
@@ -525,12 +573,13 @@ void policy_on_death(void* character) {
     /* Killed by the flames or while in them: he burns before he drops. */
     burning = g_inside == BLAST_FIRE || (g_inside == BLAST_NONE && on_fire(character));
     set_on_fire(character, 0);
+    was_down = player && ragdoll_downed(character);
     if (!ragdoll_spawn(character, g_inside == BLAST_EXPLOSION ? config_blast_time()
                                   : burning ? config_burn_time() : 0.0f))
         return;
     if (burning)
         ragdoll_burning(character);
-    if (player && g_run.known)
+    if (player && g_run.known && !was_down)
         ragdoll_moving(character, g_run.velocity);
     dead = find_dead(character);
     if (!dead) {
@@ -559,8 +608,11 @@ void policy_on_death(void* character) {
 static int blast_weapon(int kind, const void* projectile) {
     int weapon = 0, i;
     for (i = 0; i < kFlights; i++)
-        if (g_flight[i].projectile == projectile)
+        if (projectile && g_flight[i].projectile == projectile)
             weapon = g_flight[i].weapon;
+    /* A level blast need not have an associated weapon or even a flight. */
+    g_blast_projectile = kind == BLAST_EXPLOSION ? projectile : NULL;
+    g_weapon_blast = g_blast_projectile && (weapon == 13 || weapon == 14);
     if (kind == BLAST_FIRE)
         return 12;                          /* Molotov */
     if (kind == BLAST_MELEE) {
@@ -573,6 +625,7 @@ static int blast_weapon(int kind, const void* projectile) {
 }
 
 int policy_before_explosion(int kind, const void* projectile) {
+    g_blast_count = 0;
     g_inside = kind;
     g_blast_weapon = blast_weapon(kind, projectile);
     return g_blast_weapon;
@@ -581,6 +634,7 @@ int policy_before_explosion(int kind, const void* projectile) {
 void policy_after_explosion(int kind, int weapon, const float center[3], float outer) {
     const struct wave* w = NULL;
     float times = force(weapon);
+    int i;
     g_inside = BLAST_NONE;
     /* A grenade goes off twice, at 5 m and then at 10 m; a Molotov burns in
        many small steps after its first 5 m burst and gets one wave. */
@@ -590,16 +644,35 @@ void policy_after_explosion(int kind, int weapon, const float center[3], float o
         w = &kMolotovWave;
     else if (kind == BLAST_MELEE)
         w = &kMeleeWave;
-    if (w && times > 0.0f)
+    if (w && times > 0.0f) {
         ragdoll_wave(center, w->from, w->inner, w->outer, w->peak * times, w->rim * times, w->lift,
             kind == BLAST_EXPLOSION);
+    }
+    if (kind == BLAST_EXPLOSION) {
+        /* Exploding props can also send the paired 5 m and 10 m waves.
+           A smaller single pressure burst needs no wait for a second pass. */
+        int paired = outer <= 5.5f && (g_weapon_blast || outer >= 4.99f);
+        if (!g_weapon_blast)
+            times = force(0);
+        if (g_blast_projectile && outer > 5.5f)
+            knock_blast_finish(g_blast_projectile);
+        if (g_blast_count)
+            game_log("knock blast source %s radius %.2f hits %d", !g_weapon_blast ? "object" :
+                weapon == 14 ? "M79" : "grenade", outer, g_blast_count);
+        for (i = 0; i < g_blast_count; ++i)
+            if (!game_is_dead(g_blast_targets[i]))
+                knock_blast(g_blast_targets[i], center, times, paired ? g_blast_projectile : NULL);
+    }
+    g_blast_count = 0;
+    g_blast_projectile = NULL;
+    g_weapon_blast = 0;
 }
 
 /* A player walking through a corpse nudges it. */
 void policy_frame(float dt) {
     float pelvis[3];
     void* player = game_player();
-    if (!player || game_is_dead(player) || !game_bone_point(player, "Pelvis", pelvis)) {
+    if (!player || game_is_dead(player) || ragdoll_downed(player) || !game_bone_point(player, "Pelvis", pelvis)) {
         ragdoll_player(NULL);
         g_run.known = 0;
         g_run.time = 0.0f;

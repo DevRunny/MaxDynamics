@@ -28,6 +28,7 @@ int game_skeleton(void* character, struct GameSkeleton* out);
 int game_is_dead(const void* character);
 /* The same engine objects, and the character is still dead. */
 int game_skeleton_alive(void* character, const struct GameSkeleton* skel);
+int game_skeleton_matches(void* character, const struct GameSkeleton* skel);
 /* Where the renderer last put this model. 0 when it has not been drawn yet. */
 int game_placement(const void* top, float out[12]);
 void game_node_name(const void* node, char* out, int cap);
@@ -39,6 +40,8 @@ void game_write_top(void* node, const float m[12]);
 void game_invalidate(void* node);
 /* The world matrix as the engine computes it. Used to check our own math. */
 int game_engine_world(void* node, float m[12]);
+/* Last world matrix actually cached by the renderer. Do not recalculate it. */
+int game_cached_world(void* node, float m[12]);
 /* Static triangles near a point, nine floats each, in level coordinates.
    Only meaningful once a model has been drawn. Returns the triangle count.
    `body` holds points of the character's upper body, three floats each: small
@@ -49,6 +52,12 @@ int game_level_triangles(void* character, const float* body, int points, const f
    draws only those who stand in a room that is in sight. `ground` is the height
    of the floor under him. */
 void game_follow(void* character, const float at[3], float ground);
+/* Shift a living opponent only within his current room, on a tested path. */
+int game_knock_shift(void* character, const float from[3], const float to[3]);
+/* Living auto-aim target with a valid controller in the current level. */
+int game_knock_target(void* character, float at[3], float* radius);
+/* Some level scripts pass the exploding object along with the damage. */
+int game_blast_center(const void* source, float at[3]);
 
 void* game_player(void);
 /* WEAPONID_* of the weapon a character holds, 0 when unknown. */

@@ -35,7 +35,7 @@ if exist build\mod rmdir /s /q build\mod
 mkdir build\mod
 cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp /Fo:build\mod\ragdoll.obj
+cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp src\dive.cpp src\knockdown.cpp /Fo:build\mod\
 if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% /c third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde32.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
@@ -43,13 +43,13 @@ rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
 link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\policy.obj build\mod\config.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
+cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\config.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
 build\ragdoll_test.exe
-if errorlevel 1 exit /b 1
+if not "%ERRORLEVEL%"=="0" exit /b 1
 rem The game has no frame rate limit of its own here: the same scenes at 144.
 build\ragdoll_test.exe 144
-if errorlevel 1 exit /b 1
+if not "%ERRORLEVEL%"=="0" exit /b 1
 cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:build\proxy_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
 if exist d3d8.lib del d3d8.lib

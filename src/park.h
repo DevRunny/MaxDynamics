@@ -35,4 +35,52 @@ static __inline void park_ease(float at[3], float speed[3], const float want[3],
     }
 }
 
+/* The native camera may still be aimed at the launch point even after
+   the controller has been placed on the floor. Wait for the engine to
+   catch up before easing away the remaining difference in framing. */
+struct ParkLanding {
+    float pivot[3];
+    float elapsed, aligned;
+};
+
+static __inline float park_camera_follow(struct ParkLanding* state, float focus[3], float velocity[3],
+    const float pivot[3], const float native[3], const float* falling, float dt) {
+    float gap2 = 0.0f, x;
+    int i;
+    if (falling)
+        state->elapsed = state->aligned = 0.0f;
+    for (i = 0; i < 3; ++i) {
+        float delta = native[i] - pivot[i];
+        gap2 += delta * delta;
+        /* Once control resumes, carry walking motion through immediately.
+           Never apply the controller's move off the roof a second time. */
+        if (!falling)
+            focus[i] += pivot[i] - state->pivot[i];
+        state->pivot[i] = pivot[i];
+    }
+    park_ease(focus, velocity, falling ? falling : pivot, 0.095f, dt);
+    if (falling)
+        return 1.0f;
+    state->elapsed += dt;
+    /* Allow for a tighter framing near a wall. A persistently distant
+       camera must never pull the view back to the point of impact. */
+    if (gap2 <= 0.45f * 0.45f || (state->elapsed > 0.20f && gap2 <= 1.0f))
+        state->aligned += dt;
+    else
+        state->aligned = 0.0f;
+    x = (state->aligned - 0.04f) / 0.24f;
+    if (x <= 0.0f)
+        return 1.0f;
+    if (x >= 1.0f)
+        return 0.0f;
+    return (1.0f - x) * (1.0f - x) * (1.0f + 2.0f * x);
+}
+
+static __inline void park_blend_eye(const float eye[3], float to[3], float share) {
+    int i;
+    if (share < 1.0f)
+        for (i = 0; i < 3; ++i)
+            to[i] = eye[i] + share * (to[i] - eye[i]);
+}
+
 #endif

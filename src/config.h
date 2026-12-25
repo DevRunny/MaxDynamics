@@ -16,6 +16,15 @@ void config_load(const wchar_t* path);
 int config_log(void);
 /* Frames a second the mod holds the game to, 0 for no limit. */
 int config_max_fps(void);
+/* Brace and rebound during the player's slow-motion shoot dodges. */
+int config_shoot_dodge(void);
+int config_active_ragdoll(void);
+int config_knockdown(void);
+int config_grenade_impact(void);
+/* Independent switches for living enemies (0) and the player (1). */
+int config_grenade_blast(int player);
+int config_object_blast(int player);
+int config_any_blast(int player);
 /* How many times as hard as usual a weapon (WEAPONID_*, 0 when unknown)
    throws bodies, 0 to 5. */
 float config_push(int weapon);

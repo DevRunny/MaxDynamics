@@ -25,6 +25,25 @@ static const char kDefaults[] =
     "; Frame rate limit of the mod, 0 is no limit. From 20 to 1000.\r\n"
     "MaxFPS=0\r\n"
     "\r\n"
+    "[ShootDodge]\r\n"
+    "; 1 makes Max brace and bounce slightly off walls and furniture in slow motion.\r\n"
+    "Enabled=0\r\n"
+    "; 1 uses a motor-driven Jolt ragdoll on impact. Requires Enabled=1 above.\r\n"
+    "ActiveRagdoll=0\r\n"
+    "\r\n"
+    "[Knockdown]\r\n"
+    "; 1 lets Max knock an enemy down with a jump, shoot dodge or roll. No impact damage.\r\n"
+    "Enabled=0\r\n"
+    "; 1 also knocks enemies down on a direct hit from Max's hand grenade, before it explodes.\r\n"
+    "GrenadeImpact=0\r\n"
+    "; Independent blast reactions for survivors of hand grenades and M79 rounds. Each defaults to 0.\r\n"
+    "GrenadeBlastEnemies=0\r\n"
+    "; 1 pauses player actions during the fall and get-up.\r\n"
+    "GrenadeBlastPlayer=0\r\n"
+    "; Exploding level objects such as gas cylinders and barrels.\r\n"
+    "ObjectBlastEnemies=0\r\n"
+    "ObjectBlastPlayer=0\r\n"
+    "\r\n"
     "[Impulse]\r\n"
     "; How hard weapons throw bodies. 0 is no push. All multiplies every weapon below,\r\n"
     "; and 5.0 is the most a weapon can reach that way.\r\n"
@@ -72,6 +91,12 @@ static float g_gravity = 1.0f;
 static float g_blast_time = 0.2f;
 static float g_burn_time = 2.5f;
 static int g_max_fps;
+static int g_shoot_dodge;
+static int g_active_ragdoll;
+static int g_knockdown;
+static int g_grenade_impact;
+static int g_blast_enemies, g_blast_player;
+static int g_object_enemies, g_object_player;
 
 static float clamped(float value, float low, float high) {
     return value < low ? low : value > high ? high : value;
@@ -107,6 +132,14 @@ void config_load(const wchar_t* path) {
         CloseHandle(file);
     }
     g_log = number(path, L"Log", L"Enabled", 0.0f) != 0.0f;
+    g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
+    g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
+    g_knockdown = number(path, L"Knockdown", L"Enabled", 0.0f) == 1.0f;
+    g_grenade_impact = g_knockdown && number(path, L"Knockdown", L"GrenadeImpact", 0.0f) == 1.0f;
+    g_blast_enemies = number(path, L"Knockdown", L"GrenadeBlastEnemies", 0.0f) == 1.0f;
+    g_blast_player = number(path, L"Knockdown", L"GrenadeBlastPlayer", 0.0f) == 1.0f;
+    g_object_enemies = number(path, L"Knockdown", L"ObjectBlastEnemies", 0.0f) == 1.0f;
+    g_object_player = number(path, L"Knockdown", L"ObjectBlastPlayer", 0.0f) == 1.0f;
     g_max_fps = (int)number(path, L"Display", L"MaxFPS", 0.0f);
     if (g_max_fps <= 0)
         g_max_fps = 0;
@@ -123,6 +156,34 @@ void config_load(const wchar_t* path) {
 
 int config_max_fps(void) {
     return g_max_fps;
+}
+
+int config_shoot_dodge(void) {
+    return g_shoot_dodge;
+}
+
+int config_active_ragdoll(void) {
+    return g_active_ragdoll;
+}
+
+int config_knockdown(void) {
+    return g_knockdown;
+}
+
+int config_grenade_impact(void) {
+    return g_grenade_impact;
+}
+
+int config_grenade_blast(int player) {
+    return player ? g_blast_player : g_blast_enemies;
+}
+
+int config_object_blast(int player) {
+    return player ? g_object_player : g_object_enemies;
+}
+
+int config_any_blast(int player) {
+    return config_grenade_blast(player) || config_object_blast(player);
 }
 
 float config_weight(void) {

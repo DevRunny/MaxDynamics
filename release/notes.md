@@ -2,13 +2,18 @@ Ragdoll physics for Max Payne (2001), Steam version 1.05. Nothing to build, no i
 
 No other fix is required: the cure for `Failed to decode JPG image` on current processors is built in.
 
-### New in 1.1.0
+### New in 1.2.0
 
-- Joints of a body bend only as far as human joints do.
-- Arms and legs no longer pass through the rest of the body.
-- Bodies no longer fall through the floor at some edges.
+- Max braces and rebounds when a slow-motion shoot dodge hits a wall or furniture. Optional Active Ragdoll uses Jolt Physics to carry the impact through his joints while you aim and fire.
+- A roll, jump or shoot dodge can knock down several enemies in one move. A direct hit with a hand grenade can knock an enemy down before it explodes.
+- Hand grenades, M79 rounds and exploding objects can throw Max and surviving enemies off their feet. Choose which blasts affect Max and enemies separately. The camera follows Max to his landing spot and control returns when he gets up.
+- Max and enemies use one of the game's four shoot dodge get-up animations based on how they land. Enemies push off with both hands. If killed while getting up, they fall from their current pose.
 
-To update from an earlier version, overwrite `d3d8.dll`. Settings are kept.
+**All eight new settings are off by default.** See `[ShootDodge]` and `[Knockdown]` in `MaxRagdolls.txt` for examples. The four blast settings work even with `Enabled=0` under `[Knockdown]`.
+
+### Update
+
+Close the game and replace only the mod's `d3d8.dll`. Keep your existing `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Add missing sections or settings to the INI by hand, then restart the game.
 
 ### Install
 

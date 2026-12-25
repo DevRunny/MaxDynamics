@@ -16,6 +16,8 @@ Ragdoll physics for Max Payne (2001).
 - Explosions throw bodies into the air, including those already on the ground.
 - The player and enemies push bodies with their legs.
 - A body that flies into a living enemy bounces off him.
+- Max can brace and bounce off walls and furniture during a slow-motion shoot dodge while continuing to aim and fire. This experimental option is off by default.
+- A jump, roll or shoot dodge into an enemy can knock him over. He gets back up if he survives. This option is independent of wall collisions.
 - Burning enemies play the original animation before they fall.
 - Weapon force, body weight and gravity are configurable.
 
@@ -57,12 +59,114 @@ the game after editing it.
 | `[Body]` | `Gravity` | `1.0` | 0.2 to 3 | Higher values make bodies fall faster. |
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the explosion animation before the ragdoll starts. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
+| `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
+| `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
+| `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock an enemy down on contact during a roll, jump or shoot dodge. Works at normal speed and in slow motion. |
+| `[Knockdown]` | `GrenadeImpact` | `0` | 0 or 1 | Knock enemies down on direct hits from Max's hand grenades. Requires `Enabled=1` in this section. |
+| `[Knockdown]` | `GrenadeBlastEnemies` | `0` | 0 or 1 | Throw surviving enemies away from hand grenades and M79 blasts. |
+| `[Knockdown]` | `GrenadeBlastPlayer` | `0` | 0 or 1 | Knock Max down with hand grenades and M79 blasts. |
+| `[Knockdown]` | `ObjectBlastEnemies` | `0` | 0 or 1 | Knock enemies down when a level object deals explosion damage. |
+| `[Knockdown]` | `ObjectBlastPlayer` | `0` | 0 or 1 | Knock Max down when a level object explodes. |
 | `[Display]` | `MaxFPS` | `0` | 0, or 20 to 1000 | Frame rate limit. 0 means no limit. |
 | `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxRagdolls.log`. |
 
 Weapon names: `LeadPipe`, `BaseballBat`, `Beretta`, `DualBeretta`,
 `DesertEagle`, `SawedOff`, `PumpShotgun`, `Ingram`, `DualIngram`,
 `ColtCommando`, `Jackhammer`, `Molotov`, `Grenade`, `M79`, `Sniper`.
+
+If you already have an INI, add the following lines to try shoot dodge collisions.
+Restart the game after editing. Set `Enabled=0` in this section to turn them off.
+
+```ini
+[ShootDodge]
+Enabled=1
+ActiveRagdoll=1
+```
+
+With Active Ragdoll on, the impact pushes the struck part of a 15-body Jolt
+ragdoll. Max rebounds farther on a direct hit. Joint motors follow the
+current dive animation. Both hands and the weapon move with the shoulders
+while the game controls aim. The reaction fades within 0.6 seconds of game time.
+Set `ActiveRagdoll=0` to keep the original brace and rebound. Models missing
+the required joints automatically use that response.
+
+The mod checks the animated head, torso and limbs against nearby walls and
+furniture. The speed into the surface determines the impulse. Max can slide
+along the wall, and a hit away from his centre turns his hips. Later contacts
+in the same dive keep him clear without adding another impulse.
+
+The checks use rounded shapes along the skeleton. Clothing, weapons, small
+props and moving objects may still clip. The game controls landing, aiming
+and firing.
+
+### Enemy knockdown
+
+To try this independently of wall collisions, add this section and restart the game.
+
+```ini
+[Knockdown]
+Enabled=1
+GrenadeImpact=1
+```
+
+Each opponent in Max's path can be knocked down once per move, including
+several opponents in the same frame. The impact deals no damage.
+A roll sweeps the shins, while a jump or shoot dodge pushes the upper body.
+Jolt handles the fall, with brief resistance at the knees and elbows.
+The mod reads the four `ShootDodge*_Getup.kf2` motions through the game's
+file system. Max and his opponents can use them from the first knockdown.
+The choice depends on whether the character landed face down, on his
+back or on either side. Each character keeps his own position, limb
+lengths and weapon. Opponents brace with both hands during the push.
+If a motion is missing or uses another format, a normal shoot dodge can
+supply it for the rest of the session. A two-handed rise from one knee
+is the fallback. A lethal hit continues the ragdoll from the last
+visible pose and its velocity.
+
+The mod uses the skin's `AutoAimTarget` flag to identify opponents. Custom
+skins can set this flag differently. A short impulse carries the opponent
+away from the impact. His standing position can move up to 0.95 m toward
+the landing point on clear, level ground within the same room.
+
+With `GrenadeImpact=1`, a direct hit from Max's hand grenade can knock
+an enemy down before the grenade explodes. A leg hit sweeps the shins.
+Other hits push the upper body in the direction of flight. Each throw
+can knock down the same enemy only once. The game still handles damage
+and detonation. A survivor gets up as usual. This switch only controls
+direct hits before detonation.
+Setting `GrenadeImpact=0` keeps the movement knockdowns enabled.
+
+### Surviving an explosion
+
+All four switches work independently, even with movement knockdowns
+disabled. Enable the reactions you want in the existing section.
+
+```ini
+[Knockdown]
+GrenadeBlastEnemies=1
+GrenadeBlastPlayer=1
+ObjectBlastEnemies=1
+ObjectBlastPlayer=1
+```
+
+The game must report explosion damage. The two damage radii of a hand
+grenade or M79 round produce a single shove. Each uses its own multiplier
+in `[Impulse]`. Level explosions use `All`. Distance and body weight affect
+the shove. If a level script supplies only damage, the character recoils
+backwards with a strength based on damage. A barrel that only ignites
+and deals fire damage causes no knockdown.
+
+Enemies can move up to 1.65 m and get up after about 2 to 3.1 seconds
+of game time. Max tumbles freely under physics. His actions pause while
+he settles and gets up. The camera follows him through the landing.
+Control resumes as soon as he stands. The mod keeps the view on Max
+until the game's camera catches up at his new position. On level ground he
+can move up to 4 m. If he falls off a raised surface, the mod checks
+where his hips landed for a supported spot with room to stand. It can
+use a lower floor in the same room up to 6 m away and 3.2 m below the
+start. If the spot is blocked, it checks within 85 cm of the hips and
+retries before the get-up starts. Without a safe landing he recovers at
+the last safe position. Damage still applies and a lethal hit ends recovery.
 
 ## Troubleshooting
 

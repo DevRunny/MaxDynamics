@@ -7,6 +7,21 @@ extern "C" {
 
 void ragdoll_drop_all(void);
 int ragdoll_has(void* character);
+/* Temporary physics for a living opponent. It does not mark a kill. */
+int ragdoll_knock(void* character, const float direction[3], float speed, int low);
+int ragdoll_blast_knock(void* character, const float center[3], float strength);
+/* Camera target in level coordinates while the body controls the view.
+   On normal recovery the lens can still use the landing mesh briefly. */
+int ragdoll_camera_target(void* player, float target[3]);
+int ragdoll_camera_landed(void* player);
+void ragdoll_camera_done(void);
+int ragdoll_camera_clear(void* player, const float eye[3], float to[3]);
+int ragdoll_landing(void* player, const float controller[3]);
+int ragdoll_downed(void* character);
+void ragdoll_release_down(void);
+/* Observe the player's own recovery before any physics overrides. */
+void ragdoll_rise_animation(void* player, int lower);
+void ragdoll_record_rise(void* top);
 /* Takes over a dead character. Bodies are built at once when the model has a
    known place, otherwise at its next draw. With `follow` the game's own death
    animation plays for that many seconds first, and the bodies take over its

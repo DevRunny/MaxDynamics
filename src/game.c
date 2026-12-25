@@ -26,6 +26,8 @@
 #include "rooms.h"
 #include "park.h"
 #include "ragdoll.h"
+#include "dive.h"
+#include "knockdown.h"
 #include "config.h"
 #include "stats.h"
 #include "version.h"
@@ -46,6 +48,8 @@ enum {
     kSettleRva = 0x002972A0,      /* X_Character: a corpse at rest (1) or alive (0) */
     kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
     kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
+    kCharacterTickRva = 0x00287F20, /* X_Character simulation, one call per actor */
+    kWeaponCheckRva = 0x0028A7DE,   /* later equipment pass tests and consumes +21D */
     kCpuCheckRva = 0x000255D0,    /* in rlmfc.dll: what the processor can do, asked once */
     kJpegRva = 0x000256ED,        /* and where that goes wrong */
     kViewRva = 0x00279E80         /* renderer: collect the rooms in sight */
@@ -84,6 +88,13 @@ static const unsigned char kSettleSig[] = {
 static const unsigned char kPlaySig[] = {
     0x51, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x10, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0xCD, 0x33, 0xFF, 0xE8
 };
+static const unsigned char kCharacterTickSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x2F, 0x74, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kWeaponCheckSig[] = {
+    0x8A, 0x86, 0x1D, 0x02, 0, 0, 0x84, 0xC0, 0x89, 0x75, 0xEC, 0x0F,
+    0x84, 0x40, 0x12, 0, 0, 0xC6, 0x86, 0x1D, 0x02, 0, 0, 0
+};
 static const unsigned char kRefreshSig[] = {
     0x6A, 0xFF, 0x68, 0x42, 0x3A, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
 };
@@ -101,6 +112,10 @@ enum {
     kRoomOff = 0x7E,      /* and its room */
     kIdOff = 0x198,       /* the number projectiles know their shooter by */
     kAnimsOff = 0x3A0,    /* what plays his animations */
+    kSkinOff = 0x718,     /* X_Character's database skin */
+    kSkinRadius = 0x4C,   /* CapsuleRadius */
+    kAutoAimTarget = 0x71,
+    kUpdateEquipment = 0x21D,
     kChoiceStarts = 0x09, /* an animation chosen for him: it is to be started, */
     kChoiceNumber = 0x0A, /* its number, */
     kChoiceSpeaks = 0x1C, /* and its messages, sounds among them, start as well */
@@ -163,6 +178,20 @@ static BoneFn g_bone;
 typedef void (__fastcall *DieFn)(void* character, void* edx);
 static DieFn g_die;
 static AddToFn g_add_to;
+static ThisFn g_remove;
+static int g_dive_enabled;
+typedef void (__fastcall *CharacterTickFn)(void* character, void* edx, void* time);
+static CharacterTickFn g_character_tick;
+static int g_knock_enabled;
+/* Log the input to the dive detector even when no dive is recognized. */
+static struct {
+    DWORD tick;
+    int calls, matches, starts, drawn;
+    int lower, upper, slow;
+    float time4, time10, speed;
+    void* player;
+    void* top;
+} g_dive_trace;
 static ThisFn g_invalidate;
 static ThisFn g_calc_world;
 typedef void (__fastcall *SetPlaceFn)(void* placed, void* edx, void* room, const float* at, const float* axes);
@@ -398,7 +427,11 @@ int game_engine_world(void* node, float m[12]) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
-    if (!rd((const unsigned char*)node + kWorld, m, 48) || !matrix_ok(m))
+    return game_cached_world(node, m);
+}
+
+int game_cached_world(void* node, float m[12]) {
+    if (!node || !rd((const unsigned char*)node + kWorld, m, 48) || !matrix_ok(m))
         return 0;
     rooms_compose(g_draw, m, m);
     return 1;
@@ -496,16 +529,18 @@ int game_is_dead(const void* character) {
     return health_of(character, &hp) && (hp <= 0.0f || marked_dead(character));
 }
 
-int game_skeleton_alive(void* character, const struct GameSkeleton* skel) {
+int game_skeleton_matches(void* character, const struct GameSkeleton* skel) {
     char name[32];
-    if (!game_is_dead(character))
-        return 0;
     if (skeleton_of(character) != (unsigned char*)skel->node[0])
         return 0;
     if (model_of((unsigned char*)skel->node[0]) != (unsigned char*)skel->top)
         return 0;
     node_name(skel->node[skel->part[0]], name, sizeof name);
     return !_stricmp(name, "Pelvis");
+}
+
+int game_skeleton_alive(void* character, const struct GameSkeleton* skel) {
+    return game_is_dead(character) && game_skeleton_matches(character, skel);
 }
 
 int game_placement(const void* top, float out[12]) {
@@ -607,6 +642,9 @@ static int worn(struct Gather* g, const void* object, const float lo[3], const f
     }
     if (size > kCarriedSize)
         return 0;
+    /* A living player's weapon must not enter the corpse equipment cache. */
+    if (g->character == g_player && !game_is_dead(g_player))
+        return 1;
     for (i = 0; i < kCarried; i++)
         if (g_carried[i].object == object)
             break;
@@ -833,6 +871,10 @@ static void rooms_sync(const void* room) {
     if (count > kMaxRooms)
         return;
     if (g_rooms.level) {
+        if (dive_active())
+            game_log("dive stop: level changed");
+        dive_reset();
+        knock_reset();
         ragdoll_drop_all();
         memset(g_place, 0, sizeof g_place);
         memset(g_carried, 0, sizeof g_carried);
@@ -981,7 +1023,7 @@ static int set_place(void* character, void* room, const float at[3], const float
         g_refresh(placed, NULL);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_set_place = NULL;
-        game_log("moving a dead character failed; it is off");
+        game_log("moving a character failed; it is off");
         return 0;
     }
     return 1;
@@ -1232,6 +1274,8 @@ static void remember_placement(const void* top, const float m[12]) {
     memcpy(g_place[oldest].m, m, 48);
 }
 
+static void check_fall_view(void* view);
+
 static void* __fastcall view_detour(void* view, void* edx) {
     unsigned char* room;
     stats_enter(STAT_HOOKS);
@@ -1239,6 +1283,7 @@ static void* __fastcall view_detour(void* view, void* edx) {
     g_view = view;
     rooms_sync(room);
     room_frame(room, g_draw);
+    check_fall_view(view);
     stats_leave();
     return g_view_begin(view, edx);
 }
@@ -1359,8 +1404,21 @@ static void model_added(void* object, void* container) {
     g_scene = container;
     rooms_compose(g_draw, m, m);
     remember_placement(object, m);
+    if (g_knock_enabled) {
+        ragdoll_record_rise(object);
+        knock_draw(object, m);
+    }
     ragdoll_place(object, m);
+    if (object == g_dive_trace.top)
+        ++g_dive_trace.drawn;
+    if (g_dive_enabled)
+        dive_draw(object, m);
     man_drawn(object, m);
+}
+
+static void __fastcall remove_detour(void* object, void* edx) {
+    dive_remove(object);
+    g_remove(object, edx);
 }
 
 static void __fastcall add_to_detour(void* object, void* edx, void* container) {
@@ -1408,7 +1466,18 @@ static void bone_asked(void* character, const char* name, float* out) {
     read_text(name, bone, sizeof bone);
     if (!bone[0] || !rd(out, game, 48) || !character_place(character, place))
         return;
-    if (ragdoll_bone(character, bone, place, m)) {
+    if (g_dive_enabled && character == g_player && dive_attachment(character, bone, place, game)) {
+        wr(out, game, 48);
+    } else if (ragdoll_bone(character, bone, place, m)) {
+        if (g_knock_enabled && config_log() && ragdoll_downed(character) &&
+            (!_stricmp(bone, "Gun") || !_stricmp(bone, "Hand-L") || !_stricmp(bone, "Hand-R"))) {
+            static DWORD tick;
+            DWORD now = GetTickCount();
+            if (now - tick >= 300) {
+                tick = now;
+                game_log("knock mount %p %s relative %.3f %.3f %.3f", character, bone, m[9], m[10], m[11]);
+            }
+        }
         if (shown_dead < 12) {
             shown_dead++;
             game_log("corpse bone %p %s animation %.2f %.2f %.2f ragdoll %.2f %.2f %.2f", character, bone,
@@ -1467,10 +1536,120 @@ int game_aim_ray(float eye[3], float dir[3]) {
     return 1;
 }
 
+/* The camera builds its own transform before the renderer collects
+   rooms. Keep its original framing in camera coordinates and follow
+   the actual drawn body. Never move the player for a camera correction. */
+static struct {
+    void* actor;
+    void* camera;
+    unsigned char* room;
+    float original[3], shifted[3], local[3], focus[3], velocity[3];
+    struct ParkLanding landing;
+    int applied;
+    DWORD log_tick;
+} g_fall_cam;
+
+static void restore_fall_camera(void* camera) {
+    float pos[3];
+    if (!g_fall_cam.applied)
+        return;
+    g_fall_cam.applied = 0;
+    if (camera == g_fall_cam.camera && rd_ptr(camera, kViewRoom) == g_fall_cam.room &&
+        rd((unsigned char*)camera + kCameraMatrix + 36, pos, 12) && !memcmp(pos, g_fall_cam.shifted, 12))
+        wr((unsigned char*)camera + kCameraMatrix + 36, g_fall_cam.original, 12);
+}
+
+static void end_fall_camera(void) {
+    g_fall_cam.actor = NULL;
+    ragdoll_camera_done();
+}
+
+static void follow_fall(void) {
+    float want[3], frame[12], back[12], turn[12], place[12], camera[12], world[12];
+    float inverse[12], pivot[3], native[3], to[3], share, elapsed, aligned;
+    unsigned char* room;
+    int i, falling, same;
+    if (!g_knock_enabled || !config_any_blast(1))
+        return;
+    falling = g_player && ragdoll_camera_target(g_player, want);
+    same = g_fall_cam.actor == g_player && g_fall_cam.camera == g_camera;
+    if (!g_player || !g_camera || (!falling && (!same || !ragdoll_camera_landed(g_player))) ||
+        (!falling && game_is_dead(g_player)) || rd_ptr(rd_ptr(g_camera, kCamPaths), kPathNow) ||
+        !read_place(g_player, &room, place) || !room_frame(room, frame)) {
+        if (g_fall_cam.actor || ragdoll_camera_landed(g_player))
+            end_fall_camera();
+        return;
+    }
+    rooms_point(frame, place + 9, pivot);
+    room = rd_ptr(g_camera, kViewRoom);
+    if (!room_frame(room, frame) || !rooms_invert(frame, back) ||
+        !rd((unsigned char*)g_camera + kCameraMatrix, camera, 48) || !matrix_ok(camera) ||
+        (!falling && (room != g_fall_cam.room || park_far(pivot, g_fall_cam.landing.pivot)))) {
+        end_fall_camera();
+        return;
+    }
+    rooms_compose(frame, camera, world);
+    if (!same) {
+        if (!rooms_invert(world, inverse))
+            return;
+        rooms_point(inverse, pivot, g_fall_cam.local);
+        memcpy(g_fall_cam.focus, pivot, 12);
+        memset(g_fall_cam.velocity, 0, sizeof g_fall_cam.velocity);
+        g_fall_cam.actor = g_player;
+        g_fall_cam.camera = g_camera;
+    }
+    /* Compare the game camera's current framing with the live controller,
+       not with the last point on the animated chest. */
+    rooms_point(world, g_fall_cam.local, native);
+    elapsed = g_fall_cam.landing.elapsed;
+    aligned = g_fall_cam.landing.aligned;
+    share = park_camera_follow(&g_fall_cam.landing, g_fall_cam.focus, g_fall_cam.velocity,
+        pivot, native, falling ? want : NULL, fminf(g_world_dt, 0.05f));
+    if (!falling && config_log() && (elapsed == 0 || (aligned == 0 && g_fall_cam.landing.aligned > 0) || share == 0)) {
+        float x = native[0] - pivot[0], y = native[1] - pivot[1], z = native[2] - pivot[2];
+        game_log("knock camera %s after %.3f s native gap %.3f m",
+            share == 0 ? "released" : g_fall_cam.landing.aligned > 0 ? "aligned" : "waiting",
+            g_fall_cam.landing.elapsed, sqrtf(x * x + y * y + z * z));
+    }
+    if (share <= 0.0f) {
+        end_fall_camera();
+        return;
+    }
+    for (i = 0; i < 3; ++i)
+        to[i] = world[9 + i] + (g_fall_cam.focus[i] - native[i]);
+    if (!ragdoll_camera_clear(g_player, world + 9, to))
+        return;
+    /* The sweep has already checked the full segment from the native
+       eye. Shortening it also eases out a wall-limited correction. */
+    park_blend_eye(world + 9, to, share);
+    rooms_point(back, to, g_fall_cam.shifted);
+    if (room_after(room, camera + 9, g_fall_cam.shifted, turn) != room ||
+        !room_holds(room, g_fall_cam.shifted))
+        return;
+    g_fall_cam.room = room;
+    memcpy(g_fall_cam.original, camera + 9, 12);
+    g_fall_cam.applied = wr((unsigned char*)g_camera + kCameraMatrix + 36, g_fall_cam.shifted, 12);
+}
+
+static void check_fall_view(void* view) {
+    float m[12], at[3], expected[3], frame[12];
+    if (!g_fall_cam.applied || !config_log() || GetTickCount() - g_fall_cam.log_tick < 250 ||
+        !rd((unsigned char*)view + kCameraMatrix, m, 48) || !matrix_ok(m) ||
+        !room_frame(g_fall_cam.room, frame))
+        return;
+    g_fall_cam.log_tick = GetTickCount();
+    rooms_point(g_draw, m + 9, at);
+    rooms_point(frame, g_fall_cam.shifted, expected);
+    game_log("knock view %p camera %p eye %.2f %.2f %.2f target %.2f %.2f %.2f error %.3f %.3f %.3f",
+        view, g_camera, at[0], at[1], at[2], g_fall_cam.focus[0], g_fall_cam.focus[1], g_fall_cam.focus[2],
+        at[0] - expected[0], at[1] - expected[1], at[2] - expected[2]);
+}
+
 static void note_camera(void* camera, void* target) {
     float hp;
     if (!camera || !g_base || rd_ptr(camera, 0) != g_base + kCameraVtableRva)
         return;
+    restore_fall_camera(camera);
     g_camera = camera;
     if (!target)
         return;
@@ -1485,7 +1664,7 @@ static void note_camera(void* camera, void* target) {
 /* The camera gets the frame's X_TimeUpdate. It holds the frame time both with
    and without slow motion (+4, +0x10, the factor at +0xC); the shorter one is
    the time the world lives through. */
-static float world_time(const void* time, float real) {
+static float world_time(const void* time, float real, int* slow) {
     float a, b, speed, game;
     static float shown = 1.0f;
     static DWORD shown_tick;
@@ -1499,6 +1678,12 @@ static float world_time(const void* time, float real) {
         || !(a >= 0.0f && a < 10.0f && b >= 0.0f && b < 10.0f))
         return real;
     game = a < b ? a : b;
+    *slow = game > 0.0f && game < 0.98f * fmaxf(a, b);
+    if (config_log() && config_shoot_dodge()) {
+        g_dive_trace.time4 = a;
+        g_dive_trace.time10 = b;
+        g_dive_trace.speed = speed;
+    }
     /* Never run ahead of the wall clock. */
     if (game > real * 1.5f)
         game = real;
@@ -1513,24 +1698,188 @@ static float world_time(const void* time, float real) {
     return game;
 }
 
+static void trace_dive_frame(float dt, int slow) {
+    DWORD now = GetTickCount();
+    float place[12] = { 0 }, drawn[12] = { 0 };
+    void* top;
+    int positioned, placed;
+    if (g_dive_trace.player == g_player && slow == g_dive_trace.slow &&
+        now - g_dive_trace.tick < (slow || dive_active() ? 200u : 1500u))
+        return;
+    top = g_player ? model_of(skeleton_of(g_player)) : NULL;
+    positioned = g_player && character_place(g_player, place);
+    placed = top && game_placement(top, drawn);
+    game_log("dive watch player %p anims %p top %p calls %d matched %d starts %d draws %d"
+        " slow %d active %d dt %.5f +4 %.5f +10 %.5f factor %.3f"
+        " at %d %.2f %.2f %.2f model %d %.2f %.2f %.2f",
+        g_player, rd_ptr(g_player, kAnimsOff), top, g_dive_trace.calls, g_dive_trace.matches,
+        g_dive_trace.starts, g_dive_trace.drawn, slow, dive_active(), dt,
+        g_dive_trace.time4, g_dive_trace.time10, g_dive_trace.speed,
+        positioned, place[9], place[10], place[11], placed, drawn[9], drawn[10], drawn[11]);
+    g_dive_trace.tick = now;
+    g_dive_trace.player = g_player;
+    g_dive_trace.top = top;
+    g_dive_trace.slow = slow;
+    g_dive_trace.calls = g_dive_trace.matches = g_dive_trace.starts = g_dive_trace.drawn = 0;
+}
+
+/* Move only within the player's current room. Let the engine keep ownership
+   of portals, vertical motion, turning, aiming and all animation messages. */
+static void player_dive(float dt, int slow) {
+    float frame[12], back[12], place[12], at[3], shift[3], to[3], turn[12], hp;
+    unsigned char* here;
+    if (!dive_active())
+        return;
+    if (!g_set_place || !g_refresh || !health_of(g_player, &hp) || hp <= 0.0f
+        || !read_place(g_player, &here, place) || !room_frame(here, frame)) {
+        game_log("dive stop: no live player position or room transform, player %p room %p", g_player, rd_ptr(g_player, kRoomOff));
+        dive_reset();
+        return;
+    }
+    rooms_point(frame, place + 9, at);
+    if (!dive_frame(g_player, at, dt, slow, shift))
+        return;
+    at[0] += shift[0];
+    at[2] += shift[2];
+    if (!rooms_invert(frame, back)) {
+        game_log("dive stop: cannot invert room transform");
+        dive_reset();
+        return;
+    }
+    rooms_point(back, at, to);
+    if (room_after(here, place + 9, to, turn) != here || !room_holds(here, to)) {
+        game_log("dive stop: rebound blocked by room boundary");
+        dive_reset();
+    } else if (!set_place(g_player, here, to, place)) {
+        game_log("dive stop: set_place failed");
+        dive_reset();
+    } else if (config_log()) {
+        static DWORD reported;
+        DWORD now = GetTickCount();
+        if (now - reported > 80) {
+            float actual[12] = { 0 };
+            int ok = character_place(g_player, actual);
+            game_log("dive move %.4f %.4f target %.3f %.3f readback %d %.3f %.3f",
+                shift[0], shift[2], at[0], at[2], ok, actual[9], actual[11]);
+            reported = now;
+        }
+    }
+}
+
+int game_knock_shift(void* actor, const float from[3], const float to[3]) {
+    float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
+    unsigned char* room;
+    if (!g_knock_enabled || !g_set_place || !g_refresh || (actor == g_player && !config_any_blast(1)) ||
+        !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor) ||
+        !read_place(actor, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, back))
+        return 0;
+    rooms_point(frame, place + 9, at);
+    // The model origin is at the feet. Only a verified lower landing
+    // can change height. Keep facing and room and respect script moves.
+    if (fabsf(at[0] - from[0]) > 0.14f || fabsf(at[2] - from[2]) > 0.14f)
+        return 0;
+    at[0] += to[0] - from[0];
+    at[2] += to[2] - from[2];
+    if (to[1] != from[1]) {
+        float drop = from[1] - to[1];
+        if (actor != g_player || !ragdoll_downed(actor) || !(drop > 0.18f && drop <= 3.2f) ||
+            fabsf(at[1] - from[1] - 0.975f) > 0.06f)
+            return 0;
+        at[1] -= drop;
+    }
+    rooms_point(back, at, dest);
+    return room_after(room, place + 9, dest, turn) == room && room_holds(room, dest) &&
+        set_place(actor, room, dest, place);
+}
+
+int game_knock_target(void* actor, float at[3], float* radius) {
+    unsigned char* skin;
+    unsigned char target = 0;
+    float place[12], hp;
+    if (!g_knock_enabled ||
+        !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor))
+        return 0;
+    if (actor == g_player) {
+        if (!config_any_blast(1) || !character_place(actor, place))
+            return 0;
+        memcpy(at, place + 9, 12);
+        *radius = 0.48f;
+        return 1;
+    }
+    skin = rd_ptr(actor, kSkinOff);
+    if (!skin || !rd(skin + kAutoAimTarget, &target, 1) || target != 1 ||
+        !rd(skin + kSkinRadius, radius, 4) || !character_place(actor, place))
+        return 0;
+    memcpy(at, place + 9, 12);
+    return 1;
+}
+
+/* Suspend only the fallen character's actions. Damage, death, the camera
+   clock and weapon mounts remain live. No persistent input flag to clear. */
+static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
+    float radius, at[3];
+    if (g_knock_enabled && ragdoll_downed(actor)) {
+        // The normal tick queues a separate weapon pass. Retain that pass
+        // while actions are suspended. It queries both hand mounts through
+        // bone_asked and clears the flag itself, including on the last frame.
+        unsigned char refresh = 1;
+        if (actor == g_player) {
+            float place[12];
+            if (character_place(actor, place) && ragdoll_landing(actor, place + 9)) {
+                g_character_tick(actor, edx, time);
+                return;
+            }
+        }
+        if (actor == g_player && config_log()) {
+            static DWORD tick;
+            DWORD now = GetTickCount();
+            if (now - tick > 500) {
+                tick = now;
+                game_log("knock player actions paused %p", actor);
+            }
+        }
+        if (wr((unsigned char*)actor + kUpdateEquipment, &refresh, 1))
+            return;
+    }
+    g_character_tick(actor, edx, time);
+    if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
+        knock_candidate(actor, at, radius);
+}
+
 static void after_camera(const void* time) {
     LARGE_INTEGER now;
     float dt = 0.0f;
+    int slow = 0;
     if (g_qpc_freq.QuadPart && QueryPerformanceCounter(&now)) {
         if (g_qpc_prev)
             dt = (float)(now.QuadPart - g_qpc_prev) / (float)g_qpc_freq.QuadPart;
         g_qpc_prev = now.QuadPart;
     }
     /* A long gap is a pause or a load screen, not time the corpses lived through. */
-    if (dt > 0.25f)
+    if (dt > 0.25f) {
+        if (dive_active())
+            game_log("dive stop: long frame %.3f", dt);
+        dive_reset();
+        knock_reset();
+        ragdoll_release_down();
         dt = 0.0f;
+    }
     if (dt > 0.0f)
-        dt = world_time(time, dt);
+        dt = world_time(time, dt, &slow);
     g_world_dt = dt;
     stats_enter(STAT_HOOKS);
     release_revived();
+    if (config_log() && config_shoot_dodge())
+        trace_dive_frame(dt, slow);
+    if (g_dive_enabled)
+        player_dive(dt, slow);
+    if (g_knock_enabled) {
+        float m[12];
+        knock_frame(g_player, g_player && character_place(g_player, m) ? m + 9 : NULL, dt);
+    }
     policy_frame(dt);
     ragdoll_advance(dt);
+    follow_fall();
     stats_leave();
 }
 
@@ -1568,6 +1917,24 @@ static int starts(const void* choice, int* number) {
     return 1;
 }
 
+static void trace_dive_play(void* anims, const void* lower, const void* upper, int any, int a, int b) {
+    int lo = -1, hi = -1;
+    g_dive_trace.calls++;
+    if (!anims || !g_player || anims != rd_ptr(g_player, kAnimsOff))
+        return;
+    ++g_dive_trace.matches;
+    g_dive_trace.starts += any;
+    if (lower)
+        rd((const unsigned char*)lower + kChoiceNumber, &lo, 4);
+    if (upper)
+        rd((const unsigned char*)upper + kChoiceNumber, &hi, 4);
+    if (lo != g_dive_trace.lower || hi != g_dive_trace.upper || (any && g_dive_trace.starts <= 8)) {
+        game_log("dive anim selected %d/%d started %d/%d active %d", lo, hi, a, b, dive_active());
+        g_dive_trace.lower = lo;
+        g_dive_trace.upper = hi;
+    }
+}
+
 /* The scream of a dying man belongs to the first frame of his death animation.
    He dies once, so once that has begun nothing more is started for him: neither
    the same animation again nor another one. */
@@ -1577,6 +1944,23 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
     stats_enter(STAT_HOOKS);
     any = starts(lower, &a);
     any |= starts(upper, &b);
+    if (config_log() && config_shoot_dodge())
+        trace_dive_play(anims, lower, upper, any, a, b);
+    if ((g_dive_enabled || g_knock_enabled) && any && g_player && anims && rd_ptr(g_player, kAnimsOff) == anims) {
+        /* A jump can finish under the physics pose. The selector sends
+           its return to idle only once. Let g_play consume it, or the
+           falling animation sticks until the next movement command. */
+        if (!(g_knock_enabled && ragdoll_downed(g_player))) {
+            if (g_dive_enabled)
+                dive_animation(g_player, a, b);
+            if (g_knock_enabled) {
+                ragdoll_rise_animation(g_player, a);
+                knock_animation(g_player, a);
+            }
+        } else if (config_log()) {
+            game_log("knock player underlying animation %d/%d", a, b);
+        }
+    }
     for (i = 0; i < kBodies; i++) {
         struct Body* body = &g_body[i];
         if (!body->character || rd_ptr(body->character, kAnimsOff) != anims)
@@ -1598,6 +1982,12 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
 /* Every death goes through here: shot, blown up, fallen, killed by a script. */
 static void __fastcall die_detour(void* character, void* edx) {
     stats_enter(STAT_HOOKS);
+    if (character == g_player) {
+        if (dive_active())
+            game_log("dive stop: player died");
+        dive_reset();
+        knock_reset();
+    }
     if (!marked_dead(character)) {
         if (g_settle && still_dead(character)) {
             game_log("rag %p would die again, still the same corpse", character);
@@ -1739,6 +2129,24 @@ static int shot_place(const void* projectile, float out[3]) {
     return 1;
 }
 
+int game_blast_center(const void* source, float at[3]) {
+    char kind[80];
+    float m[12];
+    if (!source || source == g_player)
+        return 0;
+    class_name(source, kind, sizeof kind);
+    game_log("knock object blast source %p %s", source, kind);
+    /* A character credited with the explosion is not its origin. */
+    if (!kind[0] || strstr(kind, "Character") || skeleton_of(source))
+        return 0;
+    if (strstr(kind, "Projectile"))
+        return shot_place(source, at);
+    if (!character_place(source, m))
+        return 0;
+    memcpy(at, m + 9, 12);
+    return 1;
+}
+
 /* Every projectile is moved here once a frame: the path it takes is what a
    lying corpse is tested against, so it reacts when the bullet gets there. */
 /* The engine flies blood drops, shell casings, clips, debris and dropped guns
@@ -1867,6 +2275,28 @@ static void install_hooks(void) {
         die, camera, explosion, bullet, flight, bone, g_set_place && g_refresh);
     played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
     game_log("hooks settle %d play %d", settled, played);
+    if (config_knockdown() || config_any_blast(0) || config_any_blast(1)) {
+        g_knock_enabled = played && view && camera && add && die && bone && g_mesh && g_mesh_count &&
+            find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig) &&
+            install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
+                (void*)character_tick_detour, (void**)&g_character_tick);
+        game_log("knockdown %s", g_knock_enabled ? "on" : "off (missing hooks)");
+        game_log("grenade impact %s", g_knock_enabled && bullet && flight && config_grenade_impact() ? "on" : "off");
+        game_log("grenade blast enemies %d player %d", g_knock_enabled && bullet && flight && explosion &&
+            config_grenade_blast(0), g_knock_enabled && bullet && flight && explosion && config_grenade_blast(1));
+        game_log("object blast enemies %d player %d", g_knock_enabled && bullet && config_object_blast(0),
+            g_knock_enabled && bullet && config_object_blast(1));
+    }
+    if (config_shoot_dodge()) {
+        g_dive_enabled = played && view && camera && add && die && bone && g_set_place && g_refresh && g_mesh && g_mesh_count
+            && install_hook((void*)GetProcAddress(e2, "?remove@P_BaseObject@@UAEXXZ"),
+                (void*)remove_detour, (void**)&g_remove);
+        game_log("shoot dodge collisions %s | play %d view %d camera %d add %d die %d place %d refresh %d"
+            " mesh %d count %d remove %d bone %d", g_dive_enabled ? "on" : "off (missing hooks)",
+            played, view, camera, add, die, !!g_set_place, !!g_refresh, !!g_mesh, !!g_mesh_count, !!g_remove, bone);
+        game_log("shoot dodge active ragdoll %s", g_dive_enabled && config_active_ragdoll() ? "on" : "off");
+    } else
+        game_log("shoot dodge collisions off (INI)");
 }
 
 /* When the game starts, rlmfc.dll asks the processor what it can do and keeps

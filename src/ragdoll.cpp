@@ -17,11 +17,13 @@
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
@@ -35,6 +37,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -45,7 +48,9 @@ extern "C" {
 #include "ragdoll.h"
 }
 #include "config.h"
+#include "active.h"
 #include "stats.h"
+#include "rise_file.h"
 
 using namespace JPH;
 
@@ -107,14 +112,6 @@ constexpr float kSameFloor = 0.3f;           /* a height this near the last floo
 constexpr float kLevelWith = 0.02f;
 constexpr float kGravity = 9.81f;
 constexpr float kFlySpeed = 10.0f;           /* most that is taken over from an animation */
-
-enum Part {
-    kPelvis, kTorso, kHead,
-    kUpArmR, kLoArmR, kHandR,
-    kUpArmL, kLoArmL, kHandL,
-    kUpLegR, kLoLegR, kFootR,
-    kUpLegL, kLoLegL, kFootL
-};
 
 const float kRadius[RAGDOLL_PARTS] = {
     0.11f, 0.13f, 0.10f,
@@ -328,6 +325,50 @@ float top_speed(int part) {
     }
 }
 
+// A get-up uses model-space hips and rotations relative to each named
+// parent part. Never borrow the player's limb lengths, gun or scene nodes.
+struct RiseFrame {
+    float time;
+    Vec3 hips;
+    Quat turn[RAGDOLL_PARTS];
+};
+struct RiseClip {
+    RiseFrame frame[120];
+    int count = 0, id = 0;
+    Vec3 face, across, shoulder[2];
+    float brace, quality;
+    float duration() const { return frame[count - 1].time; }
+    float playback() const { return Clamp(duration(), 0.62f, 1.4f); }
+    float finish() const { return frame[count - 1].hips.GetY() < 0.68f ? 0.29f : 0.22f; }
+};
+RiseClip g_rises[4]; // immutable once filled, shared by simultaneous falls
+struct RiseCapture {
+    void* player = nullptr;
+    GameSkeleton skel;
+    float age;
+    RiseClip clip;
+} g_capture;
+
+struct Rise {
+    const RiseClip* clip = nullptr;
+    float yaw = 0;
+    Quat kneel[RAGDOLL_PARTS], push[RAGDOLL_PARTS]; // joint-local turns from the saved animation
+    Quat start[RAGDOLL_PARTS];    // last simulated pose before the rise
+    Quat prop[RAGDOLL_PARTS], tuck[RAGDOLL_PARTS]; // only when landing face up
+    Quat before[RAGDOLL_PARTS], after[RAGDOLL_PARTS]; // local to constraint frame
+    Vec3 arc[RAGDOLL_PARTS][6];   // swing Y/Z and twist at each pose
+    Vec3 hips, from, feet, pelvis, initialFeet, focus;
+    Vec3 seated, tucked, plant, ahead;
+    int support = -1;
+    bool onBack = false, propped = false, upright = false;
+    float knee_y, palm_y;
+    float over = 0;
+    int worst = 0;
+    bool ready = false, checked = false, landed = false;
+    bool player = false, blast = false, airborne = false;
+    float delay = 0, quiet = 0, nextLanding = 0, shownAt = -1;
+};
+
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
@@ -388,7 +429,20 @@ struct Doll {
     bool checked = false;          /* engine agrees with our matrix math */
     bool built = false;
     bool live = false;
+    bool down = false;             /* living, temporarily under physics control */
+    Rise rise;
 };
+
+constexpr float kBraceTime = 0.35f;
+constexpr float kRiseAt = 0.75f;
+constexpr float kRiseTime = 1.55f;
+constexpr float kBackExtra = 0.64f;
+
+float rise_length(const Rise& r) {
+    if (r.clip)
+        return r.clip->playback() + 0.22f + r.clip->finish();
+    return kRiseTime + (r.onBack ? kBackExtra : 0);
+}
 
 PhysicsSystem* g_world;
 TempAllocatorImpl* g_temp;
@@ -398,6 +452,10 @@ ObjectVsBroadPhaseLayerFilter g_vs_broad;
 Pairs g_vs_layer;
 OwnGround g_own_ground;
 Doll g_doll[kMaxDolls];
+// Only the static level mesh survives the return of player control.
+// The recovered skeleton and all of its dynamic bodies are released.
+BodyID g_cameraLevel;
+void* g_cameraOwner = nullptr;
 uint32 g_group = 1;
 unsigned g_born;
 float g_ahead;    /* seconds the physics is ahead of the frame on screen */
@@ -506,9 +564,33 @@ const char* why_gone(const Doll& d) {
     return game_is_dead(d.character) ? "its skeleton was replaced" : "alive again";
 }
 
+bool valid_owner(const Doll& d) {
+    if (d.down)
+        return !game_is_dead(d.character) && game_skeleton_matches(d.character, &d.skel);
+    return game_skeleton_alive(d.character, &d.skel) != 0;
+}
+
+void resume_animation(Doll& d) {
+    GameSkeleton now;
+    if (!d.drawn || !valid_owner(d) || !game_skeleton(d.character, &now) ||
+        now.count != d.skel.count || memcmp(now.node, d.skel.node, now.count * sizeof(void*)))
+        return;
+    for (int n = 0; n < now.count; ++n) {
+        float m[12];
+        store(d.frozen[n], m);
+        game_write_local(now.node[n], m);
+    }
+    game_invalidate(now.top);
+    game_log("knock released %p t %.3f excess %.1f deg at %s", d.character, d.age,
+        d.rise.over, d.rise.worst ? kBoneName[d.rise.worst] : "-");
+}
+
 void destroy(Doll& d) {
     if (!d.live)
         return;
+    if (d.down)
+        resume_animation(d);
+    d.down = false;
     if (d.ragdoll != nullptr) {
         d.ragdoll->RemoveFromPhysicsSystem();
         d.ragdoll = nullptr;
@@ -809,6 +891,805 @@ void pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* world,
         game_invalidate(d.skel.top);
 }
 
+float floor_below(const Doll& d, Vec3Arg at, float depth);
+Quat rise_turn(const Doll& d, int i, float fold, float push, float extend, float side = 0, float tuck = 0);
+
+Vec3 joint_angles(const Joint& j, QuatArg rotation, bool limit) {
+    float y, z, twist;
+    split(rotation, y, z, twist);
+    if (limit) {
+        float scale = max(1.0f, cone_share(y, z, j.swing, j.side));
+        y /= scale;
+        z /= scale;
+        twist = Clamp(twist, -j.twist, j.twist);
+    }
+    return Vec3(y, z, twist);
+}
+
+// The pole chooses which side of the line to the support point the
+// elbow or knee bends toward. Respect the hinge stop at short reaches.
+void two_link(float a, float b, float bend, Vec3 span, Vec3Arg pole, Vec3& upper, Vec3& lower) {
+    a = max(a, 0.01f);
+    b = max(b, 0.01f);
+    float shortest = Sqrt(max(0.000001f, a * a + b * b + 2 * a * b * Cos(bend - DegreesToRadians(2.0f))));
+    if (span.LengthSq() < shortest * shortest) {
+        // A low shoulder on a side landing leaves too little room to
+        // fold the arm. Slide the support out along the ground plane.
+        float y = span.GetY();
+        span.SetY(0);
+        span = span.NormalizedOr(Vec3::sAxisZ()) * Sqrt(max(0.0f, shortest * shortest - y * y));
+        span.SetY(y);
+    }
+    float reach = Clamp(span.Length(), shortest, a + b - 0.001f);
+    Vec3 line = span.NormalizedOr(-Vec3::sAxisY());
+    Vec3 side = (pole - line * pole.Dot(line)).NormalizedOr(line.GetNormalizedPerpendicular());
+    float x = (a * a + reach * reach - b * b) / (2 * reach);
+    Vec3 elbow = line * x + side * Sqrt(max(0.0f, a * a - x * x));
+    upper = elbow.NormalizedOr(line);
+    lower = (line * reach - elbow).NormalizedOr(line);
+}
+
+bool append_rise(RiseClip& clip, const Mat44* model, const int* nodes, float time) {
+    auto at = [&](int part) { return model[nodes[part]].GetTranslation(); };
+    RiseFrame& f = clip.frame[clip.count];
+    f.time = time;
+    f.hips = at(kPelvis);
+    if (!(f.hips.LengthSq() < 4) || (clip.count && (f.hips - clip.frame[clip.count - 1].hips).LengthSq() > 0.25f)) {
+        return false;
+    }
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        Quat parent = i ? rotation_of(model[nodes[kBoneParent[i]]]) : Quat::sIdentity();
+        f.turn[i] = nodes[i] < 0 ? Quat::sIdentity() :
+            (parent.Conjugated() * rotation_of(model[nodes[i]])).Normalized();
+    }
+    Vec3 right = at(kUpArmR), left = at(kUpArmL);
+    if (!clip.count) {
+        clip.across = (right - left).NormalizedOr(Vec3::sAxisX());
+        clip.face = clip.across.Cross(at(kHead) - at(kTorso)).NormalizedOr(Vec3::sAxisZ());
+    }
+    // Prefer a moment with level shoulders and enough reach for both arms.
+    float height = max(left.GetY(), right.GetY());
+    float quality = std::abs(height - 0.47f) + 0.35f * std::abs(left.GetY() - right.GetY())
+        + 2.0f * max(0.0f, height - 0.56f);
+    if (f.time >= 0.06f && quality < clip.quality) {
+        clip.quality = quality;
+        clip.brace = f.time;
+        clip.shoulder[0] = right;
+        clip.shoulder[1] = left;
+    }
+    ++clip.count;
+    return true;
+}
+
+// Read the installed motion in skeleton order. Helper nodes (notably
+// Neck) contribute to the rotation of the next named physical part.
+bool read_getup(const unsigned char* bytes, unsigned size, int slot) {
+    rise_file::Track tracks[64];
+    int parents[64], parts[RAGDOLL_PARTS];
+    for (int& part : parts)
+        part = -1;
+    int count = 0;
+    while (size) {
+        if (count == (int)std::size(tracks))
+            return false;
+        rise_file::Track& track = tracks[count];
+        if (!track.parse(bytes, size))
+            return false;
+        parents[count] = -1;
+        if (track.parent[0]) {
+            for (int p = 0; p < count; ++p)
+                if (!_stricmp(track.parent, tracks[p].name))
+                    parents[count] = p;
+            if (parents[count] < 0)
+                return false;
+        }
+        for (int i = 0; i < RAGDOLL_PARTS; ++i)
+            if (!_stricmp(track.name, kBoneName[i]))
+                parts[i] = count;
+        ++count;
+    }
+    for (int part : parts)
+        if (part < 0)
+            return false;
+    const rise_file::Track& root = tracks[parts[kPelvis]];
+    if (root.frames < 5 || root.frames > root.fps * 2)
+        return false;
+    RiseClip clip;
+    clip.id = 34 + slot;
+    clip.quality = FLT_MAX;
+    unsigned current[64] = {};
+    Mat44 model[64];
+    for (unsigned frame = 0; frame < root.frames; ++frame) {
+        for (int n = 0; n < count; ++n) {
+            const rise_file::Track& t = tracks[n];
+            if (t.fps != root.fps)
+                return false;
+            unsigned& k = current[n];
+            while (k + 1 < t.keys && t.index(k + 1) <= frame)
+                ++k;
+            float m[12];
+            t.matrix(k, m);
+            Mat44 local = load(m);
+            if (frame > t.index(k) && k + 1 < t.keys) {
+                t.matrix(k + 1, m);
+                Mat44 next = load(m);
+                float blend = float(frame - t.index(k)) / float(t.index(k + 1) - t.index(k));
+                local = Mat44::sRotationTranslation(rotation_of(local).SLERP(rotation_of(next), blend).Normalized(),
+                    local.GetTranslation() + (next.GetTranslation() - local.GetTranslation()) * blend);
+            }
+            if (!(local.GetTranslation().LengthSq() < 9 && local.GetDeterminant3x3() > 0.1f &&
+                local.GetDeterminant3x3() < 4))
+                return false;
+            model[n] = parents[n] < 0 ? local : model[parents[n]] * local;
+        }
+        if (!append_rise(clip, model, parts, float(frame) / root.fps))
+            return false;
+    }
+    float low = clip.frame[0].hips.GetY(), high = clip.frame[clip.count - 1].hips.GetY();
+    if (!(high > 0.44f && high - low > 0.25f))
+        return false;
+    g_rises[slot] = clip;
+    game_log("knock getup KF2 %d ready frames %d span %.3f hips %.3f..%.3f face %.2f side %.2f brace %.3f",
+        clip.id, clip.count, clip.duration(), low, high, clip.face.GetY(), clip.across.GetY(), clip.brace);
+    return true;
+}
+
+void load_getups() {
+    static bool tried;
+    if (tried)
+        return;
+    HMODULE library = GetModuleHandleW(L"rlmfc.dll");
+    if (!library)
+        return;
+    tried = true;
+    for (int slot = 0; slot < 4; ++slot)
+        if (!g_rises[slot].count && !rise_file::read(library, slot, read_getup))
+            game_log("knock getup KF2 %d unavailable, observing player", slot + 34);
+}
+
+void prepare_rise(Doll& d, Mat44Arg top, const Mat44* fallen) {
+    load_getups();
+    Rise& r = d.rise;
+    Mat44 world[RAG_MAX_NODES];
+    frozen_world(d, top, world);
+    auto at = [&](int i) { return world[d.skel.part[i]].GetTranslation(); };
+    auto rot = [&](int i) { return rotation_of(world[d.skel.part[i]]); };
+    auto length = [&](int i, float fallback) {
+        return d.skel.part[i + 1] < 0 ? fallback : (at(i + 1) - at(i)).Length();
+    };
+    auto ground = [&](Vec3 pos) {
+        pos.SetY(d.floor_y + 0.26f);
+        float below = floor_below(d, pos, 0.52f);
+        return below >= 0 ? pos.GetY() - below : d.floor_y;
+    };
+    Vec3 up = Vec3::sAxisY();
+    Vec3 right = at(kUpLegR) - at(kUpLegL);
+    right.SetY(0);
+    right = right.NormalizedOr(Vec3::sAxisX());
+    Vec3 ahead = right.Cross(up);
+    // The part of the boot that bears weight. A running pose may end
+    // with the heel raised, so prefer the ball of the foot.
+    r.support = d.skel.toe[1] >= 0 ? d.skel.toe[1] : d.skel.part[kFootL];
+    if (r.support >= 0)
+        r.plant = world[r.support].GetTranslation();
+    r.ahead = ahead;
+    auto down = [&](int i) { return fallen[d.skel.part[i]].GetTranslation(); };
+    Vec3 fallenSpine = (down(kHead) - down(kTorso)).NormalizedOr(up);
+    Vec3 shoulders = down(kUpArmR) - down(kUpArmL);
+    Vec3 face = shoulders.Cross(fallenSpine).NormalizedOr(ahead);
+    float faceUp = face.GetY();
+    // Let gravity decide which landing to use. Heading is independent
+    // of the camera and of the direction of the original hit.
+    Vec3 lateral = shoulders.NormalizedOr(right);
+    float best = -0.10f;
+    for (const RiseClip& clip : g_rises) {
+        if (!clip.count)
+            continue;
+        float score = faceUp * clip.face.GetY() + lateral.GetY() * clip.across.GetY();
+        if (score <= best)
+            continue;
+        best = score;
+        r.clip = &clip;
+    }
+    if (r.clip) {
+        Quat heading = rotation_of(top);
+        Vec3 a = heading * r.clip->across, f = heading * r.clip->face;
+        float sine = (a.Cross(lateral) + f.Cross(face)).GetY();
+        float cosine = a.Cross(up).Dot(lateral.Cross(up)) + f.Cross(up).Dot(face.Cross(up));
+        r.yaw = ATan2(sine, cosine);
+        for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+            int n = d.skel.part[i];
+            if (n < 0)
+                continue;
+            Mat44 local = fallen[d.skel.parent[n]].Inversed() * fallen[n];
+            r.start[i] = rotation_of(local) * rotation_of(d.frozen[n]).Conjugated();
+            if (i == kPelvis)
+                r.from = local.GetTranslation();
+        }
+        r.ready = true;
+        game_log("knock rise %p %s native %d score %.2f facing %.2f yaw %.1f", d.character,
+            r.player ? "player" : "enemy", r.clip->id, best, faceUp, RadiansToDegrees(r.yaw));
+        return;
+    }
+    // No suitable dive yet. Build a two-handed push using this
+    // actor's reach and the floor under each support point.
+    r.onBack = faceUp > 0.38f && fallenSpine.GetY() < 0.68f;
+    game_log("knock rise %p %s facing %.2f spine %.2f", d.character,
+        r.onBack ? "back" : "direct", faceUp, fallenSpine.GetY());
+    // Keep the side roll close to the axis along which he came to rest.
+    Vec3 along = -fallenSpine;
+    along.SetY(0);
+    along = (ahead + along * 0.8f).NormalizedOr(ahead);
+    Vec3 across = up.Cross(along).NormalizedOr(right);
+    r.seated = down(kPelvis);
+    r.seated -= across * 0.07f;
+    r.seated.SetY(ground(r.seated) + 0.185f);
+    Vec3 hips = (at(kUpLegR) + at(kUpLegL)) * 0.5f;
+    Quat pelvis = Quat::sRotation(right, DegreesToRadians(39.0f)) *
+        Quat::sFromTo((at(kTorso) - hips).NormalizedOr(up), up);
+    Vec3 knee = at(kPelvis) + pelvis * (at(kUpLegR) - at(kPelvis))
+        - (up * 0.758f + ahead * 0.652f).Normalized() * length(kUpLegR, 0.41f);
+    r.knee_y = ground(knee) + kRadius[kLoLegR];
+    r.hips = at(kPelvis) + up * (r.knee_y - knee.GetY());
+    r.tucked = r.seated + (r.hips - r.seated) * 0.60f;
+    r.tucked.SetY(ground(r.tucked) + 0.315f);
+    knee.SetY(r.knee_y);
+    auto carried = [&](int i) { return r.hips + pelvis * (at(i) - at(kPelvis)); };
+    Vec3 chest = carried(kTorso);
+    Vec3 spine = (at(kHead) - at(kTorso)).NormalizedOr(up);
+    Quat oldChest = rotation_of(frame_of(at(kUpArmR) - at(kUpArmL), spine));
+    Vec3 arm = at(kUpArmL) - at(kTorso);
+    float reach = length(kUpArmL, 0.30f) + length(kLoArmL, 0.28f);
+    Vec3 otherArm = at(kUpArmR) - at(kTorso);
+    float otherReach = length(kUpArmR, 0.30f) + length(kLoArmR, 0.28f);
+    Vec3 palm = chest + ahead * (arm.Length() * 0.75f) - right * 0.32f;
+    Vec3 grip = chest + ahead * (otherArm.Length() * 0.75f) + right * 0.32f;
+    grip.SetY(ground(grip) + 0.065f);
+    r.palm_y = ground(palm) + kRadius[kHandL];
+    palm.SetY(r.palm_y);
+    Vec3 ankle = carried(kUpLegL) + ahead * 0.38f - right * 0.055f;
+    ankle.SetY(ground(ankle) + 0.11f);
+
+    for (int stage = 0; stage < (r.onBack ? 4 : 2); ++stage) {
+        bool push = stage == 1;
+        // World-space changes of orientation. Preserve each bone's scale.
+        Quat delta[RAGDOLL_PARTS];
+        auto aim = [&](int root, Vec3Arg upper, Vec3Arg lower, Vec3Arg axis) {
+            const Joint& j = d.joint[root + 1];
+            Vec3 normal = upper.Cross(lower).NormalizedOr(axis);
+            Quat q = basis(upper, normal) * basis(j.upper, j.axis).Conjugated();
+            delta[root] = (q * rot(root).Conjugated()).Normalized();
+            Vec3 from = delta[root] * (rot(root + 1) * j.lower);
+            delta[root + 1] = Quat::sFromTo(from, lower) * delta[root];
+        };
+        auto plant = [&](int root, Vec3Arg from, Vec3Arg to, Vec3Arg pole) {
+            Vec3 upper, lower;
+            two_link(length(root, 0.30f), length(root + 1, root == kUpLegL ? 0.41f : 0.28f),
+                d.joint[root + 1].swing, to - from, pole, upper, lower);
+            aim(root, upper, lower, right);
+        };
+        if (stage < 2) {
+            // Limit the initial reach. Once the foot bears weight, the
+            // chest comes upright independently of the supporting hand.
+            Quat base = rotation_of(frame_of(right, up)) * oldChest.Conjugated();
+            Quat bow = Quat::sRotation(right, DegreesToRadians(16.0f)) * base;
+            if (!push) {
+                Quat roll = Quat::sRotation(ahead, DegreesToRadians(2.0f));
+                auto gap = [&](float pitch) {
+                    bow = roll * Quat::sRotation(right, DegreesToRadians(pitch)) * base;
+                    return max((chest + bow * arm - palm).Length() - reach,
+                        (chest + bow * otherArm - grip).Length() - otherReach);
+                };
+                // Taller torsos may need a little more reach just during
+                // contact. Keep the same upright pose on release.
+                float lo = 32, hi = 63 + Clamp((gap(63) - 0.045f) * 112.0f, 0.0f, 14.0f);
+                for (int pass = 0; pass < 9; ++pass) {
+                    float pitch = (lo + hi) * 0.5f;
+                    if (gap(pitch) > -0.009f)
+                        lo = pitch;
+                    else
+                        hi = pitch;
+                }
+            }
+            delta[kPelvis] = pelvis;
+            delta[kTorso] = bow;
+            delta[kHead] = Quat::sRotation(right, DegreesToRadians(push ? -11.0f : -30.0f)) * bow;
+            aim(kUpLegR, (knee - carried(kUpLegR)).NormalizedOr(-up), (-ahead + up * 0.30f).Normalized(), right);
+            plant(kUpLegL, carried(kUpLegL), ankle, ahead);
+            if (push)
+                aim(kUpArmL, (-up - right * 0.47f + ahead * 0.18f).Normalized(),
+                    (ahead - up * 0.42f + right * 0.22f).Normalized(), -right);
+            else
+                plant(kUpArmL, chest + bow * arm, palm, -ahead - right * 0.52f);
+            if (push)
+                aim(kUpArmR, (-up + right * 0.29f - ahead * 0.25f).Normalized(),
+                    (ahead + up * 0.42f - right * 0.18f).Normalized(), -right);
+            else
+                plant(kUpArmR, chest + bow * otherArm, grip, -ahead + right * 0.52f);
+            delta[kHandR] = delta[kLoArmR];
+            delta[kHandL] = delta[kLoArmL];
+            if (!push && d.skel.part[kHandR] >= 0) {
+                Vec3 barrel = (ahead + right * 0.20f + up * 0.08f).Normalized();
+                Vec3 resting = delta[kLoArmR] * (rot(kHandR) * Vec3::sAxisZ());
+                delta[kHandR] = Quat::sFromTo(resting, barrel) * delta[kLoArmR];
+            }
+            if (!push && d.skel.part[kHandL] >= 0) {
+                Vec3 fingers = (ahead - right * 0.22f - up * 0.26f).Normalized();
+                Vec3 resting = delta[kLoArmL] * (rot(kHandL) * Vec3::sAxisZ());
+                delta[kHandL] = Quat::sFromTo(resting, fingers) * delta[kLoArmL];
+            }
+            for (int foot : {kFootR, kFootL}) {
+                if (d.skel.part[foot] < 0)
+                    continue;
+                Vec3 toe = foot == kFootR ? (-ahead * 0.58f - up).Normalized() : (ahead - up * 0.35f).Normalized();
+                Vec3 axis = rot(foot) * Vec3(0, -0.857f, 0.515f).Normalized();
+                delta[foot] = Quat::sFromTo(delta[foot - 1] * axis, toe) * delta[foot - 1];
+            }
+        } else {
+            bool seated = stage == 2;
+            Vec3 f = seated ? along : ahead;
+            Vec3 side = seated ? across : right;
+            Quat base = rotation_of(frame_of(side, up));
+            auto tilt = [&](float back, float left) {
+                return Quat::sRotation(f, DegreesToRadians(left)) *
+                    Quat::sRotation(side, DegreesToRadians(back)) * base;
+            };
+            Quat oldHips = rotation_of(frame_of(at(kUpLegR) - at(kUpLegL),
+                (at(kTorso) - hips).NormalizedOr(up)));
+            delta[kPelvis] = (seated ? tilt(-53, 18) : tilt(3, 21)) * oldHips.Conjugated();
+            delta[kTorso] = (seated ? tilt(-34, 36) : tilt(46, 31)) * oldChest.Conjugated();
+            delta[kHead] = Quat::sRotation(side, DegreesToRadians(seated ? 30.0f : -10.0f)) * delta[kTorso];
+            if (seated) {
+                // Roll onto the left forearm. Keep both heels in front
+                // until the chest has separated from the floor.
+                aim(kUpArmL, (-up - side * 0.18f - f * 0.12f).Normalized(),
+                    (f - up * 0.09f).Normalized(), -side);
+                aim(kUpLegR, (f + up * 0.40f + side * 0.32f).Normalized(),
+                    (f - up * 0.68f + side * 0.15f).Normalized(), side);
+                aim(kUpLegL, (f + up * 1.05f - side * 0.15f).Normalized(),
+                    (f - up * 1.08f).Normalized(), side);
+            } else {
+                // Bring the right heel around the outside of the hip
+                // while the left foot and palm take the weight.
+                Vec3 hipL = r.tucked + delta[kPelvis] * (at(kUpLegL) - at(kPelvis));
+                Vec3 shoulder = r.tucked + delta[kPelvis] * (at(kTorso) - at(kPelvis)) + delta[kTorso] * arm;
+                plant(kUpArmL, shoulder, palm, -f - side * 0.6f);
+                plant(kUpLegL, hipL, ankle, f);
+                aim(kUpLegR, (f + side * 0.66f + up * 0.12f).Normalized(),
+                    (-f - up * 0.68f + side * 0.10f).Normalized(), side);
+            }
+            aim(kUpArmR, (-up + side * 0.46f + f * 0.10f).Normalized(),
+                (f + up * 0.58f - side * 0.32f).Normalized(), -side);
+            delta[kHandR] = delta[kLoArmR];
+            delta[kHandL] = delta[kLoArmL];
+            delta[kFootR] = delta[kLoLegR];
+            delta[kFootL] = delta[kLoLegL];
+        }
+        Quat* local = stage == 2 ? r.prop : stage == 3 ? r.tuck : push ? r.push : r.kneel;
+        for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+            int n = d.skel.part[i];
+            if (n < 0)
+                continue;
+            Quat parent = rotation_of(world[d.skel.parent[n]]);
+            Quat above = i == kPelvis ? Quat::sIdentity() : delta[kBoneParent[i]];
+            local[i] = (parent.Conjugated() * above.Conjugated() * delta[i] * parent).Normalized();
+            if (stage != 0)
+                continue;
+            Mat44 physical = fallen[d.skel.parent[n]].Inversed() * fallen[n];
+            r.start[i] = rotation_of(physical) * rotation_of(d.frozen[n]).Conjugated();
+            const Joint& j = d.joint[i];
+            if (i == kPelvis)
+                r.from = physical.GetTranslation();
+            else if (!j.hinge) {
+                r.before[i] = (rot(j.parent) * j.frame1).Conjugated() * parent;
+                r.after[i] = parent.Conjugated() * rot(i) * j.frame2;
+            }
+        }
+    }
+    for (int i = 1; i < RAGDOLL_PARTS; ++i) {
+        const Joint& j = d.joint[i];
+        if (!d.constraint[i] || j.hinge)
+            continue;
+        const Quat poses[] = {r.start[i], r.kneel[i], r.push[i], Quat::sIdentity()};
+        for (int p = 0; p < 4; ++p)
+            r.arc[i][p] = joint_angles(j, r.before[i] * poses[p] * r.after[i], p == 1 || p == 2);
+        if (r.onBack) {
+            r.arc[i][4] = joint_angles(j, r.before[i] * r.prop[i] * r.after[i], true);
+            r.arc[i][5] = joint_angles(j, r.before[i] * r.tuck[i] * r.after[i], true);
+        }
+    }
+    // The hip cone can shorten the reach of the planted leg. Re-solve
+    // the knee against the floor using the constrained thigh, keeping
+    // the heel clear without raising the hand and opposite knee.
+    if (d.constraint[kFootL]) {
+        const Joint& j = d.joint[kLoLegL];
+        Quat hip = pelvis * rot(kPelvis);
+        Quat thigh = hip * rise_turn(d, kUpLegL, 1, 0, 0) * rot(kPelvis).Conjugated() * rot(kUpLegL);
+        Quat shin = thigh * r.kneel[kLoLegL] * rot(kUpLegL).Conjugated() * rot(kLoLegL);
+        Vec3 pivot = carried(kUpLegL) + (thigh * j.upper) * length(kUpLegL, 0.4f);
+        Vec3 axis = thigh * j.axis, lower = shin * j.lower;
+        float flex = ATan2((thigh * j.upper).Cross(lower).Dot(axis), (thigh * j.upper).Dot(lower));
+        float lo = 0, hi = max(0.0f, j.swing - flex);
+        float calf = length(kLoLegL, 0.4f);
+        if (pivot.GetY() + lower.GetY() * calf < ankle.GetY()) {
+            for (int pass = 0; pass < 9; ++pass) {
+                float bend = (lo + hi) * 0.5f;
+                Vec3 end = pivot + (Quat::sRotation(axis, bend) * lower) * calf;
+                if (end.GetY() < ankle.GetY())
+                    lo = bend;
+                else
+                    hi = bend;
+            }
+            Quat correction = Quat::sRotation(j.axis, hi);
+            r.kneel[kLoLegL] = r.push[kLoLegL] = correction * r.kneel[kLoLegL];
+            // Counter-rotate the ankle so the toe still points forward.
+            Quat finalShin = Quat::sRotation(axis, hi) * shin;
+            Vec3 toe = rot(kFootL) * Vec3(0, -0.857f, 0.515f).Normalized();
+            if (d.skel.toe[1] >= 0)
+                toe = (world[d.skel.toe[1]].GetTranslation() - at(kFootL)).NormalizedOr(toe);
+            Vec3 resting = (finalShin * rot(kLoLegL).Conjugated()) * toe;
+            Quat foot = finalShin.Conjugated() * Quat::sFromTo(resting, (ahead - up * 0.35f).Normalized()) * finalShin;
+            Vec3 adjusted = joint_angles(d.joint[kFootL], r.before[kFootL] * foot * r.after[kFootL], true);
+            r.arc[kFootL][1] = r.arc[kFootL][2] = adjusted;
+        }
+    }
+    r.ready = true;
+}
+
+// Interpolate inside the joint's elliptical cone. A shortest path in
+// quaternion space can go through a backwards shoulder or a reversed
+// ankle even when the two end poses are both legal.
+Quat rise_turn(const Doll& d, int i, float fold, float push, float extend, float side, float tuck) {
+    const Rise& r = d.rise;
+    if (i == kPelvis || d.joint[i].hinge) {
+        Quat middle = r.kneel[i].SLERP(r.push[i], push).Normalized();
+        Quat initial = r.start[i];
+        if (r.onBack)
+            initial = initial.SLERP(r.prop[i], side).Normalized().SLERP(r.tuck[i], tuck).Normalized();
+        return initial.SLERP(middle, fold).Normalized().SLERP(Quat::sIdentity(), extend).Normalized();
+    }
+    const Vec3* poses = r.arc[i];
+    Vec3 middle = poses[1] + (poses[2] - poses[1]) * push;
+    Vec3 initial = poses[0];
+    if (r.onBack) {
+        initial += (poses[4] - initial) * side;
+        initial += (poses[5] - initial) * tuck;
+    }
+    Vec3 start = initial + (middle - initial) * fold;
+    Vec3 v = start + (poses[3] - start) * extend;
+    Quat swing(0, v.GetX(), v.GetY(), Sqrt(max(0.0f, 1 - v.GetX() * v.GetX() - v.GetY() * v.GetY())));
+    Quat twist = Quat::sRotation(Vec3::sAxisX(), v.GetZ());
+    return (r.before[i].Conjugated() * swing * twist * r.after[i].Conjugated()).Normalized();
+}
+
+// Only rendered frames can become the starting pose of a new impact.
+// Equipment queries also evaluate the pose but may run more than once.
+void sample_motion(Doll& d, const Mat44* world, float dt, float limit) {
+    for (int i = 0; i < RAGDOLL_PARTS; i++) {
+        int node = d.skel.part[i];
+        if (node < 0)
+            continue;
+        if (dt > 0.0001f) {
+            Vec3 v = (world[node].GetTranslation() - d.sample[i].GetTranslation()) / dt;
+            float speed = v.Length();
+            d.flying[i] = speed > limit ? v * (limit / speed) : v;
+            Quat turn = (rotation_of(world[node]) * rotation_of(d.sample[i]).Conjugated()).Normalized();
+            Vec3 axis;
+            float angle;
+            turn.GetAxisAngle(axis, angle);
+            if (angle > JPH_PI)
+                angle -= 2.0f * JPH_PI;
+            d.turning[i] = axis * Clamp(angle / dt, -12.0f, 12.0f);
+        } else if (dt < 0) {
+            d.flying[i] = d.turning[i] = Vec3::sZero();
+        }
+        d.sample[i] = world[node];
+    }
+}
+
+float smooth(float x) {
+    x = Clamp(x, 0.0f, 1.0f);
+    return x * x * (3 - 2 * x);
+}
+
+void turn_local(Mat44& local, QuatArg turn) {
+    Vec3 pos = local.GetTranslation();
+    local = Mat44::sRotation(turn) * local;
+    local.SetTranslation(pos);
+}
+
+// Keep the opponent's hands on either side of the chest while he
+// pushes off. The grip is slightly higher than the empty palm.
+void brace_hands(const Doll& d, Mat44Arg top, Mat44* local, const Mat44* world, float weight, float yaw) {
+    const RiseClip& clip = *d.rise.clip;
+    Vec3 up = Vec3::sAxisY();
+    Quat heading = Quat::sRotation(up, yaw);
+    Vec3 right = heading * top.Multiply3x3(clip.shoulder[0] - clip.shoulder[1]);
+    right.SetY(0);
+    right = right.NormalizedOr(Vec3::sAxisX());
+    Vec3 ahead = right.Cross(up);
+    for (int root : {kUpArmR, kUpArmL}) {
+        int arm = d.skel.part[root], elbow = d.skel.part[root + 1], hand = d.skel.part[root + 2];
+        if (hand < 0)
+            continue;
+        bool gun = root == kUpArmR;
+        Vec3 side = gun ? right : -right;
+        Vec3 at = world[arm].GetTranslation();
+        Vec3 to = top.GetTranslation() + heading * top.Multiply3x3(clip.shoulder[gun ? 0 : 1]) + side * 0.09f;
+        to.SetY(d.floor_y + 0.24f);
+        float below = floor_below(d, to, 0.50f);
+        to.SetY((below < 0 ? d.floor_y : to.GetY() - below) + (gun ? 0.065f : 0.04f));
+        Vec3 upper, lower;
+        Vec3 a = world[elbow].GetTranslation() - at;
+        Vec3 b = world[hand].GetTranslation() - world[elbow].GetTranslation();
+        const Joint& hinge = d.joint[root + 1];
+        two_link(a.Length(), b.Length(), hinge.swing, to - at, side * 0.70f - ahead, upper, lower);
+        Quat shoulder = basis(upper, upper.Cross(lower).NormalizedOr(right)) *
+            basis(hinge.upper, hinge.axis).Conjugated();
+        Quat delta = shoulder * rotation_of(world[arm]).Conjugated();
+        Quat forearm = Quat::sFromTo(delta * b.NormalizedOr(-up), lower) * delta;
+        Vec3 fingers = (ahead + side * 0.20f + up * (gun ? 0.08f : -0.22f)).Normalized();
+        Quat wrist = Quat::sFromTo(forearm * (rotation_of(world[hand]) * Vec3::sAxisZ()), fingers) * forearm;
+        auto bend = [&](int n, QuatArg parent, QuatArg child) {
+            Quat axis = rotation_of(world[d.skel.parent[n]]);
+            Quat turn = (axis.Conjugated() * parent.Conjugated() * child * axis).Normalized();
+            turn_local(local[n], Quat::sIdentity().SLERP(turn, weight).Normalized());
+        };
+        bend(arm, Quat::sIdentity(), delta);
+        bend(elbow, delta, forearm);
+        bend(hand, forearm, wrist);
+    }
+}
+
+void play_rise(Doll& d, Mat44Arg top, float elapsed, Mat44* local, Mat44* world, bool write) {
+    Rise& r = d.rise;
+    const RiseClip& clip = *r.clip;
+    float span = clip.playback();
+    float enter = smooth(elapsed / 0.26f), leave = smooth((elapsed - span - 0.22f) / clip.finish());
+    float u = Clamp((elapsed - 0.22f) / span, 0.0f, 1.0f);
+    float t = u * clip.duration();
+    int next = 1;
+    while (next < clip.count - 1 && clip.frame[next].time < t)
+        ++next;
+    const RiseFrame& a = clip.frame[next - 1];
+    const RiseFrame& b = clip.frame[next];
+    float mix = Clamp((t - a.time) / (b.time - a.time), 0.0f, 1.0f);
+    auto angle = [&](float phase) { return r.yaw * (1 - smooth((phase - 0.12f) / 0.88f)); };
+    Quat yaw = Quat::sRotation(Vec3::sAxisY(), angle(u));
+    Vec3 hip = top.GetTranslation() + yaw * top.Multiply3x3(a.hips + (b.hips - a.hips) * mix);
+    int pelvis = d.skel.part[kPelvis];
+    float lowest = FLT_MAX;
+    for (int n = 1; n < d.skel.count; ++n) {
+        local[n] = d.frozen[n];
+        Mat44 parent = world[d.skel.parent[n]];
+        int i = d.part_of_node[n];
+        if (i >= 0) {
+            Quat above = i ? rotation_of(world[d.skel.part[kBoneParent[i]]]) : yaw * rotation_of(top);
+            Quat target = above * a.turn[i].SLERP(b.turn[i], mix);
+            Quat change = (rotation_of(parent).Conjugated() * target * rotation_of(local[n]).Conjugated()).Normalized();
+            Quat turn = r.start[i].SLERP(change, enter).Normalized();
+            turn_local(local[n], turn.SLERP(Quat::sIdentity(), leave).Normalized());
+            if (n == pelvis) {
+                Vec3 pos = r.from + (parent.Inversed() * hip - r.from) * enter;
+                local[n].SetTranslation(pos + (local[n].GetTranslation() - pos) * leave);
+            }
+        }
+        world[n] = parent * local[n];
+        if (i >= 0 && (i < kUpArmR || i >= kUpLegR))
+            lowest = min(lowest, world[n].GetTranslation().GetY() - kRadius[i]);
+        else if (n == d.skel.toe[0] || n == d.skel.toe[1])
+            lowest = min(lowest, world[n].GetTranslation().GetY() - 0.01f);
+    }
+    float lift = Clamp(d.floor_y - lowest, -0.12f, 0.35f) * enter * (1 - leave);
+    Vec3 offset = world[d.skel.parent[pelvis]].Inversed().Multiply3x3(Vec3(0, lift, 0));
+    local[pelvis].SetTranslation(local[pelvis].GetTranslation() + offset);
+    auto update = [&]() {
+        for (int n = 1; n < d.skel.count; ++n)
+            world[n] = world[d.skel.parent[n]] * local[n];
+    };
+    update();
+    float peak = clip.brace / clip.duration();
+    float dt = (u - peak) * span;
+    float weight = smooth((dt + 0.22f) / 0.19f) * (1 - smooth((dt - 0.03f) / 0.21f)) * enter * (1 - leave);
+    if (!r.player && weight > 0) {
+        brace_hands(d, top, local, world, weight, angle(peak));
+        update();
+    }
+    // Even when both poses are clear of the floor, the arc between
+    // them may take the forearm through it. Lift the arm at the shoulder
+    // without straightening the elbow or displacing the rest of the body.
+    bool changed = false;
+    for (int root : {kUpArmR, kUpArmL}) {
+        int arm = d.skel.part[root];
+        Vec3 pivot = world[arm].GetTranslation();
+        Quat change = Quat::sIdentity();
+        for (int i : {root + 1, root + 2}) {
+            int n = d.skel.part[i];
+            if (n < 0)
+                continue;
+            Vec3 from = change * (world[n].GetTranslation() - pivot);
+            float radius = i == kHandR ? 0.065f : kRadius[i];
+            float height = d.floor_y + radius - pivot.GetY();
+            if (from.GetY() >= height || from.LengthSq() < 0.0001f)
+                continue;
+            float y = min(height, from.Length() * 0.98f);
+            Vec3 to = from;
+            to.SetY(0);
+            to = to.NormalizedOr(root == kUpArmR ? Vec3::sAxisX() : -Vec3::sAxisX())
+                * Sqrt(max(0.0f, from.LengthSq() - y * y));
+            to.SetY(y);
+            change = Quat::sFromTo(from.Normalized(), to.Normalized()) * change;
+        }
+        if (change.GetW() < 0.999999f) {
+            Quat parent = rotation_of(world[d.skel.parent[arm]]);
+            float fade = smooth(elapsed / 0.065f) * (1 - leave);
+            Quat turn = (parent.Conjugated() * change * parent).Normalized();
+            turn_local(local[arm], Quat::sIdentity().SLERP(turn, fade).Normalized());
+            changed = true;
+        }
+    }
+    if (changed)
+        update();
+    if (write && !r.player && !r.checked && weight > 0.98f && d.skel.part[kHandR] >= 0 && d.skel.part[kHandL] >= 0) {
+        r.checked = true;
+        game_log("knock native support %p palm %.3f grip %.3f", d.character,
+            world[d.skel.part[kHandL]].GetTranslation().GetY() - d.floor_y,
+            world[d.skel.part[kHandR]].GetTranslation().GetY() - d.floor_y);
+    }
+}
+
+// Both the renderer and equipment queries sample this exact animation.
+void down_pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* world) {
+    pose(d, top, desired, false, world, nullptr, nullptr);
+    Rise& r = d.rise;
+    float elapsed = d.age - g_ahead - kRiseAt - r.delay;
+    if (elapsed > 0 && !r.ready)
+        prepare_rise(d, top, world);
+    float time = elapsed - (r.onBack ? kBackExtra : 0);
+    float gather = r.onBack ? smooth((time - 0.18f) / 0.56f) : smooth(time / 0.74f);
+    float push = smooth((time - 0.805f) / 0.27f);
+    float stand = smooth((time - 1.065f) / (kRiseTime - 1.065f));
+    float loadFoot = smooth((time - 0.84f) / 0.32f) * (1 - smooth((time - 1.16f) / 0.39f));
+    Mat44 local[RAG_MAX_NODES];
+    local[0] = d.frozen[0];
+    int pelvis = d.skel.part[kPelvis];
+    if (r.clip)
+        play_rise(d, top, elapsed, local, world, write);
+    for (int n = 1; !r.clip && n < d.skel.count; ++n) {
+        int part = d.part_of_node[n];
+        local[n] = d.frozen[n];
+        if (part < 0)
+            continue;
+        Mat44 parent = world[d.skel.parent[n]];
+        if (elapsed <= 0) {
+            local[n] = parent.Inversed() * world[n];
+            continue;
+        }
+        bool trunk = part == kTorso || part == kHead;
+        float fold = trunk ? smooth((time - 0.12f) / 0.62f) : gather;
+        // The gun comes up first. The free arm trails the body, while
+        // the trailing shin unfolds after the foot starts taking weight.
+        float extend = trunk ? smooth((time - 1.09f) / 0.46f) :
+            part >= kUpArmR && part <= kHandR ? smooth((time - 0.97f) / 0.51f) :
+            part >= kUpArmL && part <= kHandL ? smooth((time - 1.11f) / 0.44f) :
+            part == kLoLegR || part == kFootR ? smooth((time - 1.09f) / 0.46f) : stand;
+        float side = 0, tuck = 0;
+        if (r.onBack) {
+            bool early = trunk || part == kLoArmR;
+            side = early ? smooth(elapsed / 0.46f) : smooth((elapsed - 0.09f) / 0.48f);
+            tuck = smooth((elapsed - (trunk ? 0.46f : 0.51f)) / 0.51f);
+            fold = gather;
+            if (part == kLoLegR)
+                fold = smooth((time - 0.36f) / 0.38f);
+        }
+        float release = part == kHead ? smooth((time - 0.705f) / 0.30f) : push;
+        Quat turn = rise_turn(d, part, fold, release, extend, side, tuck);
+        Vec3 at = local[n].GetTranslation();
+        if (n == pelvis) {
+            Mat44 inverse = parent.Inversed();
+            Vec3 start = r.from;
+            if (r.onBack) {
+                start += (inverse * r.seated - start) * side;
+                start += (inverse * r.tucked - start) * tuck;
+            }
+            Vec3 low = start + (inverse * r.hips - start) * gather;
+            at = low + (at - low) * stand;
+        }
+        local[n] = Mat44::sRotation(turn) * local[n];
+        local[n].SetTranslation(at);
+    }
+    if (!r.clip && elapsed > 0) {
+        float lowest = FLT_MAX;
+        for (int n = 1; n < d.skel.count; ++n) {
+            int part = d.part_of_node[n];
+            Mat44 parent = world[d.skel.parent[n]];
+            // Adduct the supporting thigh slightly. With the boot planted
+            // below, this shifts the hips over it as the rear knee lifts.
+            if (part == kUpLegL && r.support >= 0 && loadFoot > 0) {
+                Vec3 axis = rotation_of(parent).Conjugated() * r.ahead;
+                Vec3 at = local[n].GetTranslation();
+                local[n] = Mat44::sRotation(Quat::sRotation(axis, 0.095f * loadFoot)) * local[n];
+                local[n].SetTranslation(at);
+            }
+            world[n] = parent * local[n];
+            if (part >= 0)
+                lowest = min(lowest, world[n].GetTranslation().GetY() - kRadius[part]);
+            else if (n == d.skel.toe[0] || n == d.skel.toe[1])
+                lowest = min(lowest, world[n].GetTranslation().GetY() - 0.01f);
+            if (write && part > 0 && config_log() && elapsed > 0.10f && time < 1.10f) {
+                float excess = over_limit(d.joint[part], world[d.skel.part[kBoneParent[part]]], world[n]);
+                if (excess > r.over) {
+                    r.over = excess;
+                    r.worst = part;
+                }
+            }
+        }
+        // During the push the three contacts define the height. Blend
+        // floor correction out before contact and back in on leaving it.
+        float free = 1 - smooth((time - 0.56f) / 0.18f) + smooth((time - 1.065f) / 0.18f);
+        float lift = Clamp(d.floor_y - lowest, -0.18f, 0.48f) * free * smooth(elapsed * 6) * smooth((kRiseTime - time) * 6);
+        Vec3 correction = Vec3::sZero();
+        if (r.support >= 0 && time > 0.15f) {
+            Vec3 delta = r.plant - world[r.support].GetTranslation();
+            delta.SetY(0);
+            // A long stride in the interrupted animation should not drag
+            // the entire actor across the room. Keep the controller fixed.
+            correction = delta * (smooth((time - 0.15f) / 0.58f) * 0.16f / max(0.16f, delta.Length()));
+        }
+        correction.SetY(lift);
+        Vec3 offset = world[d.skel.parent[pelvis]].Inversed().Multiply3x3(correction);
+        local[pelvis].SetTranslation(local[pelvis].GetTranslation() + offset);
+        for (int n = 1; n < d.skel.count; ++n)
+            world[n] = world[d.skel.parent[n]] * local[n];
+        if (write && r.onBack && !r.propped && elapsed >= 0.52f && elapsed < 0.63f) {
+            r.propped = true;
+            auto height = [&](int part) {
+                return world[d.skel.part[part]].GetTranslation().GetY() - d.floor_y;
+            };
+            game_log("knock prop %p hip %.3f head %.3f elbow %.3f", d.character,
+                height(kPelvis), height(kHead), height(kLoArmL));
+        }
+        if (write && !r.checked && time >= 0.74f && time < 0.83f && d.skel.part[kHandL] >= 0) {
+            r.checked = true;
+            game_log("knock support %p knee %.3f palm %.3f grip %.3f above floor", d.character,
+                world[d.skel.part[kLoLegR]].GetTranslation().GetY() - r.knee_y + kRadius[kLoLegR],
+                world[d.skel.part[kHandL]].GetTranslation().GetY() - r.palm_y + kRadius[kHandL],
+                d.skel.part[kHandR] >= 0 ? world[d.skel.part[kHandR]].GetTranslation().GetY() - d.floor_y : -1.0f);
+        }
+        if (write && !r.upright && time >= 1.03f && time < 1.13f) {
+            r.upright = true;
+            Vec3 head = world[d.skel.part[kHead]].GetTranslation();
+            Vec3 spine = (head - world[d.skel.part[kTorso]].GetTranslation()).NormalizedOr(Vec3::sAxisY());
+            game_log("knock kneel %p lean %.1f deg head %.3f knee %.3f", d.character,
+                RadiansToDegrees(ACos(Clamp(spine.GetY(), -1.0f, 1.0f))), head.GetY() - d.floor_y,
+                world[d.skel.part[kLoLegR]].GetTranslation().GetY() - r.knee_y + kRadius[kLoLegR]);
+        }
+    }
+    if (write) {
+        if (elapsed > 0) {
+            sample_motion(d, world, r.shownAt < 0 ? -1 : elapsed - r.shownAt, 3.5f);
+            r.shownAt = elapsed;
+        }
+        if (r.player) {
+            // Track the drawn torso, including the roll and kneel. Blend
+            // back to the normal camera pivot just before handing off.
+            Vec3 hips = world[pelvis].GetTranslation();
+            Vec3 chest = world[d.skel.part[kTorso]].GetTranslation();
+            Vec3 head = world[d.skel.part[kHead]].GetTranslation();
+            Vec3 follow = hips * 0.50f + chest * 0.25f + head * 0.25f;
+            follow.SetY(max(d.ground + 0.38f, follow.GetY() - 0.13f));
+            Vec3 upright = top.GetTranslation() + Vec3(0, 0.975f, 0);
+            r.focus = follow + (upright - follow) * smooth((elapsed - rise_length(r) + 0.40f) / 0.32f);
+        }
+        for (int n = 0; n < d.skel.count; ++n) {
+            float m[12];
+            store(local[n], m);
+            game_write_local(d.skel.node[n], m);
+        }
+        game_invalidate(d.skel.top);
+    }
+}
+
 /* The first surface of the level on the way, if any; `normal` points to the side
    it is seen from. */
 bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal) {
@@ -853,6 +1734,191 @@ float floor_below(const Doll& d, Vec3Arg at, float depth) {
 
 bool over_floor(const Doll& d, Vec3Arg at) {
     return floor_below(d, at, kDrop + 0.3f) >= 0.0f;
+}
+
+// The hips have already travelled a collision-tested arc under Jolt.
+// Check the short move from where they landed and the room to stand
+// there. Sweeping a standing man across the roof instead can hit a lip
+// that the falling body cleared and send him back up to the roof.
+bool lower_landing(Doll& d) {
+    float controller[3], radius;
+    if (d.level.IsInvalid() || !game_knock_target(d.character, controller, &radius))
+        return false;
+    Vec3 from(controller[0], controller[1] - 0.975f, controller[2]);
+    Vec3 pelvis = body_matrix(d.body[kPelvis]).GetTranslation();
+    if (pelvis.GetY() >= from.GetY() || (from - d.rise.feet).LengthSq() > 0.50f * 0.50f)
+        return false;
+    SphereShape hips(0.055f), standing(0.48f);
+    hips.SetEmbedded();
+    standing.SetEmbedded();
+    auto clear = [&](const SphereShape& shape, Vec3Arg a, Vec3Arg b) {
+        if ((b - a).LengthSq() < 1.0e-8f)
+            return true;
+        RShapeCast sweep(&shape, Vec3::sReplicate(1), RMat44::sTranslation(a), b - a);
+        ShapeCastSettings settings;
+        settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+        ClosestHitCollisionCollector<CastShapeCollector> hit;
+        g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, a, hit, {}, {}, OnlyBody(d.level));
+        return !hit.HadHit();
+    };
+    int supportBlocked = 0, pathBlocked = 0, occupied = 0, rejected = 0;
+    auto land = [&](Vec3 to) {
+        Vec3 travel = to - d.rise.initialFeet;
+        travel.SetY(0);
+        if (travel.LengthSq() > 6.0f * 6.0f)
+            return false;
+        // A single ray beneath the pelvis can hit the edge of a bumper.
+        // Measure the ground independently under each proposed footprint.
+        float below = floor_below(d, to + Vec3(0, 0.12f, 0), 0.82f);
+        if (below < 0.12f) {
+            ++supportBlocked;
+            return false;
+        }
+        float floor = to.GetY() + 0.12f - below;
+        float drop = from.GetY() - floor;
+        if (!(drop > 0.18f && drop <= 3.2f)) {
+            ++supportBlocked;
+            return false;
+        }
+        to.SetY(floor);
+        Vec3 x(0.35f, 0, 0), z(0, 0, 0.35f);
+        for (Vec3 offset : { x, -x, z, -z }) {
+            float depth = floor_below(d, to + offset + Vec3(0, 0.25f, 0), 0.4f);
+            if (std::abs(depth - 0.25f) > 0.08f) {
+                ++supportBlocked;
+                return false;
+            }
+        }
+        // A vertical sphere sweep covers precisely the standing capsule.
+        // The small sweep cannot cross a car panel or a thin partition.
+        if (!clear(hips, pelvis, to + Vec3(0, 0.16f, 0)) ||
+            !clear(standing, to + Vec3(0, 0.515f, 0), to + Vec3(0, 1.435f, 0))) {
+            ++pathBlocked;
+            return false;
+        }
+        ++occupied;
+        for (const Man& man : g_man)
+            if (man.top && man.top != d.skel.top && man.walk.known && (man.walk.feet - to).LengthSq() < 0.80f * 0.80f)
+                return false;
+        for (const Doll& other : g_doll)
+            if (&other != &d && other.live && other.down && (other.rise.feet - to).LengthSq() < 0.80f * 0.80f)
+                return false;
+        --occupied;
+        float a[] = {from.GetX(), from.GetY(), from.GetZ()};
+        float b[] = {to.GetX(), to.GetY(), to.GetZ()};
+        if (!game_knock_shift(d.character, a, b)) {
+            ++rejected;
+            return false;
+        }
+        d.rise.feet = to;
+        d.rise.airborne = false;
+        d.floor_y = floor;
+        Vec3 gap = to - pelvis;
+        gap.SetY(0);
+        game_log("knock lower landing %p drop %.3f travel %.3f gap %.3f", d.character, drop, travel.Length(), gap.Length());
+        return true;
+    };
+    if (land(pelvis))
+        return true;
+    // The hips fit closer to a bumper than a standing capsule. Search
+    // outwards on the same patch of ground, preferring the throw direction.
+    Vec3 forward = pelvis - d.rise.initialFeet;
+    forward.SetY(0);
+    forward = forward.NormalizedOr(Vec3::sAxisZ());
+    Vec3 side = forward.Cross(Vec3::sAxisY());
+    for (float distance : {0.17f, 0.34f, 0.51f, 0.68f, 0.85f}) {
+        for (Vec3 dir : {forward, side, -side, -forward, (forward + side) * 0.7071f, (forward - side) * 0.7071f,
+                         (side - forward) * 0.7071f, (-side - forward) * 0.7071f})
+            if (land(pelvis + dir * distance))
+                return true;
+    }
+    game_log("knock lower blocked %p height %.3f support %d path %d occupied %d rejected %d", d.character,
+        from.GetY() - pelvis.GetY(), supportBlocked, pathBlocked, occupied, rejected);
+    return false;
+}
+
+// The camera follows the drawn body. Move the controller in short swept
+// steps on level ground. NPCs only need one sweep as they land.
+void settle_knock(Doll& d, float seconds, bool landing) {
+    Rise& r = d.rise;
+    r.landed = landing && !r.player;
+    if (r.player && landing && (d.age >= r.nextLanding || d.age >= kRiseAt + r.delay)) {
+        if (lower_landing(d)) {
+            r.landed = true;
+            return;
+        }
+        // A failed attempt can precede the last bounce. Retry until
+        // the first frame of the get-up, without polling every draw.
+        r.nextLanding = d.age + 0.05f;
+    }
+    Vec3 way = body_matrix(d.body[kPelvis]).GetTranslation() - r.pelvis;
+    way.SetY(0);
+    float travel = way.Length();
+    // Let a player thrown in mid-jump get up where the hips landed.
+    // The limit bounds travel only. Every step still needs a clear sweep.
+    float limit = r.player ? 4.0f : r.blast ? 1.65f : 0.95f;
+    if (travel > limit)
+        way *= limit / travel;
+    way -= r.feet - r.initialFeet;
+    float remaining = way.Length();
+    float safe = 0;
+    if (remaining > (r.player ? 0.008f : 0.09f) && !d.level.IsInvalid()) {
+        Vec3 dir = way / remaining;
+        float distance = r.player ? min(remaining, 4.5f * seconds) : remaining;
+        CapsuleShape capsule(r.player ? 0.46f : 0.54f, r.player ? 0.48f : 0.32f);
+        capsule.SetEmbedded();
+        RVec3 center(r.feet + Vec3(0, r.player ? 0.975f : 0.94f, 0));
+        RShapeCast sweep(&capsule, Vec3::sReplicate(1), RMat44::sTranslation(center), dir * distance);
+        ShapeCastSettings settings;
+        settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+        ClosestHitCollisionCollector<CastShapeCollector> hit;
+        g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, center, hit, {}, {}, OnlyBody(d.level));
+        if (hit.HadHit())
+            distance = max(0.0f, distance * hit.mHit.mFraction - 0.03f);
+        auto supported = [&](Vec3 at) {
+            float depth = floor_below(d, at + Vec3(0, 0.25f, 0), 0.40f);
+            return std::abs(depth - 0.25f) <= 0.08f;
+        };
+        auto clear = [&](Vec3 pos) {
+            auto crowded = [&](Vec3 other) {
+                if (std::abs(other.GetY() - pos.GetY()) > 1.0f)
+                    return false;
+                other.SetY(pos.GetY());
+                return (other - pos).LengthSq() < 0.60f * 0.60f &&
+                    (other - pos).LengthSq() < (other - r.feet).LengthSq();
+            };
+            for (const Doll& other : g_doll)
+                if (&other != &d && other.live && other.down && crowded(other.rise.feet))
+                    return false;
+            for (const Man& man : g_man)
+                if (man.top && man.top != d.skel.top && man.walk.known && crowded(man.walk.feet))
+                    return false;
+            return r.player || !g_player_walk.known || !crowded(g_player_walk.feet);
+        };
+        Vec3 side = dir.Cross(Vec3::sAxisY()) * 0.18f;
+        int steps = r.blast ? 1 + int(distance / 0.10f) : 8;
+        for (int step = 1; step <= steps; ++step) {
+            Vec3 at = r.feet + dir * (distance * step / steps);
+            if (!supported(at) || !clear(at))
+                break;
+            // The pelvis can swing sideways as it lands. Sample a fixed
+            // footprint so the safety margin does not rotate with each step.
+            if (r.blast) {
+                Vec3 x(0.30f, 0, 0), z(0, 0, 0.30f);
+                if (!supported(at + x) || !supported(at - x) || !supported(at + z) || !supported(at - z))
+                    break;
+            } else if (!supported(at + side) || !supported(at - side) || !supported(at + dir * 0.19f))
+                break;
+            safe = distance * step / steps;
+        }
+        Vec3 to = r.feet + dir * safe;
+        float a[] = { r.feet.GetX(), r.feet.GetY(), r.feet.GetZ() };
+        float b[] = { to.GetX(), to.GetY(), to.GetZ() };
+        if (safe > (r.player ? 0.0001f : 0.06f) && game_knock_shift(d.character, a, b))
+            r.feet = to;
+    }
+    if (landing && (!r.player || d.age >= kRiseAt + r.delay))
+        game_log("knock travel %p pelvis %.3f controller %.3f", d.character, travel, (r.feet - r.initialFeet).Length());
 }
 
 /* The distance between the segments p..q and r..s. */
@@ -921,7 +1987,7 @@ void brush(const Walk& walk) {
     Vec3 low = walk.feet + Vec3(0.0f, 0.05f, 0.0f), high = walk.feet + Vec3(0.0f, kManClear, 0.0f);
     float wanted = min(speed * kBrush, kBrushMost) / config_weight();
     for (Doll& d : g_doll) {
-        if (!d.live || !d.built || (body_matrix(d.body[kPelvis]).GetTranslation() - walk.feet).LengthSq() > 4.0f)
+        if (!d.live || d.down || !d.built || (body_matrix(d.body[kPelvis]).GetTranslation() - walk.feet).LengthSq() > 4.0f)
             continue;
         for (int i = 0; i < RAGDOLL_PARTS; i++) {
             if (d.body[i].IsInvalid())
@@ -1054,7 +2120,7 @@ void add_level(Doll& d, Vec3Arg at) {
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
     bool first = !d.scanned;
     float under = first ? d.floor_y : at.GetY() - 0.3f;
-    float depth = first ? 0.6f : kDrop;
+    float depth = first && !(d.down && d.character == game_player()) ? 0.6f : kDrop;
     float center[3] = { at.GetX(), under, at.GetZ() };
     if (first)
         d.ground = d.floor_y;
@@ -1414,37 +2480,19 @@ void watch_animation(Doll& d, const float placement[12]) {
     if (d.sampled && d.since < 0.008f)
         return;
     frozen_world(d, load(placement), world);
-    for (int i = 0; i < RAGDOLL_PARTS; i++) {
-        int node = d.skel.part[i];
-        if (node < 0)
-            continue;
-        if (d.sampled) {
-            Vec3 v = (world[node].GetTranslation() - d.sample[i].GetTranslation()) / d.since;
-            float speed = v.Length();
-            d.flying[i] = speed > kFlySpeed ? v * (kFlySpeed / speed) : v;
-            Quat turn = (rotation_of(world[node]) * rotation_of(d.sample[i]).Conjugated()).Normalized();
-            Vec3 axis;
-            float angle;
-            turn.GetAxisAngle(axis, angle);
-            if (angle > JPH_PI)
-                angle -= 2.0f * JPH_PI;
-            d.turning[i] = axis * Clamp(angle / d.since, -12.0f, 12.0f);
-        }
-        d.sample[i] = world[node];
-    }
+    sample_motion(d, world, d.sampled ? d.since : -1, kFlySpeed);
     d.sampled = true;
     d.since = 0.0f;
 }
 
-bool build(Doll& d, const float placement[12]) {
-    Mat44 world[RAG_MAX_NODES];
+// Both the live and dead rigs share the same masses, pivot frames and
+// anatomical joint limits. The live rig has its own integration clock.
+int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, bool driven, float drag) {
     Vec3 origin[RAGDOLL_PARTS + 2];
     Mat44 rest[RAGDOLL_PARTS];
     int joint_of[RAGDOLL_PARTS];
     int order[RAGDOLL_PARTS];
     int count = 0;
-    Mat44 top = load(placement);
-    frozen_world(d, top, world);
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         int node = d.skel.part[i];
         origin[i] = node >= 0 ? world[node].GetTranslation() : Vec3::sZero();
@@ -1524,12 +2572,13 @@ bool build(Doll& d, const float placement[12]) {
         part.mPosition = RVec3(origin[i]);
         part.mRotation = q;
         part.mMotionType = EMotionType::Dynamic;
-        part.mMotionQuality = EMotionQuality::LinearCast;
+        part.mMotionQuality = driven ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
         part.mObjectLayer = kMove;
         part.mFriction = 0.8f;
         part.mRestitution = 0.0f;
-        part.mLinearDamping = 0.05f;
-        part.mAngularDamping = 0.20f;
+        part.mLinearDamping = driven ? drag : 0.05f;
+        part.mAngularDamping = driven ? 3.0f : 0.20f;
+        part.mAllowSleeping = !driven;
         part.mMaxLinearVelocity = top_speed(i);
         part.mMaxAngularVelocity = 12.0f;
 
@@ -1597,11 +2646,15 @@ bool build(Doll& d, const float placement[12]) {
         m.mInertia *= ratio;
         m.mInertia.SetColumn4(3, Vec4(0, 0, 0, 1));
     }
-    /* Only parts joined to each other never collide. */
+    /* A live animation can cross its own limbs while aiming. Don't let
+       contacts inside that pose inject a second impulse. */
     Ref<GroupFilterTable> filter = new GroupFilterTable(count);
     for (int k = 0; k < count; k++) {
         int parent = kBoneParent[order[k]];
-        if (parent >= 0)
+        if (driven) {
+            for (int j = 0; j < k; ++j)
+                filter->DisableCollision(k, j);
+        } else if (parent >= 0)
             filter->DisableCollision(k, joint_of[parent]);
         settings->mParts[k].mCollisionGroup.SetSubGroupID(k);
         settings->mParts[k].mCollisionGroup.SetGroupFilter(filter);
@@ -1614,9 +2667,9 @@ bool build(Doll& d, const float placement[12]) {
         d.apart[i] = 0;
     }
 
-    d.ragdoll = settings->CreateRagdoll(g_group++, d.born, g_world);
+    d.ragdoll = settings->CreateRagdoll(g_group++, d.born, &system);
     if (d.ragdoll == nullptr)
-        return false;
+        return 0;
     d.ragdoll->AddToPhysicsSystem(EActivation::Activate);
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         d.body[i] = joint_of[i] >= 0 ? d.ragdoll->GetBodyID(joint_of[i]) : BodyID();
@@ -1628,6 +2681,19 @@ bool build(Doll& d, const float placement[12]) {
             if (!d.body[i].IsInvalid() && constraint->GetBody2()->GetID() == d.body[i])
                 d.constraint[i] = constraint;
     }
+    return count;
+}
+
+bool build(Doll& d, const float placement[12]) {
+    Mat44 world[RAG_MAX_NODES];
+    Mat44 top = load(placement);
+    frozen_world(d, top, world);
+    int count = assemble(d, world, top, *g_world, false, 0.05f);
+    if (!count)
+        return false;
+    Vec3 origin[RAGDOLL_PARTS];
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        origin[i] = d.skel.part[i] >= 0 ? world[d.skel.part[i]].GetTranslation() : Vec3::sZero();
     d.ease = kEase;
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
@@ -1638,8 +2704,9 @@ bool build(Doll& d, const float placement[12]) {
     }
     for (int n = 0; n < d.skel.count; n++)
         d.part_of_node[n] = -1;
-    for (int k = 0; k < count; k++)
-        d.part_of_node[d.skel.part[order[k]]] = order[k];
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        if (!d.body[i].IsInvalid())
+            d.part_of_node[d.skel.part[i]] = i;
     remember(d);
 
     d.last = d.over = origin[kPelvis];
@@ -1743,7 +2810,251 @@ void measure(const Doll& d, RagdollState& s) {
 
 } // namespace
 
+namespace active {
+namespace {
+// The controller already carries the falling and sliding frame of reference.
+// Simulate the relative motion caused by contact alone. This system is never
+// stepped inside the corpse update, so both can reuse the same scratch space.
+PhysicsSystem* system = nullptr;
+Doll rig;
+Vec3 direction = Vec3::sZero();
+float mass = 0, elapsed = 0, distance = 0;
+Quat target[RAGDOLL_PARTS];
+
+void motors(const Pose& pose) {
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        target[i] = rotation_of(pose.world[i]);
+        if (i == kPelvis)
+            continue;
+        Quat local = target[kBoneParent[i]].Conjugated() * target[i];
+        if (rig.joint[i].hinge)
+            static_cast<HingeConstraint*>(rig.constraint[i])->SetTargetOrientationBS(local);
+        else
+            static_cast<SwingTwistConstraint*>(rig.constraint[i])->SetTargetOrientationBS(local);
+    }
+}
+
+float outward_speed() {
+    Vec3 momentum = Vec3::sZero();
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        momentum += system->GetBodyInterface().GetLinearVelocity(rig.body[i]) * kMass[i];
+    return momentum.Dot(direction) / mass;
+}
+} // namespace
+
+bool running() {
+    return rig.ragdoll != nullptr;
+}
+
+void stop() {
+    if (!running())
+        return;
+    game_log("active ragdoll end t %.3f travel %.4f", elapsed, distance);
+    rig.ragdoll->RemoveFromPhysicsSystem();
+    rig.ragdoll = nullptr;
+    rig.filter = nullptr;
+}
+
+bool start(const Pose& pose, int struck, Vec3Arg point, Vec3Arg normal, float speed, float drag) {
+    stop();
+    if (!config_active_ragdoll() || !(speed > 0) || struck >= RAGDOLL_PARTS)
+        return false;
+    ensure_world();
+    if (!system) {
+        system = new PhysicsSystem();
+        system->Init(32, 0, 256, 128, *g_broad, g_vs_broad, g_vs_layer);
+        system->SetGravity(Vec3::sZero());
+        PhysicsSettings settings = g_world->GetPhysicsSettings();
+        settings.mNumVelocitySteps = 24;
+        system->SetPhysicsSettings(settings);
+    }
+    mass = elapsed = distance = 0;
+    direction = normal;
+    rig.skel.toe[0] = rig.skel.toe[1] = -1;
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        rig.skel.part[i] = i;
+        mass += kMass[i];
+    }
+    if (assemble(rig, pose.world, pose.world[kPelvis], *system, true, drag) != RAGDOLL_PARTS) {
+        stop();
+        return false;
+    }
+    for (int i = 1; i < RAGDOLL_PARTS; ++i) {
+        if (!rig.constraint[i]) {
+            stop();
+            return false;
+        }
+        bool arm = i >= kUpArmR && i <= kHandL;
+        MotorSettings motor(arm ? 7.5f : 4.0f, 0.95f);
+        motor.SetTorqueLimit(i == kTorso ? 210.0f : arm ? 55.0f : 105.0f);
+        if (rig.joint[i].hinge) {
+            auto* c = static_cast<HingeConstraint*>(rig.constraint[i]);
+            c->GetMotorSettings() = motor;
+            c->SetMotorState(EMotorState::Position);
+        } else {
+            auto* c = static_cast<SwingTwistConstraint*>(rig.constraint[i]);
+            c->GetSwingMotorSettings() = c->GetTwistMotorSettings() = motor;
+            c->SetSwingMotorState(EMotorState::Position);
+            c->SetTwistMotorState(EMotorState::Position);
+        }
+    }
+    motors(pose);
+    BodyInterface& bi = system->GetBodyInterface();
+    // A hit on the controller shell has no bone name. Use the closest
+    // physical segment to its contact point.
+    if (struck < 0) {
+        float nearest = FLT_MAX;
+        for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+            float gap = (Vec3(bi.GetCenterOfMassPosition(rig.body[i])) - point).Length() - kRadius[i];
+            if (gap < nearest) {
+                nearest = gap;
+                struck = i;
+            }
+        }
+    }
+    if (struck < 0) {
+        stop();
+        return false;
+    }
+    // Apply the impulse at the struck part. A light hand cannot absorb the
+    // whole blow in a single substep. Pass the excess up its own chain.
+    float remaining = mass * speed;
+    for (int i = struck; i >= 0 && remaining > 0; i = kBoneParent[i]) {
+        float amount = min(remaining, 9.0f * kMass[i]);
+        Vec3 center(bi.GetCenterOfMassPosition(rig.body[i]));
+        Vec3 lever = point - center;
+        float arm = min(lever.Length(), i == struck ? kRadius[i] : 0.04f);
+        bi.AddImpulse(rig.body[i], direction * amount, RVec3(center + lever.NormalizedOr(Vec3::sZero()) * arm));
+        remaining -= amount;
+    }
+    // At high speed a pelvis or leg hit can exhaust its chain. Distribute
+    // the remaining linear impulse over the whole mass without extra torque.
+    if (remaining > 0) {
+        for (int i = 0; i < RAGDOLL_PARTS; ++i)
+            bi.AddImpulse(rig.body[i], direction * (remaining * kMass[i] / mass));
+    }
+    game_log("active ragdoll start parts %d motors %d hit %s impulse %.2f Ns speed %.3f",
+        RAGDOLL_PARTS, RAGDOLL_PARTS - 1, kBoneName[struck], mass * speed, outward_speed());
+    return true;
+}
+
+Motion step(float seconds) {
+    Motion out;
+    if (!running())
+        return out;
+    Timed timed(STAT_PHYSICS);
+    BodyInterface& bi = system->GetBodyInterface();
+    BodyID pelvis = rig.body[kPelvis];
+    int steps = max(1, int(std::ceil(seconds * 120.0f)));
+    float dt = seconds / steps;
+    for (int k = 0; k < steps && dt > 1.0e-6f; ++k) {
+        // Joint motors only set relative orientations. Stabilise absolute
+        // pitch and roll with a bounded restoring torque at the pelvis.
+        Quat error = (target[kPelvis] * bi.GetRotation(pelvis).Conjugated()).EnsureWPositive();
+        Vec3 torque = error.GetXYZ() * 650.0f - bi.GetAngularVelocity(pelvis) * 32.0f;
+        bi.AddTorque(pelvis, torque.NormalizedOr(Vec3::sZero()) * min(torque.Length(), 165.0f));
+        if (system->Update(dt, 1, g_temp, g_jobs) != EPhysicsUpdateError::None) {
+            game_log("active ragdoll solver failed");
+            stop();
+            return {};
+        }
+        out.speed = outward_speed();
+        if (!(out.speed >= -0.02f && out.speed < 10.0f)) {
+            game_log("active ragdoll invalid velocity %.3f", out.speed);
+            stop();
+            return {};
+        }
+        out.travel += max(0.0f, out.speed) * dt;
+    }
+    elapsed += seconds;
+    distance += out.travel;
+    out.speed = max(0.0f, outward_speed());
+    out.chest = (bi.GetRotation(rig.body[kTorso]) * target[kTorso].Conjugated()).Normalized().EnsureWPositive();
+    return out;
+}
+
+Vec3 drive(const Pose& pose, Quat delta[RAGDOLL_PARTS]) {
+    motors(pose);
+    Quat actual[RAGDOLL_PARTS];
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        actual[i] = system->GetBodyInterface().GetRotation(rig.body[i]);
+        int parent = kBoneParent[i];
+        Quat physical = parent < 0 ? actual[i] : actual[parent].Conjugated() * actual[i];
+        Quat wanted = parent < 0 ? target[i] : target[parent].Conjugated() * target[i];
+        delta[i] = (physical * wanted.Conjugated()).Normalized().EnsureWPositive();
+    }
+    return (rig.axis_a[kPelvis] + rig.axis_b[kPelvis]) * 0.5f;
+}
+} // namespace active
+
+extern "C" void ragdoll_rise_animation(void* player, int lower) {
+    if (lower < 0)
+        return; // the upper track changed independently
+    load_getups();
+    RiseCapture& c = g_capture;
+    int id = lower % 70;
+    if (c.player && c.player == player && c.clip.id == id)
+        return;
+    if (c.player && c.player == player && c.clip.count >= 5 && !game_is_dead(player)) {
+        const RiseClip& clip = c.clip;
+        float low = clip.frame[0].hips.GetY(), high = clip.frame[clip.count - 1].hips.GetY();
+        // The game can switch to running or aiming mid-extension.
+        // The last get-up key then has hips at 0.53..0.67 m. Keep the
+        // push and blend the remaining extension into the actor's pose.
+        bool complete = low < 0.65f && high - low > 0.25f &&
+            ((clip.duration() >= 0.14f && high > 0.68f) || (clip.duration() >= 0.40f && high > 0.44f));
+        game_log("knock rise capture %d %s frames %d span %.3f hips %.3f..%.3f face %.2f side %.2f",
+            clip.id, complete ? "ready" : "incomplete", clip.count, clip.duration(), low, high,
+            clip.face.GetY(), clip.across.GetY());
+        if (complete)
+            g_rises[clip.id - 34] = clip;
+    }
+    c.player = nullptr;
+    // Four landing directions in each of the player's weapon sets.
+    if (id < 34 || id > 37 || lower > 247 || g_rises[id - 34].count ||
+        !player || game_is_dead(player) || !game_skeleton(player, &c.skel))
+        return;
+    c.player = player;
+    c.age = 0;
+    c.clip.id = id;
+    c.clip.count = 0;
+    c.clip.quality = FLT_MAX;
+    c.clip.brace = 0;
+    game_log("knock rise observing %d", lower);
+}
+
+extern "C" void ragdoll_record_rise(void* top) {
+    RiseCapture& c = g_capture;
+    const GameSkeleton& s = c.skel;
+    if (!c.player || s.top != top)
+        return;
+    RiseClip& clip = c.clip;
+    if (game_player() != c.player || ragdoll_downed(c.player) || game_is_dead(c.player) ||
+        !game_skeleton_matches(c.player, &s)) {
+        c.player = nullptr;
+        return;
+    }
+    if (!clip.count)
+        c.age = 0;
+    else if (c.age - clip.duration() < 1.0f / 60.0f)
+        return;
+    if (clip.count >= (int)std::size(clip.frame) || (clip.count && c.age - clip.duration() > 0.125f)) {
+        c.player = nullptr;
+        return;
+    }
+    Mat44 model[RAG_MAX_NODES];
+    for (int n = 0; n < s.count; ++n) {
+        float m[12];
+        game_read_local(s.node[n], m);
+        model[n] = n ? model[s.parent[n]] * load(m) : load(m);
+    }
+    if (!append_rise(clip, model, s.part, c.age))
+        c.player = nullptr;
+}
+
 extern "C" void ragdoll_drop_all(void) {
+    ragdoll_camera_done();
+    g_capture.player = nullptr;
     g_player_walk.known = false;
     for (Doll& d : g_doll)
         destroy(d);
@@ -1752,21 +3063,153 @@ extern "C" void ragdoll_drop_all(void) {
 }
 
 extern "C" int ragdoll_has(void* character) {
-    return find(character) >= 0;
+    int slot = find(character);
+    return slot >= 0 && !g_doll[slot].down;
 }
 
-extern "C" int ragdoll_spawn(void* character, float follow) {
+extern "C" int ragdoll_downed(void* character) {
     int slot = find(character);
-    if (slot >= 0)
+    return slot >= 0 && g_doll[slot].down && valid_owner(g_doll[slot]);
+}
+
+extern "C" int ragdoll_camera_target(void* player, float target[3]) {
+    int slot = find(player);
+    if (slot < 0)
+        return 0;
+    const Doll& d = g_doll[slot];
+    if (!d.down || !d.drawn || !d.rise.player || !valid_owner(d))
+        return 0;
+    for (int i = 0; i < 3; ++i)
+        target[i] = d.rise.focus[i];
+    return 1;
+}
+
+extern "C" int ragdoll_camera_landed(void* player) {
+    return player && g_cameraOwner == player && !g_cameraLevel.IsInvalid();
+}
+
+extern "C" void ragdoll_camera_done(void) {
+    drop_body(g_cameraLevel);
+    g_cameraOwner = nullptr;
+}
+
+// Keep the lens on the clear side of walls, including when a blast
+// pushes the torso farther than the standing capsule can travel.
+extern "C" int ragdoll_camera_clear(void* player, const float eye[3], float to[3]) {
+    int slot = find(player);
+    BodyID level;
+    if (slot >= 0 && g_doll[slot].down && g_doll[slot].rise.player)
+        level = g_doll[slot].level;
+    else if (ragdoll_camera_landed(player))
+        level = g_cameraLevel;
+    if (level.IsInvalid())
+        return 0;
+    Vec3 start(eye[0], eye[1], eye[2]);
+    Vec3 delta = Vec3(to[0], to[1], to[2]) - start;
+    float length = delta.Length();
+    if (!(length > 0.0001f && length < 6.0f))
+        return 0;
+    SphereShape lens(0.10f);
+    lens.SetEmbedded();
+    RShapeCast sweep(&lens, Vec3::sReplicate(1), RMat44::sTranslation(start), delta);
+    ShapeCastSettings settings;
+    settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+    ClosestHitCollisionCollector<CastShapeCollector> hit;
+    g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, start, hit, {}, {}, OnlyBody(level));
+    if (hit.HadHit())
+        delta *= max(0.0f, hit.mHit.mFraction - 0.025f / length);
+    Vec3 result = start + delta;
+    for (int i = 0; i < 3; ++i)
+        to[i] = result[i];
+    return 1;
+}
+
+// Keep native jump gravity running until the controller actually lands.
+// The rendered model and camera are already following the Jolt simulation.
+extern "C" int ragdoll_landing(void* player, const float controller[3]) {
+    int slot = find(player);
+    if (slot < 0)
+        return 0;
+    Doll& d = g_doll[slot];
+    Rise& r = d.rise;
+    if (!d.down || !r.player || !r.airborne)
+        return 0;
+    Vec3 feet(controller[0], controller[1] - 0.975f, controller[2]);
+    if ((feet - r.feet).Length() < 5.0f) {
+        r.feet.SetX(feet.GetX());
+        r.feet.SetZ(feet.GetZ());
+    }
+    if (feet.GetY() <= d.floor_y + 0.01f || d.age >= kRiseAt + r.delay - 0.14f) {
+        r.airborne = false;
+        game_log("knock player landing %p t %.3f floor gap %.3f", player, d.age, feet.GetY() - d.floor_y);
+    }
+    return r.airborne;
+}
+
+extern "C" void ragdoll_release_down(void) {
+    ragdoll_camera_done();
+    g_capture.player = nullptr;
+    for (Doll& d : g_doll)
+        if (d.live && d.down)
+            destroy(d);
+}
+
+static void release_brace(Doll& d) {
+    for (int i : {kLoLegR, kLoLegL, kLoArmR, kLoArmL})
+        if (d.constraint[i])
+            static_cast<HingeConstraint*>(d.constraint[i])->SetMotorState(EMotorState::Off);
+}
+
+static void interrupt_rise(Doll& d) {
+    if (!d.drawn || d.rise.shownAt < 0)
+        return; // still falling, the simulated bodies already have the correct momentum
+    BodyInterface& bi = g_world->GetBodyInterface();
+    float moved = (body_matrix(d.body[kPelvis]).GetTranslation() - d.sample[kPelvis].GetTranslation()).Length();
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        if (d.body[i].IsInvalid())
+            continue;
+        // The animation can carry non-uniform bone scale. Keep that
+        // residual in the bone offset, outside Jolt's rigid transform.
+        Quat rotation = rotation_of(d.sample[i]);
+        Vec3 pivot = d.sample[i].GetTranslation();
+        d.offset[i] = Mat44::sRotationTranslation(rotation, pivot).InversedRotationTranslation() * d.sample[i];
+        bi.SetPositionAndRotation(d.body[i], pivot, rotation, EActivation::Activate);
+        Vec3 arm = Vec3(bi.GetCenterOfMassPosition(d.body[i])) - d.sample[i].GetTranslation();
+        bi.SetLinearAndAngularVelocity(d.body[i], d.flying[i] + d.turning[i].Cross(arm), d.turning[i]);
+    }
+    d.ragdoll->ResetWarmStart();
+    d.last = d.over = body_matrix(d.body[kPelvis]).GetTranslation();
+    remember(d);
+    game_log("knock interrupt %p rise %.3f pelvis shift %.3f speed %.3f", d.character,
+        d.rise.shownAt, moved, d.flying[kPelvis].Length());
+}
+
+static int spawn_doll(void* character, float follow, bool down) {
+    int slot = find(character);
+    if (slot >= 0) {
+        if (down)
+            return 0;
+        // A real kill during a fall keeps the existing bodies and velocities.
+        // No recovery and no second spawn at the standing pose.
+        Doll& prior = g_doll[slot];
+        if (prior.down) {
+            release_brace(prior);
+            interrupt_rise(prior);
+            prior.down = false;
+            game_log("knock transferred to death %p t %.3f", character, prior.age);
+        }
         return 1;
+    }
     for (int i = 0; i < kMaxDolls; i++) {
         if (!g_doll[i].live) {
             slot = i;
             break;
         }
-        if (slot < 0 || g_doll[i].born < g_doll[slot].born)
+        if (!down && (slot < 0 || g_doll[i].born < g_doll[slot].born))
             slot = i;
     }
+    if (slot < 0)
+        return 0;
     ensure_world();
     g_world->SetGravity(Vec3(0.0f, -kGravity * config_gravity(), 0.0f));
     Doll& d = g_doll[slot];
@@ -1787,6 +3230,7 @@ extern "C" int ragdoll_spawn(void* character, float follow) {
     }
     d.character = character;
     d.live = true;
+    d.down = down;
     d.built = false;
     d.born = ++g_born;
     d.checked = false;
@@ -1812,6 +3256,8 @@ extern "C" int ragdoll_spawn(void* character, float follow) {
 
     float placement[12];
     bool known = game_placement(d.skel.top, placement) != 0;
+    if (known && down)
+        d.rise.feet = load(placement).GetTranslation();
     /* The model origin is between the feet, so it is the floor under the corpse. */
     if (known)
         d.floor_y = placement[10];
@@ -1819,9 +3265,167 @@ extern "C" int ragdoll_spawn(void* character, float follow) {
         watch_animation(d, placement);
     else if (known && !build(d, placement))
         destroy(d);
+    else if (!known && down)
+        destroy(d);
     else if (!known)
         game_log("rag %p waits for its first draw", character);
     return d.live;
+}
+
+extern "C" int ragdoll_spawn(void* character, float follow) {
+    return spawn_doll(character, follow, false);
+}
+
+static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool explosion) {
+    if (d.character == game_player())
+        ragdoll_camera_done();
+    BodyInterface& bi = g_world->GetBodyInterface();
+    Vec3 right = Vec3(bi.GetPosition(d.body[kUpLegR]) - bi.GetPosition(d.body[kUpLegL]));
+    right.SetY(0);
+    right = right.NormalizedOr(Vec3::sAxisX());
+    int lead = along.Dot(right) < 0 ? kUpLegR : kUpLegL;
+    d.rise.clip = nullptr;
+    d.rise.ready = d.rise.checked = d.rise.landed = false;
+    d.rise.onBack = d.rise.propped = d.rise.upright = false;
+    d.rise.over = 0;
+    d.rise.worst = 0;
+    d.rise.player = d.character == game_player();
+    d.rise.blast = explosion;
+    d.rise.airborne = false;
+    d.rise.delay = explosion ? 0.16f : 0.0f;
+    d.rise.quiet = 0;
+    d.rise.nextLanding = 0;
+    d.rise.shownAt = -1;
+    d.rise.initialFeet = d.rise.feet;
+    d.rise.pelvis = Vec3(bi.GetPosition(d.body[kPelvis]));
+
+    if (d.rise.player) {
+        // The player takes the same free pressure wave as a loose body.
+        // No pose targets or bracing motors until he is down. The
+        // different velocities at the extremities let the joints yield.
+        release_brace(d);
+        Vec3 wave = along * (1.16f + 2.64f * strength) + Vec3::sAxisY() * (0.95f + 1.50f * strength);
+        apply_blow(d, wave, 1.95f);
+        flail(d, 0.40f + 0.32f * strength);
+        return;
+    }
+
+    // Load the struck segments. Let the constraints transmit the impulse
+    // to the head and arms. The near knee buckles first.
+    auto brace = [&](int part, float angle, float torque) {
+        auto* c = static_cast<HingeConstraint*>(d.constraint[part]);
+        if (!c)
+            return;
+        MotorSettings motor(3.8f, 0.90f);
+        motor.SetTorqueLimit(torque);
+        c->GetMotorSettings() = motor;
+        c->SetTargetAngle(DegreesToRadians(angle));
+        c->SetMotorState(EMotorState::Position);
+    };
+    for (int thigh : {kUpLegR, kUpLegL}) {
+        int shin = thigh + 1;
+        if (!d.constraint[shin])
+            continue;
+        bool nearSide = thigh == lead;
+        brace(shin, nearSide ? 106.0f : 58.0f, nearSide ? 90.0f : 60.0f);
+        Vec3 axis = bi.GetRotation(d.body[thigh]) * d.joint[shin].axis;
+        swing(d, thigh, thigh + 2, Vec3(bi.GetPosition(d.body[thigh])), axis * (nearSide ? -2.6f : -0.9f));
+        if (low)
+            bi.AddImpulse(d.body[shin], (along * (nearSide ? 31.0f : 23.0f) + Vec3(0, 6, 0)) * strength);
+    }
+    brace(kLoArmR, lead == kUpLegR ? 80.0f : 43.0f, 23.0f);
+    brace(kLoArmL, lead == kUpLegL ? 80.0f : 43.0f, 23.0f);
+    // A small whole-body launch unloads the feet. The separate shoulder
+    // or shin impulse above/below the centre of mass still turns the body.
+    Vec3 launch = along * (0.53f + 0.49f * strength) + Vec3::sAxisY() * (0.63f + 0.48f * strength);
+    if (explosion)
+        launch = along * (0.56f + 1.50f * strength) + Vec3::sAxisY() * (0.55f + 1.35f * strength);
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        if (!d.body[i].IsInvalid())
+            bi.AddImpulse(d.body[i], launch * kMass[i]);
+    bi.AddImpulse(d.body[kPelvis], along * (low ? 8.0f : 14.0f) * strength + Vec3(0, -5, 0));
+    if (!low) {
+        Vec3 side = right * (lead == kUpLegR ? 0.085f : -0.085f);
+        RVec3 hit = bi.GetCenterOfMassPosition(d.body[kTorso]) + Vec3(0, 0.06f, 0) + side;
+        bi.AddImpulse(d.body[kTorso], (along * 85.0f + Vec3(0, -12, 0)) * strength, hit);
+    }
+}
+
+extern "C" int ragdoll_knock(void* character, const float direction[3], float speed, int low) {
+    if (!config_knockdown() || !character || character == game_player() || game_is_dead(character) ||
+        !direction || !(speed > 0) || find(character) >= 0)
+        return 0;
+    Vec3 along(direction[0], 0, direction[2]);
+    if (!(along.LengthSq() > 0.01f) || !spawn_doll(character, 0, true))
+        return 0;
+    launch_knock(g_doll[find(character)], along.Normalized(), Clamp(speed / 6.0f, 0.35f, 1.25f), low != 0, false);
+    return 1;
+}
+
+extern "C" int ragdoll_blast_knock(void* character, const float center[3], float strength) {
+    bool player = character == game_player();
+    if (!config_any_blast(player) || !character || game_is_dead(character) || !(strength > 0))
+        return 0;
+    int slot = find(character);
+    bool repeat = slot >= 0;
+    if (repeat) {
+        if (!ragdoll_downed(character) || !g_doll[slot].built)
+            return 0;
+    } else {
+        if (!spawn_doll(character, 0, true))
+            return 0;
+        slot = find(character);
+    }
+    Doll& d = g_doll[slot];
+    Vec3 pelvis = body_matrix(d.body[kPelvis]).GetTranslation();
+    if (!d.scanned)
+        add_level(d, pelvis);
+    Vec3 away;
+    float distance = -1;
+    if (center) {
+        Wave wave;
+        wave.center = Vec3(center[0], center[1], center[2]);
+        away = pelvis - wave.center;
+        distance = away.Length();
+        if (!(distance < 10.8f) || sheltered(d, wave, pelvis)) {
+            game_log("knock blast blocked %p at %.2f m", character, distance);
+            if (!repeat)
+                destroy(d);
+            return 0;
+        }
+    } else {
+        // A script supplied only damage. Recoil backwards relative to
+        // this actor instead of guessing an explosion at a world point.
+        Vec3 right = body_matrix(d.body[kUpLegR]).GetTranslation() - body_matrix(d.body[kUpLegL]).GetTranslation();
+        away = Vec3::sAxisY().Cross(right);
+    }
+    if (repeat) {
+        interrupt_rise(d);
+        d.age = 0;
+        d.next_log = 0.5f;
+    }
+    away.SetY(0);
+    // The full corpse wave can send a body across the room. Keep living
+    // characters within reach of a safe place to stand and their camera.
+    float attenuation = Clamp(1.0f - 0.08f * (distance - 2.0f), 0.30f, 1.0f);
+    float scale = Clamp(strength * attenuation / 2.5f, 0.24f, 1.10f);
+    launch_knock(d, away.NormalizedOr(Vec3::sAxisZ()), scale, false, true);
+    if (player && !d.level.IsInvalid()) {
+        Rise& r = d.rise;
+        float below = floor_below(d, r.feet + Vec3(0, 0.12f, 0), 5.2f);
+        if (below > 0.30f) {
+            float height = below - 0.12f;
+            r.airborne = true;
+            r.delay += min(0.9f, height * 0.17f);
+            r.feet.SetY(r.feet.GetY() - height);
+            r.initialFeet = r.feet;
+            d.floor_y = r.feet.GetY();
+            game_log("knock blast airborne %p height %.3f delay %.3f", character, height, r.delay);
+        }
+    }
+    game_log("knock blast hit %p%s at %.2f m scale %.2f repeat %d", character,
+        player ? " (player)" : "", distance, scale, repeat);
+    return 1;
 }
 
 extern "C" void ragdoll_moving(void* character, const float velocity[3]) {
@@ -1921,7 +3525,7 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
     for (Doll& d : g_doll) {
         if (!d.live || d.skel.top != top)
             continue;
-        if (!game_skeleton_alive(d.character, &d.skel)) {
+        if (!valid_owner(d)) {
             game_log("rag %p released: %s", d.character, why_gone(d));
             destroy(d);
             continue;
@@ -1987,8 +3591,12 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         /* The engine culls by the model position, so keep it with the body. */
         Mat44 anchor = load(placement);
         Vec3 pelvis = desired[kPelvis].GetTranslation();
-        anchor.SetTranslation(Vec3(pelvis.GetX(), pelvis.GetY() - 0.3f, pelvis.GetZ()));
-        pose(d, anchor, desired, true, world, nullptr, nullptr);
+        if (d.down) {
+            down_pose(d, anchor, desired, true, world);
+        } else {
+            anchor.SetTranslation(Vec3(pelvis.GetX(), pelvis.GetY() - 0.3f, pelvis.GetZ()));
+            pose(d, anchor, desired, true, world, nullptr, nullptr);
+        }
         store(anchor, d.anchor);
         d.drawn = true;
         if (!d.checked) {
@@ -2014,7 +3622,7 @@ extern "C" int ragdoll_bone(void* character, const char* name, const float place
     if (slot < 0 || !g_doll[slot].drawn)
         return 0;
     Doll& d = g_doll[slot];
-    if (!game_skeleton_alive(d.character, &d.skel))
+    if (!valid_owner(d))
         return 0;
     for (int n = 0; n < d.skel.count; n++) {
         if (_stricmp(d.name[n], name))
@@ -2024,7 +3632,10 @@ extern "C" int ragdoll_bone(void* character, const char* name, const float place
         for (int i = 0; i < RAGDOLL_PARTS; i++)
             if (!d.body[i].IsInvalid())
                 desired[i] = shown_matrix(d, i) * d.offset[i];
-        pose(d, load(d.anchor), desired, false, world, nullptr, nullptr);
+        if (d.down)
+            down_pose(d, load(d.anchor), desired, false, world);
+        else
+            pose(d, load(d.anchor), desired, false, world, nullptr, nullptr);
         store(place ? load(place).InversedRotationTranslation() * world[n] : world[n], m);
         return 1;
     }
@@ -2126,13 +3737,15 @@ void hold_inside(Doll& d) {
 } // namespace
 
 extern "C" void ragdoll_advance(float seconds) {
+    if (g_capture.player && seconds > 0 && (g_capture.age += seconds) > 2.1f)
+        g_capture.player = nullptr;
     if (!g_world || !(seconds > 0.0f))
         return;
     Timed timed(STAT_PHYSICS);
     /* The game revives the dead, and a level change or a loaded save frees the
        characters we hold. */
     for (Doll& d : g_doll) {
-        if (d.live && !game_skeleton_alive(d.character, &d.skel)) {
+        if (d.live && !valid_owner(d)) {
             game_log("rag %p gone: %s", d.character, why_gone(d));
             destroy(d);
         }
@@ -2189,6 +3802,37 @@ extern "C" void ragdoll_advance(float seconds) {
             if (!d.live || !d.built)
                 continue;
             d.age += kStep;
+            if (d.down && d.rise.player && !d.rise.ready && d.age >= 0.5f && d.age < kRiseAt + d.rise.delay) {
+                // Stay fully simulated through the first bounce. Wait
+                // for both the hips and the trunk to slow near the floor.
+                Rise& r = d.rise;
+                BodyInterface& bi = g_world->GetBodyInterface();
+                float speed = max(bi.GetLinearVelocity(d.body[kPelvis]).Length(),
+                    bi.GetLinearVelocity(d.body[kTorso]).Length());
+                bool resting = speed < 1.05f && lying(d, body_matrix(d.body[kPelvis]).GetTranslation());
+                r.quiet = resting ? r.quiet + kStep : 0.0f;
+                if (r.quiet < 0.15f)
+                    r.delay = max(r.delay, min(1.50f, d.age + 0.16f - kRiseAt));
+            }
+            if (d.down && !d.rise.player && d.age >= kBraceTime && d.age - kStep < kBraceTime) {
+                release_brace(d);
+                auto angle = [&](int i) {
+                    auto* c = static_cast<HingeConstraint*>(d.constraint[i]);
+                    return c ? RadiansToDegrees(c->GetCurrentAngle()) : 0.0f;
+                };
+                game_log("knock bend %p knees %.1f %.1f elbows %.1f %.1f", d.character,
+                    angle(kLoLegR), angle(kLoLegL), angle(kLoArmR), angle(kLoArmL));
+            }
+            if (d.down && d.age >= kRiseAt + d.rise.delay + rise_length(d.rise)) {
+                if (d.rise.player && d.drawn && !d.level.IsInvalid()) {
+                    ragdoll_camera_done();
+                    g_cameraOwner = d.character;
+                    g_cameraLevel = d.level;
+                    d.level = BodyID();
+                }
+                destroy(d);
+                continue;
+            }
             if (d.ease > 0.0f) {
                 d.ease -= kStep;
                 set_limits(d, max(d.ease, 0.0f) / kEase);
@@ -2208,7 +3852,13 @@ extern "C" void ragdoll_advance(float seconds) {
     /* Too slow a machine falls behind: that time is given up. */
     g_ahead = max(g_ahead, 0.0f);
     for (Doll& d : g_doll) {
-        if (!d.live || !d.built || !game_skeleton_alive(d.character, &d.skel))
+        if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready &&
+            (d.rise.player || d.age < kRiseAt + d.rise.delay)) {
+            bool landing = d.age >= 0.63f + d.rise.delay;
+            if (d.rise.player || landing)
+                settle_knock(d, seconds, landing);
+        }
+        if (!d.live || d.down || !d.built || !game_skeleton_alive(d.character, &d.skel))
             continue;
         Vec3 pelvis = shown_matrix(d, kPelvis).GetTranslation();
         float at[3] = { pelvis.GetX(), pelvis.GetY(), pelvis.GetZ() };
@@ -2301,7 +3951,9 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
     w.rim = rim;
     w.lift = lift;
     for (Doll& d : g_doll) {
-        if (!d.live)
+        // A surviving target gets one bounded impulse on its next draw.
+        // A fatal hit has already converted the rig into a normal corpse.
+        if (!d.live || (d.down && bursting))
             continue;
         if (d.built) {
             Vec3 pelvis = body_matrix(d.body[kPelvis]).GetTranslation();
