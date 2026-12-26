@@ -14,6 +14,7 @@ extern "C" {
 void config_load(const wchar_t* path);
 /* Whether the log file is wanted. Off until a file turns it on. */
 int config_log(void);
+int config_weapon_physics(void);
 /* Keep the player's takeoff consistent at high frame rates. */
 int config_high_fps_fix(void);
 /* Height multiplier for ordinary jumps (0) or shoot dodges (1) at any FPS. */

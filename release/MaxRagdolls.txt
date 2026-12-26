@@ -47,6 +47,22 @@ any frame rate with either value. JumpHeight controls ordinary jumps.
 ShootDodgeHeight controls shoot dodges in all directions. Both accept 0.25
 to 2.0. Use 1.0 for original height or 2.0 for double height.
 
+[WeaponPhysics]
+Enabled=1
+
+Experimental enemy weapon physics. Shoot a gun out of an enemy's hand
+or hit a dropped gun to move it. Max and the former owner can pick it up
+with its remaining rounds. Enemies draw a spare if they have one.
+Otherwise they turn and run for their gun or a loaded weapon another
+enemy dropped nearby. Max takes what fits. With full ammunition he can
+still pick up a missing gun or a second pistol. Listen for the pickup
+sound and check the HUD.
+Level placements stay unchanged. Set Enabled=0 to disable disarming,
+physical drops, ammo tracking and recovery together.
+
+All eight settings in [ShootDodge] and [Knockdown] default to 0. The
+examples below show how to enable them. Existing INI values take priority.
+
 For experimental shoot dodge collisions, set Enabled=1 under [ShootDodge].
 Add these lines if your file predates the option.
 

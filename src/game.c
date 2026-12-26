@@ -32,7 +32,18 @@
 #include "config.h"
 #include "stats.h"
 #include "version.h"
+#include "weapon.h"
 #include "MinHook.h"
+
+static int g_weapon_enabled;
+static void guns_clear(void);
+static struct GunOwner* guns_actor(void* actor);
+static void guns_finish_actor(struct GunOwner* owner, void* actor);
+static void guns_death(void* actor);
+static void guns_frame(float dt);
+static int gun_hit(void* actor, void* shooter, const char* bone);
+static void gun_mount(void* actor, const char* bone, const float place[12], const float relative[12]);
+static void gun_idle(void* anims, void** lower, void** upper, unsigned char* copies);
 
 enum {
     kDieRva = 0x002963F0,         /* X_Character: dies, whatever the reason */
@@ -174,9 +185,14 @@ enum {
     kSkinRadius = 0x4C,   /* CapsuleRadius */
     kAutoAimTarget = 0x71,
     kUpdateEquipment = 0x21D,
+    kChoiceTransition = 0x01,
+    kChoiceBlend = 0x05,
     kChoiceStarts = 0x09, /* an animation chosen for him: it is to be started, */
     kChoiceNumber = 0x0A, /* its number, */
+    kChoiceTime = 0x16,
     kChoiceSpeaks = 0x1C, /* and its messages, sounds among them, start as well */
+    kChoiceMessageNumber = 0x1D,
+    kChoiceBytes = 0x25, /* final field is the message time at +0x21 */
     kShotAxesOff = 0x6D,  /* projectile's placed object, rotation followed by position */
     kShotPosOff = 0x91,   /* projectile: place in the level */
     kShotRoomOff = 0x9D,  /* and its room */
@@ -965,6 +981,7 @@ static void rooms_sync(const void* room) {
             game_log("dive stop: level changed");
         dive_reset();
         knock_reset();
+        guns_clear();
         ragdoll_drop_all();
         memset(g_place, 0, sizeof g_place);
         memset(g_carried, 0, sizeof g_carried);
@@ -1492,6 +1509,7 @@ static void model_added(void* object, void* container) {
     if (m[9] == 0.0f && m[10] == 0.0f && m[11] == 0.0f)
         return;
     g_scene = container;
+    if (g_weapon_enabled) weapon_collect_level();
     rooms_compose(g_draw, m, m);
     remember_placement(object, m);
     if (g_knock_enabled) {
@@ -1614,6 +1632,8 @@ static void bone_asked(void* character, const char* name, float* out, const unsi
         game_log("live bone %p %s engine %.2f %.2f %.2f own %.2f %.2f %.2f axes differ %.2f", character, bone,
             back[9], back[10], back[11], ours[9], ours[10], ours[11], turn);
     }
+    if (g_weapon_enabled && character != g_player && rd(out, game, 48))
+        gun_mount(character, bone, place, game);
 }
 
 static void __fastcall bone_detour(void* character, void* edx, const char* name, float* out, int flag) {
@@ -2074,6 +2094,9 @@ static void jump_after_move(const unsigned char* actor) {
    clock and equipment remain live. No persistent input flag to clear. */
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
     float radius, at[3];
+    struct GunOwner* runner = NULL;
+    if (g_weapon_enabled && actor != g_player)
+        runner = guns_actor(actor);
     if (g_knock_enabled && ragdoll_downed(actor)) {
         // The normal tick queues a separate weapon pass. Retain that pass
         // while actions are suspended. It queries both hand mounts through
@@ -2109,6 +2132,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         return;
     }
     g_character_tick(actor, edx, time);
+    if (runner)
+        guns_finish_actor(runner, actor);
     if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
         knock_candidate(actor, at, radius);
 }
@@ -2146,6 +2171,7 @@ static void after_camera(const void* time) {
     }
     policy_frame(dt);
     ragdoll_advance(dt);
+    if (g_weapon_enabled && dt > 0) guns_frame(dt);
     follow_fall();
     stats_leave();
 }
@@ -2207,6 +2233,7 @@ static void trace_dive_play(void* anims, const void* lower, const void* upper, i
    the same animation again nor another one. */
 static void __fastcall play_detour(void* anims, void* edx, void* lower, void* upper, int keep, int turn) {
     static int said;
+    unsigned char copies[2 * kChoiceBytes];
     int i, a, b, any;
     stats_enter(STAT_HOOKS);
     any = starts(lower, &a);
@@ -2247,6 +2274,8 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
         stats_leave();
         return;
     }
+    if (g_weapon_enabled && anims)
+        gun_idle(anims, &lower, &upper, copies);
     stats_leave();
     g_play(anims, edx, lower, upper, keep, turn);
 }
@@ -2263,6 +2292,7 @@ static void __fastcall die_detour(void* character, void* edx) {
         knock_reset();
     }
     if (!marked_dead(character)) {
+        if (g_weapon_enabled && character != g_player) guns_death(character);
         if (g_settle && still_dead(character)) {
             game_log("rag %p would die again, still the same corpse", character);
             g_settle(character, NULL, 1);
@@ -2378,6 +2408,10 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
     note_man(character);
     note_man(shooter);
     if (health_of(character, &hp)) {
+        if (g_weapon_enabled && hp > 0 && damage > 0 && (type == 0 || type == 1) && gun_hit(character, shooter, name)) {
+            stats_leave();
+            return 0;
+        }
         policy_on_bullet(character, shooter, game_is_dead(character), hp, damage, type, name);
         corpse = hp <= 0.0f && (marked_dead(character) || still_dead(character));
     }
@@ -2575,11 +2609,18 @@ static int shot_way(const void* projectile, float out[3]) {
     return 1;
 }
 
+#include "weapon_game.inl"
+
 static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
     float from[3], to[3], way[3] = { 0, 0, 0 };
     unsigned owner = 0, player = 0;
     int known, by_player, result, aimed;
+    struct GunRay outer = g_gun_ray;
     stats_enter(STAT_HOOKS);
+    if (g_weapon_enabled && gun_in_flight(projectile)) {
+        stats_leave();
+        return 0;
+    }
     if (!is_bullet(projectile)) {
         stats_leave();
         return g_flight(projectile, edx, time);
@@ -2592,10 +2633,15 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
         && rd((const unsigned char*)g_player + kIdOff, &player, 4) && owner == player;
     policy_flight_begin(projectile, known ? from : NULL, by_player, by_player ? 0 : shooter_weapon(projectile),
         aimed ? way : NULL);
+    if (g_weapon_enabled) gun_ray_begin(projectile, time, known && aimed, from, way);
     stats_leave();
     result = g_flight(projectile, edx, time);
     stats_enter(STAT_HOOKS);
     known = known && shot_place(projectile, to);
+    if (g_weapon_enabled) {
+        if (known) gun_ray_end(projectile, from, to, by_player);
+        g_gun_ray = outer;
+    }
     if (known && (from[0] != to[0] || from[1] != to[1] || from[2] != to[2])) {
         /* The first few moves go to the log, to check the shooter is known. */
         static int said;
@@ -2682,9 +2728,14 @@ static void install_hooks(void) {
         game_log("jump height %s normal %.3f shoot dodge %.3f", height ? "on" : "off (missing hooks)",
             config_jump_height(0), config_jump_height(1));
     }
-    if (camera && die && (knock || config_high_fps_fix()))
+    if (camera && die && (knock || config_high_fps_fix() || config_weapon_physics()))
         tick = install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
             (void*)character_tick_detour, (void**)&g_character_tick);
+    if (config_weapon_physics()) {
+        g_weapon_enabled = tick && bullet && flight && view && add && g_set_place && g_refresh &&
+            g_mesh && g_mesh_count && g_create_projectile && guns_install();
+        game_log("weapon physics %s", g_weapon_enabled ? "on" : "off (missing game functions)");
+    }
     if (config_high_fps_fix()) {
         g_jump_enabled = tick && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
             find_sig(kJumpTimerRva, kJumpTimerSig, sizeof kJumpTimerSig) &&

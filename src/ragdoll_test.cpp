@@ -27,6 +27,7 @@ extern "C" {
 #include "ragdoll.h"
 #include "park.h"
 #include "rooms.h"
+#include "weapon.h"
 }
 
 namespace {
@@ -1500,6 +1501,7 @@ void write_ini(const wchar_t* path, const char* text) {
 
 /* What a player starts with. */
 void defaults(const char* what) {
+    check(config_weapon_physics(), "weapon physics defaults to on");
     bool push = true;
     for (int i = 0; i < 16; i++)
         push = push && config_push(i) == 2.5f;
@@ -3366,12 +3368,18 @@ void settings() {
         "new INI enables the high FPS jump fix");
     check(GetPrivateProfileIntW(L"PhysicsFixes", L"JumpHeight", -1, path) == 1 &&
         GetPrivateProfileIntW(L"PhysicsFixes", L"ShootDodgeHeight", -1, path) == 2, "new file documents both heights");
-    check(GetPrivateProfileIntW(L"ShootDodge", L"Enabled", -1, path) == 0, "new file documents shoot dodges");
-    check(GetPrivateProfileIntW(L"ShootDodge", L"ActiveRagdoll", -1, path) == 0, "new file defaults to standard rebound");
-    check(GetPrivateProfileIntW(L"Knockdown", L"Enabled", -1, path) == 0, "enemy knockdown is opt-in");
-    check(GetPrivateProfileIntW(L"Knockdown", L"GrenadeImpact", -1, path) == 0, "grenade contact is opt-in");
-    check(GetPrivateProfileIntW(L"Knockdown", L"GrenadeBlastEnemies", -1, path) == 0 &&
-        GetPrivateProfileIntW(L"Knockdown", L"GrenadeBlastPlayer", -1, path) == 0, "blast reactions are opt-in");
+    check(GetPrivateProfileIntW(L"WeaponPhysics", L"Enabled", -1, path) == 1, "new INI enables weapon physics");
+    for (auto key : {L"Enabled", L"ActiveRagdoll"})
+        check(GetPrivateProfileIntW(L"ShootDodge", key, -1, path) == 0, "new INI leaves shoot dodge reactions off");
+    for (auto key : {L"Enabled", L"GrenadeImpact", L"GrenadeBlastEnemies", L"GrenadeBlastPlayer",
+                     L"ObjectBlastEnemies", L"ObjectBlastPlayer"})
+        check(GetPrivateProfileIntW(L"Knockdown", key, -1, path) == 0, "new INI leaves knockdown reactions off");
+    write_file(path, "[ShootDodge]\r\nEnabled=1\r\nActiveRagdoll=1\r\n[Knockdown]\r\nEnabled=1\r\n"
+        "GrenadeImpact=1\r\nGrenadeBlastEnemies=1\r\nGrenadeBlastPlayer=1\r\nObjectBlastEnemies=1\r\nObjectBlastPlayer=1\r\n");
+    config_load(path);
+    check(config_shoot_dodge() && config_active_ragdoll() && config_knockdown() && config_grenade_impact() &&
+        config_grenade_blast(0) && config_grenade_blast(1) && config_object_blast(0) && config_object_blast(1),
+        "explicit ones in existing files keep every reaction on");
     write_file(path, "[Impulse]\r\n");
     config_load(path);
     defaults("an empty file");
@@ -4026,6 +4034,105 @@ void death_poses() {
 
 } // namespace
 
+static void check_weapons(const wchar_t* path) {
+    float player[3] = {0,kFloor,0}, other[3] = {0,kFloor,-3};
+    float pose[12] = {1,0,0,0,1,0,0,0,1,0,kFloor+1.25f,0}, out[12];
+    float speed[3] = {0,0,5}, dir[3] = {0,0,1};
+    float a[3] = {0,kFloor+1.25f,-2}, b[3] = {0,kFloor+1.25f,2};
+    check(weapon_single(4)==3 && weapon_pair(8)==9 && !weapon_pair(5), "dual inventory mapping");
+    check(weapon_hand(a,dir,b,pose+9)==1 && weapon_hand(a,dir,pose+9,b)==0, "nearer hand wins overlap");
+    check(weapon_held(3, pose, a, dir, 2.f) >= 0 && weapon_held(3, pose, a, dir, 1.8f) < 0,
+        "held grip only blocks a bullet that reaches it");
+    float cross[3] = {1, pose[10]+.06f, .52f}, across[3] = {-1,0,0};
+    check(weapon_held(7, pose, cross, across, 2.f) > 0 && weapon_held(3, pose, cross, across, 2.f) < 0,
+        "side shot can strike an extended barrel");
+    cross[2] = -.16f;
+    check(weapon_held(3, pose, cross, across, 2.f) < 0, "forearm outside the grip is not protected");
+    write_ini(path, "[WeaponPhysics]\r\nEnabled=0\r\n");
+    config_load(path);
+    g_level_on=true;
+    check(!config_weapon_physics() && !weapon_spawn(0,3,pose,speed,nullptr), "disabled weapon physics leaves game in control");
+    write_ini(path,"");
+    config_load(path);
+    g_wall_z=-1;
+    g_level_on=false;
+    check(weapon_spawn(0,3,pose,speed,nullptr) && !weapon_spawn(0,3,pose,speed,nullptr), "first drop creates Jolt before any corpses");
+    ragdoll_advance(1/g_fps);
+    check(weapon_pose(0,out) && fabsf(out[10]-pose[10])<.001f && fabsf(out[11])<.001f,
+        "hold the drop when the game's draw list is empty");
+    g_level_on=true;
+    g_edge_z=-1;
+    weapon_collect_level();
+    check(!weapon_supported(0), "geometry in another room cannot start a drop without its floor");
+    g_edge_z=60;
+    weapon_collect_level();
+    check(weapon_supported(0), "the complete view supplies the missing floor");
+    check(weapon_reach(0,1,player,player)>1 && weapon_reach(0,0,player,player)<=1,
+        "Max can catch in flight without immediate owner pickup");
+    check(weapon_strike(a,b,1.0f)<0, "no impulse through wall");
+    check(weapon_route(0,other,player,0,dir)==1, "can approach a reachable point");
+    for (int i=0; i<frames(.27f); ++i) ragdoll_advance(1/g_fps);
+    check(weapon_pose(0,out) && out[11]>.85f && out[10]>kFloor+.5f,"weapon moves in air");
+    check(!weapon_grounded(0), "other enemies cannot intercept an airborne gun");
+    check(weapon_reach(0,1,player,player)>1, "weapon left owner's reach");
+    float l[3]={out[9]-1,out[10],out[11]},r[3]={out[9]+1,out[10],out[11]};
+    check(weapon_strike(l,r,1.25f)==0, "second bullet redirects airborne gun");
+    for (int i=0; i<frames(2.5f); ++i) ragdoll_advance(1/g_fps);
+    check(weapon_pose(0,out) && out[10]>kFloor-.01f && out[10]<kFloor+.19f && out[9]>.25f,
+        "shot redirects weapon and floor supports it");
+    float feet[3]={out[9],kFloor,out[11]};
+    check(weapon_grounded(0) && weapon_accessible(0,player) && !weapon_accessible(0,other),
+        "only a path with clear ground and no wall can lead to another enemy's gun");
+    check(weapon_reach(0,1,feet,feet)<=1, "former owner can recover at the new location");
+    float above[3] = {out[9]-.35f,out[10]+1,out[11]};
+    check(weapon_strike(above,out+9,4.7f)==0, "downward shot wakes a resting weapon");
+    for (int i=0; i<frames(.22f); ++i) ragdoll_advance(1/g_fps);
+    check(weapon_pose(0,out) && out[9]-feet[0]>.35f, "floor impact sends the gun across the floor");
+    for(int k=0;k<3;++k) l[k]=r[k]=out[9+k];
+    l[0]-=1; r[0]+=1;
+    check(weapon_strike(l,r,2.0f)==0, "shooting a resting gun wakes it");
+    weapon_retire(0);
+    check(!weapon_pose(0,out) && weapon_strike(l,r,1)<0, "pickup removes weapon exactly once");
+    weapon_remove(0);
+    // At full extension the gun starts beyond the catch radius. A shot
+    // towards the owner can cross back into it on the very first step.
+    pose[9]=.77f;
+    float inward[3]={-4,0,0};
+    check(weapon_spawn(0,3,pose,inward,nullptr), "weapon initially at arm's length");
+    for (int i=0; i<frames(.08f); ++i) {
+        ragdoll_advance(1/g_fps);
+        check(weapon_reach(0,1,player,player)>1, "extended arm cannot recatch inward launch");
+    }
+    check(weapon_reach(0,0,player,player)<=1, "Max can still intercept the same launch");
+    weapon_remove(0);
+    pose[9]=0;
+    pose[10]=kFloor+.14f;
+    check(weapon_spawn(0,7,pose,speed,nullptr), "low disarm during a crouch");
+    check(weapon_reach(0,1,player,player)>1, "zero substeps do not count as a landed weapon");
+    weapon_remove(0);
+    pose[10]=kFloor+1.25f;
+    check(weapon_spawn(0,8,pose,speed,nullptr), "new drop can reuse a slot");
+    ragdoll_drop_all();
+    check(!weapon_pose(0,out), "level reset releases dropped guns");
+    // DropOnDeath can fire between views, after the body saw the full room.
+    float home[12], still[3] = {0,0,0};
+    make_actor(g_actor[0]);
+    placement_at(0,0,kFloor,-23.905f,home);
+    memcpy(g_actor[0].top,home,48);
+    g_wall_z=0;
+    check(ragdoll_spawn(&g_actor[0],0)==1,"spawn drop owner");
+    draw(0,home);
+    g_level_on=false;
+    pose[9]=.5f; pose[11]=home[11];
+    check(weapon_spawn(0,3,pose,still,&g_actor[0]),"death weapon has an existing floor");
+    for (int i=0; i<frames(1.3f); ++i) ragdoll_advance(1/g_fps);
+    check(weapon_pose(0,out) && out[10]>kFloor-.01f && out[10]<kFloor+.19f,
+        "death weapon lands even if no more geometry is delivered");
+    ragdoll_drop_all();
+    g_level_on=false; g_wall_z=0;
+    printf("weapon physics checked at %.0f FPS\n",g_fps);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && atof(argv[1]) >= 20.0)
         g_fps = (float)atof(argv[1]);
@@ -4035,6 +4142,11 @@ int main(int argc, char** argv) {
     swprintf_s(base, L"%smaxragdolls-test-base.ini", temp);
     write_ini(base, "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "weapons")) {
+        check_weapons(base);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     DeleteFileW(base);
     const float back_hit[3] = { 0, 3.2f, -7.9f };
     const float front_hit[3] = { 0, 3.2f, 7.9f };

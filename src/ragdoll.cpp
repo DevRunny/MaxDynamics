@@ -52,6 +52,7 @@ extern "C" {
 #include "active.h"
 #include "stats.h"
 #include "rise_file.h"
+#include "weapon.h"
 
 using namespace JPH;
 
@@ -60,6 +61,7 @@ namespace {
 constexpr ObjectLayer kStill = 0;
 constexpr ObjectLayer kMove = 1;
 constexpr ObjectLayer kMan = 2;              /* the living, as flying bodies feel them */
+constexpr uint64 kWeaponTag = uint64(1) << 48;
 constexpr int kMaxMen = 32;
 constexpr float kManRadius = 0.22f;
 /* A man's capsule stands this far clear of the floor, so that walking over a
@@ -315,6 +317,12 @@ public:
     }
 
     ValidateResult OnContactValidate(const Body& a, const Body& b, RVec3Arg, const CollideShapeResult&) override {
+        if ((a.GetUserData() | b.GetUserData()) & kWeaponTag) {
+            // Items use their own level mesh. No artificial hits on the previous owner.
+            if (a.GetUserData() != b.GetUserData())
+                return ValidateResult::RejectAllContactsForThisBodyPair;
+            return ValidateResult::AcceptAllContactsForThisBodyPair;
+        }
         bool first = a.GetObjectLayer() == kMan;
         if (first || b.GetObjectLayer() == kMan) {
             const Man& man = g_man[(first ? a : b).GetUserData()];
@@ -3281,6 +3289,7 @@ extern "C" void ragdoll_record_rise(void* top) {
 }
 
 extern "C" void ragdoll_drop_all(void) {
+    weapon_reset();
     ragdoll_camera_done();
     g_capture.player = nullptr;
     g_player_walk.known = false;
@@ -4014,6 +4023,8 @@ void hold_inside(Doll& d) {
 
 } // namespace
 
+#include "weapon_physics.inl"
+
 extern "C" void ragdoll_advance(float seconds) {
     for (Man& man : g_man)
         man.impact.speed = 0;
@@ -4051,6 +4062,7 @@ extern "C" void ragdoll_advance(float seconds) {
     /* The physics runs just ahead of the screen, and the pose drawn lies
        between its last two steps: smooth at any frame rate and in slow motion. */
     g_ahead -= min(seconds, 0.25f);
+    weapon_start_frame();
     for (int n = 0; n < kMaxSteps && g_ahead < -0.0001f; n++) {
         for (Doll& d : g_doll)
             if (d.live && d.built)
@@ -4081,6 +4093,7 @@ extern "C" void ragdoll_advance(float seconds) {
         }
         /* Hard hits need substeps of 1/120 s to keep the joints shut. */
         g_world->Update(kStep, 2, g_temp, g_jobs);
+        weapon_sample_step();
         g_ahead += kStep;
         for (Doll& d : g_doll)
             if (d.live && d.built && d.ragdoll->IsActive())

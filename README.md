@@ -53,8 +53,9 @@ Both built-in fixes run in memory and leave the game executable unchanged.
 
 ## Settings
 
-`MaxRagdolls.ini` is created next to `maxpayne.exe` on the first launch. Restart
-the game after editing it.
+`MaxRagdolls.ini` is created next to `maxpayne.exe` on the first launch. All eight
+settings under `[ShootDodge]` and `[Knockdown]` default to `0`. Existing values
+take priority. Restart the game after editing the file.
 
 | Section | Key | Default | Range | Description |
 | --- | --- | --- | --- | --- |
@@ -64,6 +65,7 @@ the game after editing it.
 | `[Body]` | `Gravity` | `1.0` | 0.2 to 3 | Higher values make bodies fall faster. |
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the explosion animation before the ragdoll starts. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
+| `[WeaponPhysics]` | `Enabled` | `1` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
 | `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock enemies down on contact during a roll, jump, shoot dodge or when an explosion throws Max into them. Works at normal speed and in slow motion. |
@@ -97,6 +99,36 @@ Set `HighFPSFix=0` to disable the timing correction. Both height settings
 work independently at any FPS. Shoot dodges default to double height.
 Set `ShootDodgeHeight=1.0` for the original height. Ordinary jumps use
 `JumpHeight` even during bullet time. Rolls and blast reactions are unaffected.
+
+### Enemy weapon physics (experimental)
+
+```ini
+[WeaponPhysics]
+Enabled=1
+```
+
+Shoot a gun in an enemy's hand to disarm them. A hit on the gun alone
+costs no health. A second bullet can spin or push the dropped gun, even
+in bullet time. Weapons placed by the level keep their original behaviour.
+
+Max can catch the gun in flight. Its previous owner can catch a rebound
+after it leaves their reach. An enemy with a spare draws it using the
+game's weapon animation. Losing one of a pair leaves the other in hand.
+An enemy who loses their last gun turns and runs to recover it. They
+can also take a nearby loaded weapon dropped by another enemy once it
+lands. Each pursuer picks a separate target. If Max gets there first,
+the enemy looks for another gun or moves to cover. The search covers
+up to eight metres within the same room.
+
+Each drop carries its remaining magazine. Max takes as many rounds as
+will fit. If his ammunition is full he can still collect a missing gun
+or a second pistol. Other duplicates stay on the ground. The game's
+pickup sound and HUD message distinguish a pickup from a full inventory.
+
+The mod tracks the two hands separately for paired Berettas and Ingrams.
+It uses the game's enemy drop models, which do not include a separate
+flying bat or lead pipe. Set
+`Enabled=0` and restart to restore the original handling of weapons.
 
 ### Shoot dodge collisions
 

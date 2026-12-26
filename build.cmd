@@ -43,8 +43,18 @@ rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
 link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
+cl %CLFLAGS% /Gy %INCLUDES% src\weapon_test.c build\mod\config.obj build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\stats.obj build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj build\jolt.lib /Fo:build\weapon_test.obj /Fe:build\weapon_test.exe /link /OPT:REF user32.lib version.lib
+if errorlevel 1 exit /b 1
+build\weapon_test.exe
+if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\config.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
+rem Start the weapon scenarios in independent worlds. Jolt reuses body IDs
+rem and the previous scene's fractional time step affects the next drop.
+for %%F in (25 30 60 144) do (
+    build\ragdoll_test.exe %%F weapons
+    if errorlevel 1 exit /b 1
+)
 build\ragdoll_test.exe
 if not "%ERRORLEVEL%"=="0" exit /b 1
 rem At 25 FPS the half-second pose check falls between two frames.
