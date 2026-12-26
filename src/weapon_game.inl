@@ -773,6 +773,26 @@ static int gun_switch(struct GunOwner* o, int hand, int* replacement) {
     return 1;
 }
 
+/* The launcher can be holstered long before its round reaches a weapon.
+   Only consume a projectile when its own database entry rules out both
+   an impact explosion and a fuse. Expiring one also stops its animation
+   and would discard any blast messages the engine has already queued. */
+static int gun_explosive(void* shot) {
+    const unsigned char* type = rd_ptr(shot, kShotTypeOff);
+    unsigned char flags[2];
+    if (!type || !rd(type + kTypeExplosionsOff, flags, sizeof flags))
+        return -1;
+    return flags[0] || flags[1];
+}
+
+static int gun_contacted(void* shot) {
+    if (g_gun_count)
+        for (int i = 0; i < WEAPON_SLOTS; ++i)
+            if (g_gun_contacts[i] == shot)
+                return 1;
+    return 0;
+}
+
 static int gun_release(void* actor, int side) {
     struct GunOwner* o;
     struct GunRequest q = {0}, *save = g_request;
@@ -831,6 +851,10 @@ static int gun_release(void* actor, int side) {
         return 0;
     }
     g_drop[q.created - 1].recover = !replacement;
+    /* A live grenade can cross the same grip and the newly detached
+       weapon on consecutive ticks. Its native flight still runs. */
+    if (g_gun_ray.shot && gun_explosive(g_gun_ray.shot) > 0)
+        g_gun_contacts[q.created - 1] = g_gun_ray.shot;
     game_log("weapon disarm owner %u side %d remaining id %d", o->number, q.side, replacement);
     o = gun_record(actor);
     if (o && !replacement && !o->id) {
@@ -919,8 +943,13 @@ static int gun_trace_hands(struct GunOwner* o, const float from[3], const float 
 static int gun_hit(void* actor, void* shooter, const char* bone) {
     int native = !_stricmp(bone, "Gun"), side = -1;
     struct GunOwner* o;
-    if (g_gun_ray.shot)
+    if (g_gun_ray.shot) {
         g_gun_ray.body = 1;
+        if (gun_contacted(g_gun_ray.shot) && gun_explosive(g_gun_ray.shot) > 0) {
+            g_gun_ray.touched = 1;
+            return native;
+        }
+    }
     /* The grip overlaps the hand. For a named wound the game determines
        damage first, then gun_arm_wound considers its effect on the grip. */
     if (config_enemy_reactions() && gun_arm_bone(bone) >= 0)
@@ -979,9 +1008,8 @@ static void gun_ray_end(void* projectile, const float from[3], const float to[3]
     float end[3], dir[3], range;
     if (g_gun_ray.touched || !g_gun_ray.shot || (!g_gun_count && !by_player))
         return;
-    for (i = 0; i < WEAPON_SLOTS; i++)
-        if (g_gun_contacts[i] == projectile)
-            return;
+    if (gun_contacted(projectile))
+        return;
     range = gun_distance(from, to);
     if (range < .00001f)
         return;
@@ -1021,7 +1049,7 @@ static void gun_ray_end(void* projectile, const float from[3], const float to[3]
             d->checkMotion = d->age + .22f;
         }
         game_log("weapon impulse slot %d shot %p player %d", slot, projectile, by_player);
-    } else if (hit && gun_detach(hit->actor, side, "barrel"))
+    } else if (hit && gun_detach(hit->actor, side, "barrel") && gun_explosive(projectile) == 0)
         g_expire(projectile, NULL, 1);
 }
 

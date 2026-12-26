@@ -5,7 +5,9 @@
 #define ragdoll_reaction_aim test_aim
 #define ragdoll_reacting test_reacting
 #define ragdoll_downed test_down
+#define policy_on_death test_physical_death
 #include "game.c"
+#undef policy_on_death
 #undef game_level_triangles
 #undef ragdoll_bone
 #undef ragdoll_reaction_aim
@@ -274,7 +276,7 @@ static void prone_test(void) {
 }
 
 static unsigned char room[512], skin[256], bullet[0x300], flying[0x300], system_object[96], vtable[96];
-static int consumed;
+static int consumed, stopped_shots;
 static int notices, releases;
 static char feedback[2][128];
 static void* __fastcall test_parse(const char* line, const char* context) {
@@ -330,6 +332,66 @@ static void __fastcall fake_place(void* placed, void* edx, void* r, const float*
     memcpy(flying + kShotPosOff, at, 12);
 }
 static void __fastcall fake_refresh(void* placed, void* edx) {}
+
+static int script_deaths, physical_deaths;
+void test_physical_death(void* who) {
+    CHECK(who == actor);
+    ++physical_deaths;
+}
+
+static void __fastcall test_native_death(void* who, void* edx) {
+    CHECK(who == actor);
+    ++script_deaths;
+    actor[kDeadOff] = 1;
+}
+
+static void scripted_bed_test(void) {
+    unsigned char db[0x80] = {0}, staging[4] = {0}, bedroom[4] = {0};
+    float at[3], radius;
+    setup(0);
+    g_die = test_native_death;
+    g_knock_enabled = 1;
+    g_rooms.count = 2;
+    g_rooms.room[0] = staging;
+    g_rooms.room[1] = bedroom;
+    rooms_identity(g_rooms.frame[0]);
+    rooms_identity(g_rooms.frame[1]);
+    rooms_identity((float*)(actor + kPlaceOff));
+    *(void**)(actor + kSkinOff) = db;
+    db[kAutoAimTarget] = 1;
+    *(float*)(db + kSkinRadius) = .4f;
+    *(float*)(actor + kHealthOff) = 30;
+    *(void**)(actor + kRoomOff) = staging;
+    *(const char**)(db + kSkinName) = "Michelle_Payne";
+    CHECK(!game_knock_target(actor, at, &radius));
+    CHECK(!scripted_bed_pose(actor));
+    *(int*)(actor + kDeathMode) = kCustomDeath1;
+    g_body[0].character = actor; /* stale owner from a previous map */
+    die_detour(actor, NULL);
+    CHECK(script_deaths == 1 && !physical_deaths && !body_of(actor));
+    actor[kDeadOff] = 0;
+    *(void**)(actor + kRoomOff) = bedroom;
+    *(float*)(actor + kPlaceOff + 40) = 1.5f;
+    die_detour(actor, NULL);
+    CHECK(script_deaths == 2 && !physical_deaths && !body_of(actor));
+    CHECK(*(float*)(actor + kPlaceOff + 40) == 1.5f && rd_ptr(actor, kRoomOff) == bedroom);
+    g_player = actor;
+    CHECK(!scripted_bed_pose(actor));
+    g_player = NULL;
+    actor[kDeadOff] = 0;
+    *(const char**)(db + kSkinName) = "michelle_payne_custom";
+    CHECK(game_knock_target(actor, at, &radius));
+    die_detour(actor, NULL);
+    CHECK(script_deaths == 3 && physical_deaths == 1);
+    *(const char**)(db + kSkinName) = NULL;
+    CHECK(!scripted_bed_pose(actor));
+    g_die = NULL;
+    g_knock_enabled = 0;
+    memset(&g_rooms, 0, sizeof g_rooms);
+    memset(actor, 0, sizeof actor);
+    if (!failed)
+        puts("scripted bedroom death, teleport and character reuse test ok");
+}
 
 static int corpse_moves;
 static void __fastcall count_corpse_move(void* placed, void* edx, void* r, const float* at, const float* axes) {
@@ -561,6 +623,8 @@ static void __fastcall fake_expire(void* p, void* edx, int stop) {
     CHECK((p == flying || p == bullet) && stop);
     if (p == flying)
         ++consumed;
+    else
+        ++stopped_shots;
 }
 static void recovery_test(float from[3], float way[3], int foreign, int fps, int wounded) {
     const float dt = 1.f / fps;
@@ -868,6 +932,71 @@ static void enemy_scene(int id) {
     *(int*)pocket[weapon_single(id)] = 22;
 }
 
+static int flight_calls, blast_calls, named_impact;
+static void __fastcall count_blast(void* shot, void* edx, void* message) {
+    CHECK(shot == bullet);
+    ++blast_calls;
+}
+
+static int __fastcall cross_barrel(void* shot, void* edx, void* time) {
+    unsigned char* db = rd_ptr(shot, kShotTypeOff);
+    void* gun[2] = {NULL, "Gun"};
+    CHECK(shot == bullet && !stopped_shots);
+    *(float*)(bullet + kShotPosOff) = ++flight_calls == 1 ? 1.f : -1.f;
+    if (named_impact || flight_calls == 2)
+        CHECK(!bullet_detour(actor, NULL, 1, 0, image, gun));
+    /* A shell can already be exploding when the barrel test runs.
+       A timed grenade must still be updated on its next native tick. */
+    if ((db[kTypeExplosionsOff] && flight_calls == 1) ||
+        (db[kTypeExplosionsOff + 1] && flight_calls == 2)) {
+        unsigned char message[0x44] = {0};
+        *(float*)(message + 0x34) = 5.f;
+        message[0x41] = 1;
+        explosion_detour(shot, NULL, message);
+    }
+    return 17;
+}
+
+static void explosive_disarm_test(void) {
+    unsigned char db[0x80] = {0};
+    float relative[12], at[3] = {-1, 1.26f, .18f};
+    g_flight = cross_barrel;
+    g_explode = count_blast;
+    db[kTypeHarmsOff] = 1;
+    for (int kind = 0; kind < 4; ++kind) {
+        enemy_scene(3);
+        guns_actor(actor);
+        rooms_identity(relative);
+        relative[10] = 1.2f - kStands;
+        gun_mount(actor, "Gun", (float*)(actor + kPlaceOff), relative);
+        /* Identify the projectile, even after Max switches weapons. */
+        *(int*)(image + kWeaponOff) = kind ? 3 : 14;
+        db[kTypeExplosionsOff] = kind == 1 || kind == 3;
+        db[kTypeExplosionsOff + 1] = kind == 2;
+        named_impact = kind == 3;
+        fake_init(bullet, NULL, *(unsigned*)(image + kIdOff), db, room, at, at, relative);
+        memcpy(bullet + kShotPosOff, at, sizeof at);
+        *(float*)(bullet + kShotWayOff) = 20;
+        flight_calls = blast_calls = stopped_shots = 0;
+        CHECK(flight_detour(bullet, NULL, NULL) == 17);
+        CHECK(!game_weapon_id(actor) && g_gun_count == 1 && !damages);
+        CHECK(stopped_shots == !kind && blast_calls == db[kTypeExplosionsOff]);
+        if (kind) {
+            CHECK(gun_contacted(bullet) && !gun_in_flight(bullet));
+            CHECK(flight_detour(bullet, NULL, NULL) == 17);
+            CHECK(flight_calls == 2 && blast_calls == 1 && !stopped_shots && !damages && g_gun_count == 1);
+            gun_init(bullet, NULL, 765, db, room, at, at, relative);
+            CHECK(!gun_contacted(bullet));
+        }
+    }
+    g_flight = NULL;
+    g_explode = NULL;
+    memset(bullet, 0, sizeof bullet);
+    guns_clear();
+    if (!failed)
+        puts("weapon disarm preserves grenade fuse and M79 impact, consumes ordinary bullets test ok");
+}
+
 static void hit_arm(const char* bone, float damage, int type) {
     void* label[2] = {NULL, (void*)bone};
     float line[3] = {.25f, 1.2f, -1}, way[3] = {0, 0, 1};
@@ -1101,10 +1230,14 @@ static void reaction_fire_test(void) {
         puts("weapon wounds, single-hand fire, aim and blocked-shot accounting test ok");
 }
 
+#include "door_game_test.inl"
+
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
     CHECK(!config_weapon_physics());
     room_reload_test();
+    scripted_bed_test();
+    door_game_test();
     scene_test();
     prone_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
@@ -1180,6 +1313,7 @@ int main(void) {
     item.retired = 1;
     CHECK(!gun_receive(&item, actor));
     drop_test();
+    explosive_disarm_test();
     CHECK(WritePrivateProfileStringW(L"EnemyReactions", L"Enabled", L"1", ini));
     config_load(ini);
     DeleteFileW(ini);

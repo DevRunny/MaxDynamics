@@ -20,6 +20,8 @@ int ragdoll_reaction_aim(void* character, float direction[3]);
 struct ReactionState {
     int contacts, steps, hand, wound, firing, dying;
     float reach, hand_gap, elapsed, support_slip;
+    float leg_load[2], arm_loss[2]; /* effort shares and shoulder weakness, right then left */
+    int fallback_steps;
 };
 int ragdoll_reaction_state(void* character, struct ReactionState* out);
 /* Temporary physics for a living opponent. It does not mark a kill. */
@@ -103,6 +105,7 @@ struct RagdollState {
     float pelvis[3];
     float identity_mm;   /* error of the untouched pose at build time */
     float identity_deg;
+    int support_hand, support_touch, protecting;
 };
 int ragdoll_state(void* character, struct RagdollState* out);
 

@@ -1,7 +1,7 @@
 # MaxDynamics
 
 MaxDynamics adds ragdoll physics to **Max Payne 1.05 (Steam, Windows)**.
-Bodies react to bullets and explosions. The mod also fixes the JPEG loading
+Bodies react to bullets, explosions and moving doors. The mod also fixes the JPEG loading
 error on modern CPUs and stabilizes jumps above 60 FPS.
 
 [Download the latest release](https://github.com/DevRunny/MaxDynamics/releases/latest)
@@ -24,7 +24,7 @@ These options are off by default. Edit the file and restart the game.
 
 | Section | Setting | Effect |
 | --- | --- | --- |
-| `[EnemyReactions]` | `Enabled=1` | Wounded enemies can stagger, cover a wound, return fire or fall and get back up. |
+| `[EnemyReactions]` | `Enabled=1` | Enemies can brace against walls, catch a fall, cover wounds and return fire. Opening a door can push them back. |
 | `[WeaponPhysics]` | `Enabled=1` | You can shoot a gun out of an enemy's hand and catch it in midair. Enemies can draw a spare or pick up a loaded gun. |
 | `[ShootDodge]` | `ProneFire=1` | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
 | `[Knockdown]` | `Enabled=1` | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |

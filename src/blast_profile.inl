@@ -59,7 +59,7 @@ struct BlastRoom {
     }
 };
 
-static BlastRoom blastRooms[14];
+static BlastRoom blastRooms[std::size(g_actor)];
 static int blastVariants, blastScans;
 static int blast_triangles(void* actor, float* out, int capacity) {
     int slot = int(static_cast<Actor*>(actor) - g_actor);
@@ -92,7 +92,7 @@ static void blast_scene(int count, int variants) {
     blastScans = 0;
     for (int k = 0; k < variants; ++k)
         blastRooms[k].build(6 + .125f * (count + variants + k));
-    float home[14][12];
+    float home[std::size(g_actor)][12];
     for (int k = 0; k < count; ++k) {
         float yaw = 6.2831853f * k / count;
         make_actor(g_actor[k]);
@@ -129,7 +129,13 @@ static void blast_scene(int count, int variants) {
     BlastTimes waves, active, drawTime, asleep, total;
     int moving = count, sleepAt = -1;
     const int end = frames(9);
-    for (int frame = 0; frame < end; ++frame) {
+    // At 25 FPS a body in the packed ring can still be settling at
+    // 9 seconds. Keep the same timing and pose window for comparisons,
+    // then verify that even the last body goes to sleep on its own.
+    const int limit = count == 24 ? frames(15) : end;
+    for (int frame = 0; frame < limit; ++frame) {
+        if (frame >= end && !moving && !asleep.samples.empty())
+            break;
         bool fire = frame == 0 || frame == frames(1) || frame == frames(2);
         double before = now();
         if (fire) {
@@ -144,12 +150,15 @@ static void blast_scene(int count, int variants) {
         double posed = now();
         drawAll();
         double after = now();
-        if (fire)
-            waves.samples.push_back(step - before);
-        (moving || fire ? active : asleep).samples.push_back(posed - step);
-        drawTime.samples.push_back(after - posed);
-        total.samples.push_back(after - before);
-        record_frame(count);
+        if (frame < end) {
+            if (fire)
+                waves.samples.push_back(step - before);
+            (moving || fire ? active : asleep).samples.push_back(posed - step);
+            drawTime.samples.push_back(after - posed);
+            total.samples.push_back(after - before);
+            record_frame(count);
+        } else if (!moving)
+            asleep.samples.push_back(posed - step);
         check(ragdoll_count(&moving) == count, "explosions retain all bodies");
         if (fire)
             check(moving > 0, "a repeated blast wakes bodies");
@@ -175,7 +184,7 @@ static void blast_scene(int count, int variants) {
 static void blast_profile() {
     g_quiet = g_level_on = profiling = true;
     g_profile_triangles = blast_triangles;
-    for (int count : {6, 14})
+    for (int count : {6, 14, 24})
         for (int variants : {1, 3, count})
             blast_scene(count, variants);
     g_profile_triangles = nullptr;

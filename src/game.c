@@ -173,6 +173,8 @@ enum {
     kHealthOff = 0x2B3,
     kWeaponOff = 0x2A9,   /* both live in the properties block at +0x22E */
     kDeadOff = 0x235,     /* the byte the game sets when he dies */
+    kDeathMode = 0x2E5,   /* C_Kill(1) selects custom death 1 at properties +0xB7 */
+    kCustomDeath1 = 7,
     kPlacedOff = 0x1E,    /* the placed object inside him */
     kPlaceOff = 0x4E,     /* its rotation and position, 12 floats */
     kRoomOff = 0x7E,      /* and its room */
@@ -189,6 +191,7 @@ enum {
     kAccessoriesOwner = 0x1C, /* character queried by the accessories for each mount */
     kAnimsOff = 0x3A0,    /* what plays his animations */
     kSkinOff = 0x718,     /* X_Character's database skin */
+    kSkinName = 0x04,     /* text in the skin's first engine string */
     kSkinRadius = 0x4C,   /* CapsuleRadius */
     kAutoAimTarget = 0x71,
     kUpdateEquipment = 0x21D,
@@ -210,6 +213,7 @@ enum {
     kCreateCount = 0x4C,
     kShotOwnerOff = 0x1FD,
     kShotTypeOff = 0x1F1, /* projectile: the database entry it was made from */
+    kTypeExplosionsOff = 0x66, /* consecutive CollisionExplosion and DelayedExplosion bytes */
     kTypeHarmsOff = 0x74, /* and in that entry: DamagesCharacter */
     kShotWayOff = 0x20E,  /* projectile: velocity, in its room */
     kSkelOff = 0x53C,
@@ -650,6 +654,25 @@ int game_is_dead(const void* character) {
     return health_of(character, &hp) && (hp <= 0.0f || marked_dead(character));
 }
 
+/* Michelle has AutoAimTarget set. The prologue kills her in a staging
+   room, teleports her onto the bed and asks for michelle_dead.kf2 again.
+   The nightmare bedrooms also use this custom pose. Read the current
+   skin every time, as a level load can reuse the character address. */
+static int michelle_skin(const void* skin) {
+    const char* text = (const char*)rd_ptr(skin, kSkinName);
+    __try {
+        return text && (*text == 'm' || *text == 'M') && !_stricmp(text, "michelle_payne");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static int scripted_bed_pose(const void* actor) {
+    int mode;
+    return actor && actor != g_player && rd((const unsigned char*)actor + kDeathMode, &mode, sizeof mode) &&
+        mode == kCustomDeath1 && michelle_skin(rd_ptr(actor, kSkinOff));
+}
+
 int game_skeleton_matches(void* character, const struct GameSkeleton* skel) {
     char name[32];
     if (skeleton_of(character) != (unsigned char*)skel->node[0])
@@ -661,7 +684,7 @@ int game_skeleton_matches(void* character, const struct GameSkeleton* skel) {
 }
 
 int game_skeleton_alive(void* character, const struct GameSkeleton* skel) {
-    return game_is_dead(character) && game_skeleton_matches(character, skel);
+    return game_is_dead(character) && game_skeleton_matches(character, skel) && !scripted_bed_pose(character);
 }
 
 int game_placement(const void* top, float out[12]) {
@@ -966,6 +989,9 @@ static int not_solid(const void* object) {
     return 0;
 }
 
+static int door_dynamic(const void* object);
+static void door_reset(void);
+
 static void gather_object(struct Gather* g, void* object) {
     float world[12];
     int count = 0, before = g->count, i;
@@ -1006,10 +1032,14 @@ int game_level_triangles(void* character, const float* body, int points, const f
     float* out, int max_triangles) {
     static void* stack[8192];
     struct Gather g;
-    int top = 0;
+    int top = 0, separateDoors;
     unsigned char* child;
     memset(&g, 0, sizeof g);
     g.character = character;
+    /* A moving leaf must not leave a second, frozen copy in a doll's
+       private mesh. Short-lived dive and weapon queries still need it. */
+    separateDoors = character && (ragdoll_has(character) || ragdoll_downed(character) ||
+        ragdoll_reacting(character));
     g.body = body;
     g.points = points;
     g.center = center;
@@ -1025,7 +1055,7 @@ int game_level_triangles(void* character, const float* body, int points, const f
         unsigned char* node = (unsigned char*)stack[--top];
         g.nodes++;
         /* Characters and what they hold are not level geometry. */
-        if (is_model(node))
+        if (is_model(node) || (separateDoors && door_dynamic(node)))
             continue;
         gather_object(&g, node);
         for (child = rd_ptr(node, kChild); child && top < 8192; child = rd_ptr(child, kNext))
@@ -1137,6 +1167,7 @@ static int rooms_sync(const void* room) {
         memset(g_model, 0, sizeof g_model);
     }
     geometry_reset(NULL);
+    door_reset();
     g_rooms.level = level;
     g_rooms.links = links;
     g_rooms.count = count;
@@ -1167,6 +1198,8 @@ static int room_frame(const void* room, float out[12]) {
     rooms_identity(out);
     return 0;
 }
+
+#include "door_game.inl"
 
 /* Where a character stands, in the common coordinates. */
 static int character_place(const void* character, float out[12]) {
@@ -2135,7 +2168,7 @@ int game_knock_target(void* actor, float at[3], float* radius) {
         return 1;
     }
     skin = rd_ptr(actor, kSkinOff);
-    if (!skin || !rd(skin + kAutoAimTarget, &target, 1) || target != 1 ||
+    if (!skin || !rd(skin + kAutoAimTarget, &target, 1) || target != 1 || michelle_skin(skin) ||
         !rd(skin + kSkinRadius, radius, 4) || !character_place(actor, place))
         return 0;
     memcpy(at, place + 9, 12);
@@ -2362,6 +2395,8 @@ static void after_camera(const void* time) {
     if (dt > 0.25f) {
         g_rooms.recheck = 1;
         geometry_reset(NULL);
+        /* A loaded save can re-use every address in the old door map. */
+        door_reset();
         if (dive_active())
             game_log("dive stop: long frame %.3f", dt);
         dive_reset();
@@ -2555,7 +2590,12 @@ static void __fastcall die_detour(void* character, void* edx) {
         dive_reset();
         knock_reset();
     }
-    if (!marked_dead(character)) {
+    if (scripted_bed_pose(character)) {
+        struct Body* old = body_of(character);
+        if (old)
+            old->character = NULL;
+        game_log("scripted Michelle pose %p left to the game", character);
+    } else if (!marked_dead(character)) {
         if (g_weapon_enabled && character != g_player) guns_death(character);
         if (g_settle && still_dead(character)) {
             game_log("rag %p would die again, still the same corpse", character);

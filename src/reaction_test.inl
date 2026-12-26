@@ -185,6 +185,8 @@ static void check_combat_balance(float dt) {
     }
 }
 
+#include "step_test.inl"
+
 static void check_reactions(const wchar_t* path) {
     int saved = g_weapon;
     bool level = g_level_on, quiet = g_quiet;
@@ -196,6 +198,7 @@ static void check_reactions(const wchar_t* path) {
     const float point[] = {-0.03f, kFloor + 1.12f, 0.12f};
     const float dt = 1.0f / g_fps;
     check_combat_balance(dt);
+    check_step_injuries(dt);
     Actor& a = g_actor[1];
     ReactionState s{};
     RagdollState body{};

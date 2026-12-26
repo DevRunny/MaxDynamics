@@ -20,6 +20,7 @@
 
 extern "C" {
 #include "bones.h"
+#include "door.h"
 #include "config.h"
 #include "dive.h"
 #include "jump.h"
@@ -417,6 +418,27 @@ void game_write_top(void* node, const float m[12]) {
 }
 
 void game_invalidate(void*) {}
+
+static DoorSample testDoor;
+static int backgroundDoors;
+int game_doors(DoorSample* out, int capacity) {
+    if (backgroundDoors) {
+        static int keys[MAX_DOORS];
+        int n = (std::min)(capacity, backgroundDoors);
+        for (int i = 0; i < n; ++i) {
+            out[i].key = &keys[i];
+            out[i].half[0] = .58f;
+            out[i].half[1] = 1.05f;
+            out[i].half[2] = .04f;
+            placement_at(0, 2.0f * (i % 12) - 12, kFloor + 1.05f, 12.0f + 3 * (i / 12), out[i].world);
+        }
+        return n;
+    }
+    if (!testDoor.key || capacity < 1)
+        return 0;
+    *out = testDoor;
+    return 1;
+}
 
 /* Wound as the game does it: counter-clockwise when seen from inside. */
 int game_level_triangles(void* character, const float* body, int points, const float*, float, float* out, int capacity) {
@@ -4186,6 +4208,7 @@ static void check_weapons(const wchar_t* path) {
 
 #include "reaction_policy_test.inl"
 #include "reaction_test.inl"
+#include "contact_test.inl"
 #include "blast_profile.inl"
 
 int main(int argc, char** argv) {
@@ -4198,7 +4221,8 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
-    if (argc > 2 && !strcmp(argv[2], "blast-profile")) {
+    if (argc > 2 && (!strcmp(argv[2], "blast-profile") || !strcmp(argv[2], "blast-doors"))) {
+        backgroundDoors = !strcmp(argv[2], "blast-doors") ? MAX_DOORS : 0;
         blast_profile();
         DeleteFileW(base);
         return g_failures ? 1 : 0;
@@ -4221,6 +4245,11 @@ int main(int argc, char** argv) {
         DeleteFileW(base);
         return g_failures ? 1 : 0;
     }
+    if (argc > 2 && !strcmp(argv[2], "contacts")) {
+        check_contacts(base);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "reactions")) {
         check_reaction_policy(base);
         check_reactions(base);
@@ -4231,6 +4260,7 @@ int main(int argc, char** argv) {
         check_weapons(base);
         check_reaction_policy(base);
         check_reactions(base);
+        check_contacts(base);
         DeleteFileW(base);
         return g_failures ? 1 : 0;
     }

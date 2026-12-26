@@ -8,15 +8,35 @@ struct ReactionFoot {
     float upper = 0, lower = 0, height = 0;
     float supportTime = 0;
     float flinch = 0;
+    float slope = 0;
+    float yaw = 0;
     bool lifted = false;
     int samples = 0;
+};
+
+struct MuscleInjury {
+    float loss[RAGDOLL_PARTS] = {};
+    static constexpr float limit = 0.45f;
+    static constexpr float recovery = 0.1f; // fraction of normal torque per game second
+
+    void heal(float seconds) {
+        for (float& amount : loss)
+            amount = max(0.0f, amount - seconds * recovery);
+    }
+
+    float leg(int side) const {
+        int thigh = side ? kUpLegL : kUpLegR;
+        return max(loss[thigh], max(loss[thigh + 1], loss[thigh + 2]));
+    }
 };
 
 struct Reaction {
     ReactionArms arms;
     ReactionFoot foot[2];
+    MuscleInjury injury;
+    float legLoad[2] = {};
     bool active = false;
-    int contacts = 0, moving = -1, steps = 0;
+    int contacts = 0, moving = -1, steps = 0, alternates = 0;
     int firing = 0, lastPart = -1;
     float stride = 0, period = 0, unsupported = 0;
     float quiet = 0, slip = 0, blend = 0, sinceHit = 0;

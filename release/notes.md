@@ -2,13 +2,15 @@
 
 Requires the Steam version of Max Payne 1.05.
 
-### Enemy bullet reactions
+### Changes in 1.6.0
 
-Wounded enemies can step back, bend a knee, cover the most serious wound to the torso or pelvis and return fire if they can still aim. Enemies who lose their footing can fall and get back up. The game skips the queued pain animation after a physical reaction.
+- Closed doors block bodies. A moving door can push a body along the floor.
+- Enemies can change their step near a ledge or stair, lean on a counter or brace against a wall. They can put out an arm to break a fall and use the other arm to shield their head.
+- An injured arm can sag. An enemy with a wounded knee puts more weight on the other leg. Strength returns over the next few seconds.
+- Michelle stays in her scripted pose on the bed in the prologue.
+- Knocking a gun loose no longer removes a live grenade or M79 round.
 
-Head shots distribute the impact across the body and limit recoil at the head. Hits to a leg let the knee bend as the other leg takes the weight.
-
-**Experimental and off by default.** To try it, edit or add this section in `MaxDynamics.ini` and restart the game.
+Enable enemy reactions for the new balance and fall behavior and for doors to push living enemies. This setting is off by default. Edit `MaxDynamics.ini` and restart the game.
 
 ```ini
 [EnemyReactions]
@@ -17,31 +19,9 @@ Enabled=1
 
 Enable `[WeaponPhysics]` separately if you want to shoot a gun out of an enemy's hand.
 
-### Performance
-
-Characters can reuse identical collision meshes. Large groups of moving bodies can use up to two Jolt worker threads. In seven paired tests at 60 FPS with 14 bodies and 14 distinct meshes, the median time to prepare the first frame fell from 25.34 to 15.73 ms. These tests use synthetic level geometry and exclude the game's rendering and AI. Results vary by machine and scene.
-
-### Prone fire
-
-Hold fire as Max lands after a shoot dodge to keep shooting from the ground. You can aim in any direction. Slow motion ends at the usual time.
-
-**Off by default.** Edit or add these lines in `MaxDynamics.ini` and restart the game. Prone fire works independently of collisions and weapon physics.
-
-```ini
-[ShootDodge]
-ProneFire=1
-```
-
-- Max gets up when you release fire or empty the magazine. With paired Berettas or Ingrams, he can finish both magazines.
-- Press a movement key to get up early. Holding the direction of the dive won't interrupt firing.
-- Reload or select another weapon and Max gets up first, then carries out the command.
-
-### Built-in fixes
-
-- **JPEG fix** prevents `Failed to decode JPG image` on modern CPUs. Always on.
-- **High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without a frame cap. Enabled by default.
-
 ### Install
+
+To update, replace only `d3d8.dll`. Keep your existing `MaxDynamics.ini`.
 
 Install MaxDynamics last if you use other fixes. None are required.
 

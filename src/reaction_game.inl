@@ -56,7 +56,8 @@ extern "C" int ragdoll_reaction_state(void* actor, ReactionState* out) {
     const Reaction& r = d.reaction;
     const ReactionArms& a = r.arms;
     float gap = a.hand < 0 ? 0 : (reaction_at(d, a.hand) - a.wrist).Length();
-    *out = {r.contacts, r.steps, a.hand, a.part, r.firing, !d.down, a.weight, gap, d.age, r.slip};
+    *out = {r.contacts, r.steps, a.hand, a.part, r.firing, !d.down, a.weight, gap, d.age, r.slip,
+            {r.legLoad[0], r.legLoad[1]}, {r.injury.loss[kUpArmR], r.injury.loss[kUpArmL]}, r.alternates};
     return 1;
 }
 
@@ -115,6 +116,7 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
         r.foot[part >= kUpLegL].flinch = 0.43f;
     Vec3 hit = point ? Vec3(point[0], point[1], point[2]) : Vec3::sReplicate(FLT_MAX);
     arm_wound(r.arms, d, part, hit, way, damage, weapon);
+    injure_muscles(d, part, hit, damage);
     // A surviving opponent can absorb part of the momentum through their
     // feet. Bound the total speed in this direction, including other pellets.
     reaction_com(d);

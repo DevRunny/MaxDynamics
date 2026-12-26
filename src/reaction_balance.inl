@@ -10,12 +10,56 @@ struct ObservedPose {
     int count = 0;
 } g_seen[kMaxMen];
 
+// A successful catch returns control to the game long before a wounded
+// limb has recovered. Keep only the residual effort limits between hits.
+// The addresses below are identity checks only. Never dereference them.
+struct RecentInjury {
+    void *actor, *top, *root;
+    MuscleInjury injury;
+    float age;
+} g_recent[kMaxMen];
+int g_recentCount = 0;
+
+void save_injury(const Doll& d) {
+    const MuscleInjury& injury = d.reaction.injury;
+    if (*std::max_element(std::begin(injury.loss), std::end(injury.loss)) <= 0.0f)
+        return;
+    int index = g_recentCount;
+    if (index < kMaxMen)
+        ++g_recentCount;
+    else {
+        index = 0;
+        for (int i = 1; i < g_recentCount; ++i)
+            if (g_recent[i].age > g_recent[index].age)
+                index = i;
+    }
+    g_recent[index] = { d.character, d.skel.top, d.skel.node[0], injury, 0 };
+}
+
+void restore_injury(Doll& d) {
+    for (int i = 0; i < g_recentCount; ++i) {
+        const RecentInjury& old = g_recent[i];
+        if (old.actor != d.character)
+            continue;
+        if (old.top == d.skel.top && old.root == d.skel.node[0]) {
+            d.reaction.injury = old.injury;
+            d.reaction.injury.heal(old.age);
+        }
+        g_recent[i] = g_recent[--g_recentCount];
+        return;
+    }
+}
+
 void forget_reactions() {
+    g_recentCount = 0;
     for (auto& h : g_seen)
         h.actor = nullptr;
 }
 
 void age_observations(float dt) {
+    for (int i = g_recentCount - 1; i >= 0; --i)
+        if ((g_recent[i].age += dt) >= MuscleInjury::limit / MuscleInjury::recovery)
+            g_recent[i] = g_recent[--g_recentCount];
     for (auto& h : g_seen) {
         if (!h.actor)
             continue;
@@ -136,6 +180,38 @@ Vec3 reaction_at(const Doll& d, int i) {
     return part_position(d, i);
 }
 
+float muscle_strength(const Doll& d, int part) {
+    return 1.0f - d.reaction.injury.loss[part];
+}
+
+void injure_muscles(Doll& d, int part, Vec3Arg point, float damage) {
+    if (part == kHead)
+        return; // neck response has a separate impulse limit
+    float severity = Clamp(damage / 12.0f, 0.0f, 1.0f);
+    auto strain = [&](int joint, float amount) {
+        float& loss = d.reaction.injury.loss[joint];
+        // Repeated pellets can exhaust some of the remaining strength.
+        // Preserve enough tone for a voluntary movement even at saturation.
+        loss = min(MuscleInjury::limit, loss + (1.0f - loss) * severity * amount);
+    };
+    if (part == kTorso || part == kPelvis) {
+        strain(kTorso, part == kPelvis ? 0.23f : 0.16f);
+    } else if (part >= kUpLegR) {
+        int thigh = part >= kUpLegL ? kUpLegL : kUpLegR;
+        int knee = thigh + 1;
+        bool joint = point.GetX() != FLT_MAX &&
+            (point - reaction_at(d, knee)).LengthSq() < 0.105f * 0.105f;
+        strain(thigh, part == thigh ? 0.39f : 0.08f);
+        strain(knee, joint ? 0.55f : part == knee ? 0.38f : 0.16f);
+        strain(thigh + 2, part == thigh + 2 ? 0.42f : 0.10f);
+    } else {
+        int shoulder = part >= kUpArmL ? kUpArmL : kUpArmR;
+        strain(shoulder, part == shoulder ? 0.54f : 0.12f);
+        strain(shoulder + 1, part == shoulder + 1 ? 0.49f : 0.14f);
+        strain(shoulder + 2, part == shoulder + 2 ? 0.55f : 0.12f);
+    }
+}
+
 void reaction_com(Doll& d) {
     Reaction& r = d.reaction;
     r.center = r.velocity = Vec3::sZero();
@@ -154,6 +230,7 @@ void reaction_com(Doll& d) {
 
 void balance_start(Doll& d) {
     Reaction& r = d.reaction;
+    restore_injury(d);
     Vec3 up = Vec3::sAxisY();
     auto at = [&](int i) { return reaction_at(d, i); };
     Vec3 side = at(kUpLegR) - at(kUpLegL);
@@ -203,6 +280,7 @@ void stop_muscles(Doll& d) {
     Reaction& r = d.reaction;
     if (!r.active)
         return;
+    reset_support(d);
     --g_balancing;
     r.active = false;
     for (int i = 1; i < RAGDOLL_PARTS; ++i) {
@@ -242,6 +320,7 @@ void drop_balance(Doll& d) {
     stop_muscles(d);
     if (!d.down)
         return;
+    save_injury(d);
     resume_fall(d);
     // A survivor flexes at the knees as the support gives way. The regular
     // knockdown path releases these drives after kBraceTime or on death.
@@ -250,6 +329,7 @@ void drop_balance(Doll& d) {
         brace_limb(d, k ? kLoLegL : kLoLegR, hurt ? 74.0f : 45.0f, hurt ? 78.0f : 54.0f);
     }
     game_log("reaction fall %p steps %d", d.character, d.reaction.steps);
+    start_protection(d);
 }
 
 void end_living_reaction(Doll& d, float follow) {
@@ -286,26 +366,33 @@ void muscle(Doll& d, int part, QuatArg orientation, float frequency, float torqu
     }
 }
 
-// Limit the length of the step, test the ankle sweep and the supporting
-// surface independently. A wall shortens the stride, it never creates lift.
-bool step_landing(const Doll& d, Vec3Arg start, Vec3& to) {
+// Probe the arc above a stair riser, then require a landing for both
+// ends of the sole. Reject a ledge even if the ankle alone would fit.
+bool step_landing(const Doll& d, Vec3Arg start, Vec3& to, float& slope) {
     Vec3 up = Vec3::sAxisY();
     float floor = d.floor_y;
+    slope = 0;
     if (!d.level.IsInvalid()) {
         float fraction;
         Vec3 normal;
         Vec3 way = horizontal(to - start);
-        if (way.LengthSq() > 0.0001f && meets(d, start + up * 0.055f, way, fraction, normal))
+        if (way.LengthSq() > 0.0001f && meets(d, start + up * 0.135f, way, fraction, normal))
             to = start + way * max(0.0f, fraction - 0.12f / way.Length());
+        float sample[3];
         for (int end : {-1, 0, 1}) {
-            Vec3 check = to + d.reaction.forward * (0.09f * end);
-            check.SetY(d.floor_y + 0.25f);
-            float depth = floor_below(d, check, 0.43f);
-            if (!(depth >= 0.12f && depth <= 0.38f))
+            Vec3 check = to + d.reaction.forward * (0.035f + 0.09f * end);
+            check.SetY(d.floor_y + 0.26f);
+            float depth = floor_below(d, check, 0.46f);
+            if (!(depth >= 0.08f && depth <= 0.44f))
                 return false;
-            if (end == 0)
-                floor = check.GetY() - depth;
+            sample[end + 1] = check.GetY() - depth;
         }
+        float heel = sample[0], toe = sample[2];
+        floor = sample[1];
+        if (std::abs(toe - heel) > 0.085f || std::abs((toe + heel) * .5f - floor) > 0.025f)
+            return false;
+        if (std::abs(toe - heel) > 0.006f)
+            slope = ATan2(heel - toe, 0.18f);
     }
     to.SetY(floor + kAnkleHeight);
     for (const Man& man : g_man) {
@@ -337,30 +424,63 @@ void choose_step(Doll& d, Vec3Arg capture) {
     int leg = both ? (across > 0 ? 0 : 1) : (r.contacts & 1 ? 1 : 0);
     if (both && std::abs(across) < 0.075f)
         leg = (r.foot[0].ankle - r.foot[1].ankle).Dot(error) > 0 ? 1 : 0;
-    ReactionFoot& f = r.foot[leg];
-    Vec3 plant = r.foot[1 - leg].ankle;
-    float outward = leg ? -1.0f : 1.0f;
-    Vec3 goal = capture + horizontal(r.velocity) * 0.12f - r.forward * 0.055f + r.right * (outward * 0.12f);
-    float gap = (goal - plant).Dot(r.right) * outward;
-    goal += r.right * (outward * (Clamp(gap, 0.17f, 0.40f) - gap));
-    Vec3 way = horizontal(goal - f.ankle);
-    if (way.Length() > 0.47f)
-        way *= 0.47f / way.Length();
-    goal = f.ankle + way;
-    if (both && way.Length() < 0.085f)
+    // A lateral shove may leave only the outside foot planted. Move
+    // the free foot past it diagonally if the shins have room to pass.
+    bool cross = !both && across * (leg ? 1 : -1) > 0.27f && std::abs(ahead) < 0.18f;
+    Vec3 aheadOfBody = capture + horizontal(r.velocity) * 0.12f - r.forward * 0.055f;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int side = both && attempt == 2 ? 1 - leg : leg;
+        ReactionFoot& f = r.foot[side];
+        Vec3 plant = r.foot[1 - side].ankle;
+        float outward = side ? -1.0f : 1.0f;
+        Vec3 goal = aheadOfBody + r.right * (outward * 0.12f);
+        float gap = (goal - plant).Dot(r.right) * outward;
+        goal += r.right * (outward * (Clamp(gap, 0.17f, 0.40f) - gap));
+        if (cross && !attempt) {
+            float route = (f.ankle - plant).Dot(r.forward) >= 0 ? 1.0f : -1.0f;
+            goal = plant - r.right * (0.11f * outward) + r.forward * (0.30f * route);
+        }
+        Vec3 way = horizontal(goal - f.ankle);
+        float reach = 0.47f - 0.20f * r.injury.leg(side);
+        if (way.LengthSq() > reach * reach)
+            way *= reach / way.Length();
+        if (attempt == 1 && !cross)
+            way *= 0.58f;
+        if (attempt == 2 && !both)
+            way = way * 0.55f + r.right * (0.09f * outward);
+        if (both && way.LengthSq() < 0.085f * 0.085f)
+            continue;
+        goal = f.ankle + way;
+        float slope;
+        if (!step_landing(d, f.ankle, goal, slope))
+            continue;
+        way = horizontal(goal - f.ankle);
+        float length = way.Length();
+        if (both && length < 0.085f)
+            continue;
+        if (cross && !attempt && std::abs((goal - plant).Dot(r.forward)) < .24f)
+            continue;
+        if (attempt && way.Dot(error) <= 0)
+            continue;
+        f.from = f.ankle;
+        f.to = goal;
+        f.slope = slope;
+        float turn = smooth((std::abs(across) - 0.18f) / 0.20f);
+        f.yaw = (across < 0 ? -1 : 1) * turn * 0.24f;
+        f.lifted = !(r.contacts & (1 << side));
+        r.moving = side;
+        r.stride = 0;
+        r.period = Clamp(0.125f + 0.22f * length, 0.13f, 0.235f);
+        r.alternates += attempt != 0;
         return;
-    if (!step_landing(d, f.ankle, goal))
-        return;
-    f.from = f.ankle;
-    f.to = goal;
-    f.lifted = !(r.contacts & (1 << leg));
-    r.moving = leg;
-    r.stride = 0;
-    r.period = Clamp(0.125f + 0.22f * way.Length(), 0.13f, 0.235f);
+    }
+    // Do not probe a blocked route again on every physics tick.
+    r.lastStep = d.age;
 }
 
 void balance_step(Doll& d) {
     Reaction& r = d.reaction;
+    r.injury.heal(kStep);
     reaction_com(d);
     Vec3 up = Vec3::sAxisY();
     Vec3 hips = reaction_at(d, kPelvis);
@@ -372,6 +492,8 @@ void balance_step(Doll& d) {
     choose_step(d, capture);
 
     Vec3 stand = (r.foot[0].ankle + r.foot[1].ankle) * 0.5f + r.forward * 0.052f;
+    if (r.contacts == 3)
+        stand += (r.foot[0].ankle - r.foot[1].ankle) * (r.legLoad[0] - 0.5f);
     Vec3 correction = horizontal(r.center - stand) * 2.8f + horizontal(r.velocity) * 0.85f;
     float pitch = Clamp(correction.Dot(r.forward), -0.25f, 0.25f);
     float roll = Clamp(correction.Dot(r.right), -0.16f, 0.16f);
@@ -383,6 +505,8 @@ void balance_step(Doll& d) {
         BodyInterface& bi = g_world->GetBodyInterface();
         Vec3 accel = horizontal(stand - r.center) * 18.0f - horizontal(r.velocity) * 7.5f;
         float cap = r.contacts == 3 ? 3.2f : 2.0f;
+        if (r.contacts != 3)
+            cap *= 1.0f - 0.45f * r.injury.leg(r.contacts == 2);
         if (accel.Length() > cap)
             accel *= cap / accel.Length();
         float mass = 0;
@@ -392,14 +516,20 @@ void balance_step(Doll& d) {
         bi.AddForce(d.body[kPelvis], thrust, RVec3(r.center));
         for (int k = 0; k < 2; ++k)
             if (r.contacts & (1 << k))
-                bi.AddForce(d.body[k ? kFootL : kFootR], -thrust * (r.contacts == 3 ? 0.5f : 1.0f), RVec3(r.center));
+                bi.AddForce(d.body[k ? kFootL : kFootR], -thrust * r.legLoad[k], RVec3(r.center));
     }
 
     Quat goal[RAGDOLL_PARTS];
     float bend = Clamp(-r.kick.Dot(r.forward) * 0.22f, -0.16f, 0.30f);
+    if (r.arms.part == kPelvis)
+        bend += 0.35f * r.injury.loss[kTorso];
     float tilt = Clamp(r.kick.Dot(r.right) * 0.14f, -0.18f, 0.18f);
     Quat recoil = Quat::sRotation(r.right, bend) * Quat::sRotation(r.forward, tilt);
     goal[kPelvis] = r.rest[kPelvis];
+    if (r.moving >= 0 && r.foot[r.moving].yaw != 0) {
+        float turn = r.foot[r.moving].yaw * Sin(JPH_PI * min(1.0f, r.stride / r.period));
+        goal[kPelvis] = Quat::sRotation(up, turn) * goal[kPelvis];
+    }
     for (int i = kTorso; i < kUpLegR; ++i)
         goal[i] = recoil * r.rest[i];
 
@@ -417,12 +547,16 @@ void balance_step(Doll& d) {
         if (swing) {
             r.stride += kStep;
             float t = min(1.0f, r.stride / r.period);
-            ankle = f.from + (f.to - f.from) * smooth(t) + up * (0.125f * Sin(JPH_PI * t));
+            float lift = 0.125f + 0.48f * Clamp(f.to.GetY() - f.from.GetY(), 0.0f, 0.18f);
+            ankle = f.from + (f.to - f.from) * smooth(t) + up * (lift * Sin(JPH_PI * t));
         } else {
-            ankle.SetY(d.floor_y + kAnkleHeight);
+            float rise = f.samples ? f.contact.GetY() - d.floor_y : 0.0f;
+            if (std::abs(rise) < .01f || std::abs(rise) > .19f)
+                rise = 0;
+            ankle.SetY(d.floor_y + rise + kAnkleHeight);
         }
         f.flinch = max(0.0f, f.flinch - kStep);
-        float soften = smooth(f.flinch / 0.32f);
+        float soften = max(smooth(f.flinch / 0.32f), r.injury.loss[root + 1]);
         Vec3 pivot = hips + goal[kPelvis] * d.joint[root].anchor;
         float heightError = d.floor_y + f.height - hips.GetY() - .17f * yieldKnees;
         pivot.SetY(pivot.GetY() + Clamp(heightError * 0.85f, -0.07f, 0.17f) - 0.025f * soften);
@@ -438,6 +572,8 @@ void balance_step(Doll& d) {
         goal[root] = (basis(upper, axis) * knee.frame1).Normalized();
         goal[root + 1] = (basis(lower, axis) * knee.frame2).Normalized();
         goal[root + 2] = swing ? f.flat : balance * f.flat;
+        if (f.slope != 0)
+            goal[root + 2] = Quat::sRotation(r.right, f.slope) * goal[root + 2];
         if (swing) {
             BodyInterface& bi = g_world->GetBodyInterface();
             Vec3 drive = (ankle - f.ankle) * 2400.0f - bi.GetLinearVelocity(d.body[root + 2]) * 90.0f;
@@ -451,7 +587,22 @@ void balance_step(Doll& d) {
     }
     bool stable = r.contacts && r.unsupported < 0.03f && horizontal(r.velocity).Length() < 1.10f &&
                   horizontal(capture - hips).Length() < 0.30f && hips.GetY() > d.floor_y + r.height * 0.8f;
-    r.firing = arm_targets(r.arms, d, kStep, game_weapon_id(d.character), d.down && stable, goal, r.aim);
+    int held = game_weapon_id(d.character);
+    r.firing = arm_targets(r.arms, d, kStep, held, d.down && stable, goal, r.aim);
+    // Let the damaged arm sag under its own weight. The aim check above
+    // still compares the actual muzzle with the intended line of fire.
+    // Protective reaches and the palm covering a wound take priority.
+    for (int root : {kUpArmR, kUpArmL}) {
+        float sag = r.injury.loss[root] * 0.28f + r.injury.loss[root + 1] * 0.13f;
+        if (r.arms.hand == root + 2)
+            sag *= 1.0f - r.arms.weight;
+        if (sag > 0) {
+            Quat lower = Quat::sRotation(r.right, sag);
+            for (int i = root; i <= root + 2; ++i)
+                goal[i] = lower * goal[i];
+        }
+    }
+    reach_support(d, goal, held);
     if (!d.down || !stable)
         r.firing = 0;
     Quat pelvis = g_world->GetBodyInterface().GetRotation(d.body[kPelvis]).SLERP(goal[kPelvis], 0.15f);
@@ -463,11 +614,14 @@ void balance_step(Doll& d) {
         float hz = leg ? 11.0f : arm ? 9.0f : 7.0f;
         if (i == kTorso)
             cap += 100.0f * yieldKnees;
+        float strength = muscle_strength(d, i);
         if (leg) {
             float yield = smooth(r.foot[i >= kUpLegL].flinch / 0.32f);
-            hz -= 3.0f * yield;
-            cap *= 1.0f - 0.30f * yield;
-        }
+            hz -= max(3.0f * yield, 5.0f * (1.0f - strength));
+            strength = min(strength, 1.0f - 0.30f * yield);
+        } else if (arm)
+            hz *= 0.50f + 0.50f * strength;
+        cap *= strength;
         Quat parent = kBoneParent[i] == kPelvis ? pelvis : goal[kBoneParent[i]];
         Quat local = parent.Conjugated() * goal[i];
         muscle(d, i, local.Normalized(), hz, cap * power);
@@ -490,6 +644,11 @@ void balance_result(Doll& d) {
     }
     if (r.moving >= 0 && !(r.contacts & (1 << r.moving)))
         r.foot[r.moving].lifted = true;
+    // Redistribute the existing thrust. Never ask a hovering foot to
+    // carry weight or weaken both sides because one knee was hit.
+    float shift = (r.injury.leg(1) - r.injury.leg(0)) * 0.35f;
+    r.legLoad[0] = r.contacts == 3 ? 0.5f + shift : float(r.contacts == 1);
+    r.legLoad[1] = r.contacts == 3 ? 1.0f - r.legLoad[0] : float(r.contacts == 2);
     if (r.moving >= 0 && r.stride > r.period * 0.72f &&
         ((r.contacts & (1 << r.moving)) || r.stride > r.period + 0.09f)) {
         if ((r.contacts & (1 << r.moving)) && r.foot[r.moving].lifted &&
@@ -544,8 +703,10 @@ void balance_result(Doll& d) {
     r.recover = max(0.0f, r.recover - kStep);
     if (r.recover <= 0 && (r.blend > 0 || r.quiet >= 0.05f || r.sinceHit > 1.15f))
         r.blend = min(1.0f, r.blend + kStep / 0.16f);
-    if (r.blend >= 1.0f)
+    if (r.blend >= 1.0f) {
+        save_injury(d);
         destroy(d);
+    }
 }
 
 void reaction_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* world) {
@@ -596,8 +757,8 @@ void follow_reaction(Doll& d, float seconds) {
         Vec3 at = feet + delta;
         for (float distance : {0.0f, 0.15f}) {
             Vec3 check = at + ahead * (distance / 0.28f);
-            float floor = floor_below(d, check + Vec3(0, 0.24f, 0), 0.42f);
-            if (floor < 0.12f || floor > 0.36f)
+            float floor = floor_below(d, check + Vec3(0, 0.26f, 0), 0.46f);
+            if (floor < 0.08f || floor > 0.44f)
                 return;
         }
     }

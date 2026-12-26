@@ -4,6 +4,11 @@ Requires the Steam version of Max Payne 1.05.
 
 Enable EnemyReactions to let wounded enemies stagger, cover a wound
 and return fire. An enemy who loses his balance can fall and get back up.
+He can brace against a wall or counter, take a shorter step near a ledge
+and put out an arm to break his fall. Injured limbs recover gradually.
+
+Doors can push bodies on the ground. With EnemyReactions enabled,
+opening a door can also push a living enemy.
 
 Enable ProneFire to keep shooting from the ground after a shoot dodge.
 Hold fire as Max lands and aim in any direction.

@@ -16,7 +16,7 @@ Enemy reactions, weapon physics and all settings under `[ShootDodge]` and
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the explosion animation before the ragdoll starts. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
-| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Let enemies try to keep their footing and cover wounds after bullet hits. |
+| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Let enemies react to bullet hits and moving doors. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
 | `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Hold fire as Max lands to keep shooting from the ground. Works with collisions off. |
@@ -53,7 +53,7 @@ work independently at any FPS. Shoot dodges default to double height.
 Set `ShootDodgeHeight=1.0` for the original height. Ordinary jumps use
 `JumpHeight` even during bullet time. Rolls and blast reactions are unaffected.
 
-## Enemy bullet reactions
+## Enemy reactions
 
 ```ini
 [EnemyReactions]
@@ -71,6 +71,21 @@ the other leg supports the body. If the upper body starts to tip while
 the hips are high, both knees flex to lower the centre of mass.
 The starting stance sets the threshold for loss of height, so a
 crouched enemy can keep his balance.
+
+If the next step would land on an edge, the enemy can shorten his stride
+or try the other foot. He can also step sideways or onto a stair. A wound
+reduces the strength of the affected joints. A wounded arm can sag, and
+the other leg takes more weight after a knee hit. Strength recovers over
+up to 4.5 seconds of game time. Between reactions the game controls walking.
+
+An enemy can brace a hand on a counter or catch himself against a wall
+with his forearm. If he falls, he can bend a knee, put out an arm and
+shield his head. A hand supporting his weight cannot fire.
+
+Closed doors block bodies. A moving door can push a body even after it
+has settled. With enemy reactions enabled, a moving door can also push
+a living enemy without dealing damage. The mod tracks up to 96 door
+panels. Custom doors that the mod cannot identify may stay static.
 
 An enemy who loses his footing can fall and get back up. Light hits to
 the body or limbs let him finish getting up. The mod skips the game's
@@ -98,6 +113,8 @@ A hit to the gun or the hand holding it can knock it loose. The threshold
 is 8 points of damage to the forearm or 12 to the upper arm. Hits to the
 same arm within 0.12 seconds count together in proportion to these limits.
 Covering a wound or falling alone leaves the gun in hand.
+Grenades keep their fuse after knocking a gun loose. M79 rounds can
+still explode on impact.
 
 ## Physics performance
 
@@ -128,7 +145,8 @@ the `physics`, `pose` and `reacting` fields of the frame summaries.
 The 24 body slots are shared with falling enemies, knockdowns and corpses.
 
 Run `build\ragdoll_test.exe 60 blast-profile` to test repeated explosions
-with 6 and 14 bodies. Each group uses one shared room, three different
+with 6, 14 and 24 bodies. Use `blast-doors` to include 96 stationary
+door panels outside the blast area. Each group uses one shared room, three different
 rooms, then a different mesh for every body. The first draw includes
 building the collision meshes from 2,048 triangles each. Subsequent
 physics, pose and sleep costs are reported separately. Both profiles accept

@@ -46,6 +46,7 @@
 
 extern "C" {
 #include "bones.h"
+#include "door.h"
 #include "game.h"
 #include "ragdoll.h"
 }
@@ -63,6 +64,7 @@ namespace {
 constexpr ObjectLayer kStill = 0;
 constexpr ObjectLayer kMove = 1;
 constexpr ObjectLayer kMan = 2;              /* the living, as flying bodies feel them */
+constexpr ObjectLayer kDoor = 3;
 constexpr uint64 kWeaponTag = uint64(1) << 48;
 constexpr int kMaxMen = 32;
 constexpr float kManRadius = 0.22f;
@@ -241,6 +243,10 @@ public:
 class Pairs final : public ObjectLayerPairFilter {
 public:
     bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
+        if (a == kDoor || b == kDoor) {
+            ObjectLayer other = a == kDoor ? b : a;
+            return other >= kDollLayers && other < kGunLayers && (other & 1);
+        }
         // Discard other slots' private level copies before testing their
         // triangles. OwnGround still checks the full owner id on contact.
         if (a == kMan || b == kMan) {
@@ -289,6 +295,7 @@ Walk g_player_walk;
    Ground of one corpse does not exist for the others. A man's user data is his
    slot, and the corpses he appeared inside do not feel him. */
 void support_contact(const Body& a, const Body& b, const ContactManifold& m);
+void brace_contact(const Body& a, const Body& b, const ContactManifold& m);
 int g_balancing = 0;
 
 class OwnGround final : public ContactListener {
@@ -301,8 +308,10 @@ public:
     // Player impacts can involve many different pairs, so their steps
     // run on the game thread. Never call the game from a Jolt callback.
     void OnContactAdded(const Body& a, const Body& b, const ContactManifold& m, ContactSettings&) override {
-        if (g_balancing && (a.IsStatic() || b.IsStatic()))
+        if (g_balancing && (a.IsStatic() || b.IsStatic())) {
             support_contact(a, b, m);
+            brace_contact(a, b, m);
+        }
         if (!thrown || (a.GetObjectLayer() != kMan && b.GetObjectLayer() != kMan))
             return;
         bool first = a.GetObjectLayer() == kMan;
@@ -442,6 +451,14 @@ struct Rise {
 #include "reaction_arms.h"
 #include "reaction_state.h"
 
+struct Support {
+    Vec3 point = Vec3::sZero(), normal = Vec3::sZero();
+    int hand = -1;
+    float reach = 0, nextProbe = 0, hold = 0;
+    bool palm = false, forearm = false, elbow = false, protecting = false, clearing = false;
+    bool touching() const { return palm || forearm || elbow; }
+};
+
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
@@ -505,6 +522,7 @@ struct Doll {
     bool live = false;
     bool down = false;             /* living, temporarily under physics control */
     Reaction reaction;
+    Support support;
     Rise rise;
 };
 
@@ -1859,8 +1877,15 @@ bool first_surface(const TransformedShape& level, Vec3Arg from, Vec3Arg way, flo
     return true;
 }
 
-bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal) {
-    return first_surface(level_for_cast(d.level), from, way, fraction, normal);
+bool door_surface(Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal);
+
+bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal, bool doors = true) {
+    bool hit = first_surface(level_for_cast(d.level), from, way, fraction, normal);
+    if (!doors)
+        return hit;
+    if (!hit)
+        fraction = 1.0f;
+    return door_surface(from, way, fraction, normal) || hit;
 }
 
 /* How far below `at` the floor is, or -1 without one within `depth`. The ceiling
@@ -3144,13 +3169,20 @@ bool build(Doll& d, const float placement[12]) {
 }
 
 #include "reaction_arms.inl"
+void reach_support(Doll& d, Quat* goal, int held);
+void start_protection(Doll& d);
+void reset_support(Doll& d) { d.support = Support(); }
 #include "reaction_balance.inl"
+#include "reaction_support.inl"
 
 void measure(const Doll& d, RagdollState& s, bool detailed = true) {
     BodyInterface& bi = g_world->GetBodyInterface();
     bool first = true;
     s = RagdollState();
     s.built = d.built;
+    s.support_hand = d.support.hand;
+    s.support_touch = d.support.touching();
+    s.protecting = d.support.protecting;
     s.identity_mm = d.identity_mm;
     s.identity_deg = d.identity_deg;
     if (!d.built)
@@ -3446,7 +3478,10 @@ extern "C" void ragdoll_record_rise(void* top) {
         c.player = nullptr;
 }
 
+namespace { void forget_doors(); }
+
 extern "C" void ragdoll_drop_all(void) {
+    forget_doors();
     for (auto& entry : g_meshCache)
         entry = LevelMesh();
     g_meshFirst = g_meshCount = g_meshTriangles = 0;
@@ -3549,6 +3584,8 @@ extern "C" int ragdoll_landing(void* player, const float controller[3]) {
 }
 
 extern "C" void ragdoll_release_down(void) {
+    // The next sample after a load or pause is a pose, not a sweep.
+    forget_doors();
     forget_reactions();
     ragdoll_camera_done();
     g_capture.player = nullptr;
@@ -3558,6 +3595,7 @@ extern "C" void ragdoll_release_down(void) {
 }
 
 static void release_brace(Doll& d) {
+    end_protection(d);
     for (int i : {kLoLegR, kLoLegL, kLoArmR, kLoArmL})
         if (d.constraint[i])
             static_cast<HingeConstraint*>(d.constraint[i])->SetMotorState(EMotorState::Off);
@@ -3644,6 +3682,7 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.live = true;
     d.down = down;
     d.reaction = Reaction();
+    reset_support(d);
     if (reacting) {
         d.reaction.active = true;
         ++g_balancing;
@@ -3700,6 +3739,7 @@ extern "C" int ragdoll_spawn(void* character, float follow) {
 #include "reaction_game.inl"
 
 static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool explosion) {
+    end_protection(d);
     if (d.character == game_player())
         ragdoll_camera_done();
     BodyInterface& bi = g_world->GetBodyInterface();
@@ -4167,7 +4207,9 @@ void hold_inside(Doll& d) {
     Vec3 way = now - d.last;
     float fraction;
     Vec3 normal;
-    if (way.LengthSq() > 1.0e-6f && meets(d, d.last, way, fraction, normal) && way.Dot(normal) < 0.0f) {
+    // Doors are already swept by the solver. A ray against the new
+    // pose alone could undo a moving leaf's push from the previous pose.
+    if (way.LengthSq() > 1.0e-6f && meets(d, d.last, way, fraction, normal, false) && way.Dot(normal) < 0.0f) {
         Vec3 back = d.last + normal * 0.02f - now;
         put_back(d, back, normal, "kept from passing a surface");
         now += back;
@@ -4215,6 +4257,7 @@ void hold_inside(Doll& d) {
 } // namespace
 
 #include "weapon_physics.inl"
+#include "door_physics.inl"
 
 extern "C" void ragdoll_advance(float seconds) {
     if (seconds > 0 && config_enemy_reactions())
@@ -4223,6 +4266,8 @@ extern "C" void ragdoll_advance(float seconds) {
         man.impact.speed = 0;
     if (g_capture.player && seconds > 0 && (g_capture.age += seconds) > 2.1f)
         g_capture.player = nullptr;
+    if (seconds > 0 && (g_world || game_reactions_ready()))
+        sample_doors(seconds);
     if (!g_world || !(seconds > 0.0f))
         return;
     Timed timed(STAT_PHYSICS);
@@ -4257,9 +4302,14 @@ extern "C" void ragdoll_advance(float seconds) {
     g_ahead -= min(seconds, 0.25f);
     weapon_start_frame();
     for (int n = 0; n < kMaxSteps && g_ahead < -0.0001f; n++) {
+        if (g_doorCount)
+            step_doors(min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - .0001f) / kStep)))));
         for (Doll& d : g_doll)
-            if (d.live && d.built)
+            if (d.live && d.built) {
                 remember(d);
+                if (d.support.protecting)
+                    protect_fall(d);
+            }
         for (Man& man : g_man) {
             if (!man.top)
                 continue;
