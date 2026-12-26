@@ -1041,8 +1041,7 @@ static struct {
     unsigned char* level;
     unsigned char* begin;
     unsigned char* end;
-    unsigned char* first;
-    int count;
+    int count, links, recheck;
     unsigned char* room[kMaxRooms];
     float frame[kMaxRooms][12];
 } g_rooms;
@@ -1071,22 +1070,58 @@ static int exit_target(const void* exit, int count, float m[12]) {
 
 /* A new level: every room gets its place in the common system, and what was
    remembered about the old one is forgotten. */
-static void rooms_sync(const void* room) {
+static int rooms_sync(const void* room) {
     static struct RoomLink link[kMaxLinks];
     static unsigned char known[kMaxRooms];
+    static unsigned char* list[kMaxRooms];
+    static unsigned warnings;
     unsigned char* level = rd_ptr(room, kRoomLevel);
     unsigned char* begin = rd_ptr(level, kLevelRooms);
     unsigned char* end = rd_ptr(level, kLevelRooms + 4);
-    unsigned char* first = rd_ptr(begin, 0);
-    int count, links = 0, here = 0, bad, i, j;
+    size_t bytes = (size_t)end - (size_t)begin;
+    int count, links = 0, here = -1, bad, i, j, changed;
 
-    if (!level || !begin || end <= begin || !first)
-        return;
-    if (level == g_rooms.level && begin == g_rooms.begin && end == g_rooms.end && first == g_rooms.first)
-        return;
-    count = (int)(end - begin) / 4;
-    if (count > kMaxRooms)
-        return;
+    /* A new chapter can reuse the level, the array and even room zero.
+       Keep the slot numbers, including holes, since exits refer to them. */
+    if (!level || !begin || !bytes || bytes > sizeof list || bytes % sizeof list[0] ||
+        !rd(begin, list, bytes))
+        goto unavailable;
+    count = (int)(bytes / sizeof list[0]);
+    for (i = 0; i < count; ++i) {
+        if ((size_t)list[i] < 0x10000u || (size_t)list[i] >= 0xFFFF0000u)
+            list[i] = NULL;
+        if (list[i] == room)
+            here = i;
+    }
+    if (here < 0)
+        goto unavailable;
+    changed = level != g_rooms.level || count != g_rooms.count || memcmp(list, g_rooms.room, bytes);
+    if (!changed && !g_rooms.recheck && begin == g_rooms.begin && end == g_rooms.end)
+        return 1;
+
+    /* Loading can also replace portal transforms in place. A pause or a
+       camera switch alone must not move or discard any simulated bodies. */
+    for (i = 0; i < count; i++) {
+        unsigned char* exits = rd_ptr(list[i], kRoomExits);
+        unsigned char* last = rd_ptr(list[i], kRoomExits + 4);
+        int n = exits && last > exits ? (int)(last - exits) / 4 : 0;
+        for (j = 0; j < n && j < 256 && links < kMaxLinks; j++) {
+            struct RoomLink edge;
+            edge.from = i;
+            edge.to = exit_target(rd_ptr(exits, j * 4), count, edge.m);
+            if (edge.to < 0 || !list[edge.to])
+                continue;
+            if (!changed && (links >= g_rooms.links || link[links].from != i ||
+                link[links].to != edge.to || memcmp(link[links].m, edge.m, sizeof edge.m)))
+                changed = 1;
+            link[links++] = edge;
+        }
+    }
+    g_rooms.recheck = 0;
+    g_rooms.begin = begin;
+    g_rooms.end = end;
+    if (!changed && links == g_rooms.links)
+        return 1;
     if (g_rooms.level) {
         if (dive_active())
             game_log("dive stop: level changed");
@@ -1103,30 +1138,20 @@ static void rooms_sync(const void* room) {
     }
     geometry_reset(NULL);
     g_rooms.level = level;
-    g_rooms.begin = begin;
-    g_rooms.end = end;
-    g_rooms.first = first;
+    g_rooms.links = links;
     g_rooms.count = count;
-    for (i = 0; i < count; i++) {
-        unsigned char* exits;
-        unsigned char* last;
-        int n;
-        g_rooms.room[i] = rd_ptr(begin, i * 4);
-        if (g_rooms.room[i] == room)
-            here = i;
-        exits = rd_ptr(g_rooms.room[i], kRoomExits);
-        last = rd_ptr(g_rooms.room[i], kRoomExits + 4);
-        n = exits && last > exits ? (int)(last - exits) / 4 : 0;
-        for (j = 0; j < n && j < 256 && links < kMaxLinks; j++) {
-            int to = exit_target(rd_ptr(exits, j * 4), count, link[links].m);
-            if (to < 0)
-                continue;
-            link[links].from = i;
-            link[links++].to = to;
-        }
-    }
+    memcpy(g_rooms.room, list, bytes);
     bad = rooms_solve(count, link, links, here, g_rooms.frame, known);
     game_log("level %p rooms %d exits %d, %d do not agree", level, count, links, bad);
+    return 1;
+
+unavailable:
+    g_rooms.recheck = 1;
+    if (room && warnings < 8) {
+        ++warnings;
+        game_log("room map unavailable for view %p level %p list %p..%p", room, level, begin, end);
+    }
+    return 0;
 }
 
 /* From the coordinates of a room into the common ones. Identity and 0 for a
@@ -1230,10 +1255,12 @@ static int read_place(const void* character, unsigned char** room, float place[1
     return *room && rd((const unsigned char*)character + kPlaceOff, place, 48) && matrix_ok(place);
 }
 
-static void common_point(const void* room, const float place[12], float out[3]) {
+static int common_point(const void* room, const float place[12], float out[3]) {
     float frame[12];
-    room_frame(room, frame);
+    if (!room_frame(room, frame))
+        return 0;
     rooms_point(frame, place + 9, out);
+    return 1;
 }
 
 static int set_place(void* character, void* room, const float at[3], const float axes[12]) {
@@ -1250,9 +1277,10 @@ static int set_place(void* character, void* room, const float at[3], const float
 }
 
 static void leave_body(struct Body* b, unsigned char* room, const float place[12]) {
+    if (!common_point(room, place, b->left))
+        return;
     b->room = room;
     memcpy(b->place, place, 48);
-    common_point(room, place, b->left);
 }
 
 /* Moving a dead man away, the game makes him ready to live again: from then on
@@ -1306,7 +1334,8 @@ static void glide(void) {
             g_body[i].watched = 0;
     if (!b || !g_set_place || !g_refresh || !game_is_dead(b->character) || !read_place(b->character, &here, place))
         return;
-    common_point(here, place, now);
+    if (!common_point(here, place, now))
+        return;
     /* The game has just taken him away: he is brought back first. */
     if (park_far(now, b->left))
         return;
@@ -1345,7 +1374,8 @@ void game_follow(void* character, const float at[3], float ground) {
     int taken = 0;
     if (!g_set_place || !g_refresh || !game_is_dead(character) || !read_place(character, &here, place))
         return;
-    common_point(here, place, now);
+    if (!common_point(here, place, now))
+        return;
     b = body_of(character);
     if (!b) {
         b = &g_body[g_next_body];
@@ -1451,8 +1481,7 @@ static void release_revived(void) {
             game_log("rag %p is back to life", b->character);
         } else if (g_set_place && g_refresh && health_of(b->character, &hp) && skeleton_of(b->character)
             && read_place(b->character, &here, place)) {
-            common_point(here, place, now);
-            if (!park_left_behind(now, b->left))
+            if (!common_point(here, place, now) || !park_left_behind(now, b->left))
                 game_log("rag %p is back to life where the game placed him", b->character);
             else if (set_place(b->character, b->game_room, b->game_place + 9, b->game_place))
                 game_log("rag %p is back to life, returned to where the game had him", b->character);
@@ -1501,10 +1530,15 @@ static void* __fastcall view_detour(void* view, void* edx) {
     stats_enter(STAT_HOOKS);
     geometry_pass();
     room = rd_ptr(view, kViewRoom);
-    g_view = view;
-    rooms_sync(room);
-    room_frame(room, g_draw);
-    check_fall_view(view);
+    if (rooms_sync(room) && room_frame(room, g_draw)) {
+        g_view = view;
+        check_fall_view(view);
+    } else {
+        /* Don't cache camera-local model matrices as level positions. */
+        g_view = NULL;
+        geometry_reset(NULL);
+        rooms_identity(g_draw);
+    }
     stats_leave();
     return g_view_begin(view, edx);
 }
@@ -1920,8 +1954,10 @@ static void note_camera(void* camera, void* target) {
         g_player = (unsigned char*)target - kCamActorDelta;
     else
         g_player = target;
-    if (previous != g_player)
+    if (previous != g_player) {
+        g_rooms.recheck = 1;
         prone_reset();
+    }
     glide();
 }
 
@@ -2324,6 +2360,7 @@ static void after_camera(const void* time) {
     }
     /* A long gap is a pause or a load screen, not time the corpses lived through. */
     if (dt > 0.25f) {
+        g_rooms.recheck = 1;
         geometry_reset(NULL);
         if (dive_active())
             game_log("dive stop: long frame %.3f", dt);

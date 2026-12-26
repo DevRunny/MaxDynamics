@@ -331,6 +331,116 @@ static void __fastcall fake_place(void* placed, void* edx, void* r, const float*
 }
 static void __fastcall fake_refresh(void* placed, void* edx) {}
 
+static int corpse_moves;
+static void __fastcall count_corpse_move(void* placed, void* edx, void* r, const float* at, const float* axes) {
+    ++corpse_moves;
+}
+
+/* A level load can reuse the room array and its first entry. The camera
+   and a corpse across the portal must still agree about the same spot. */
+static void room_reload_test(void) {
+    unsigned char level[16] = {0}, entry[96] = {0}, old[96] = {0}, hall[96] = {0};
+    unsigned char exits[2][0x94] = {0}, targets[2][kTargetRoom + 4] = {0};
+    unsigned char *list[] = {entry, old}, *doors[] = {exits[0], exits[1]};
+    unsigned char victim[0x300] = {0};
+    const float bounds[] = {-100, -10, -100, 100, 10, 100};
+    float *out = (float*)(exits[0] + kExitMatrix), *back = (float*)(exits[1] + kExitMatrix);
+    float *local = (float*)(victim + kPlaceOff);
+    float camera[12], frame[12], drawn[12], shown[12], place[12], saved[12];
+    int i;
+    *(void**)(level + kLevelRooms) = list;
+    *(void**)(level + kLevelRooms + 4) = list + 2;
+    for (i = 0; i < 2; ++i) {
+        *(void**)(list[i] + kRoomLevel) = level;
+        *(void**)(list[i] + kRoomExits) = doors + i;
+        *(void**)(list[i] + kRoomExits + 4) = doors + i + 1;
+        memcpy(list[i] + kRoomBounds, bounds, sizeof bounds);
+        *(void**)(exits[i] + kExitTarget) = targets[i];
+        *(unsigned*)(targets[i] + kTargetRoom) = 1 - i;
+    }
+    rooms_identity(out);
+    rooms_identity(back);
+    rooms_sync(entry);
+    CHECK(room_frame(old, frame) && !room_frame(hall, frame));
+
+    memcpy(hall, old, sizeof hall);
+    list[1] = hall;
+    back[9] = 61.5f;
+    back[10] = 3.f;
+    back[11] = -17.f;
+    CHECK(rooms_invert(back, out));
+    rooms_sync(hall);
+    CHECK(!room_frame(old, frame) && room_frame(hall, frame));
+    CHECK(room_frame(entry, camera));
+    /* The game places the actor at standing height and draws the root
+       between the feet. These coordinates are from the first chapter. */
+    *(void**)(victim + kRoomOff) = hall;
+    victim[kDeadOff] = 1;
+    rooms_identity(local);
+    local[9] = -69.47f;
+    local[10] = -1.51f;
+    local[11] = 12.87f;
+    rooms_identity(drawn);
+    drawn[9] = -7.97f;
+    drawn[10] = .52f;
+    drawn[11] = -4.13f;
+    rooms_compose(camera, drawn, shown);
+    CHECK(character_place(victim, place));
+    CHECK(fabsf(place[9] - shown[9]) < .001f && fabsf(place[10] - shown[10] - kStands) < .001f &&
+        fabsf(place[11] - shown[11]) < .001f);
+
+    remember_placement(victim, shown);
+    g_set_place = count_corpse_move;
+    g_refresh = fake_refresh;
+    corpse_moves = 0;
+    game_follow(victim, place + 9, shown[10]);
+    CHECK(body_of(victim) && !corpse_moves);
+    rooms_sync(entry);
+    CHECK(room_frame(entry, saved) && !memcmp(camera, saved, sizeof saved));
+    g_rooms.recheck = 1; /* A pause may request a rescan of the same map. */
+    rooms_sync(entry);
+    CHECK(room_frame(hall, saved) && !memcmp(frame, saved, sizeof saved));
+    CHECK(game_placement(victim, saved) && !memcmp(shown, saved, sizeof saved));
+    CHECK(body_of(victim) && character_place(victim, saved) && !memcmp(place, saved, sizeof saved));
+
+    /* A temporary view outside the room list must not replace the map
+       or clear bodies when the game returns to the level view. */
+    CHECK(!rooms_sync(old));
+    CHECK(rooms_sync(hall));
+    CHECK(body_of(victim) && room_frame(entry, saved) && !memcmp(camera, saved, sizeof saved));
+
+    /* A missing room transform must not look like the game moving a
+       corpse to a remote respawn point. */
+    *(void**)(victim + kRoomOff) = old;
+    local[9] = 90;
+    game_follow(victim, place + 9, shown[10]);
+    CHECK(!corpse_moves && body_of(victim) && !body_of(victim)->game_room);
+    g_set_place = NULL;
+    g_refresh = NULL;
+
+    /* Even the room pointers may be unchanged after loading a new map.
+       Verify the relative transform independently of the chosen origin. */
+    back[9] = 4;
+    CHECK(rooms_invert(back, out));
+    g_rooms.recheck = 1;
+    rooms_sync(entry);
+    CHECK(room_frame(entry, camera) && room_frame(hall, frame));
+    rooms_compose(camera, back, saved);
+    for (i = 0; i < 12; ++i)
+        CHECK(fabsf(frame[i] - saved[i]) < .001f);
+    CHECK(!body_of(victim) && !game_placement(victim, saved));
+    list[0] = NULL;
+    rooms_sync(hall);
+    CHECK(!room_frame(entry, saved) && room_frame(hall, saved));
+
+    memset(&g_rooms, 0, sizeof g_rooms);
+    memset(g_place, 0, sizeof g_place);
+    memset(g_body, 0, sizeof g_body);
+    g_next_body = 0;
+    if (!failed)
+        puts("room reload, portal continuity and corpse placement test ok");
+}
+
 /* Fake the three RTTI descriptors used by the real scene walker. Count the
    expensive engine calls, not elapsed time on the machine running the test. */
 struct SceneType {
@@ -994,6 +1104,7 @@ static void reaction_fire_test(void) {
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
     CHECK(!config_weapon_physics());
+    room_reload_test();
     scene_test();
     prone_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
