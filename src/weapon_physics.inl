@@ -21,7 +21,8 @@ void gunStore(Vec3Arg v, float* a) {
 }
 
 bool gunLevel(LooseGun& gun, Vec3Arg at, int slot, const Shape* shape) {
-    BodyCreationSettings s(shape, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, kStill);
+    BodyCreationSettings s(shape, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static,
+        ObjectLayer(kGunLayers + 2 * slot));
     s.mUserData = kWeaponTag | slot;
     s.mFriction = 0.9f;
     BodyID id = g_world->GetBodyInterface().CreateAndAddBody(s, EActivation::DontActivate);
@@ -92,7 +93,7 @@ bool gunBlocked(const LooseGun& gun, Vec3Arg a, Vec3Arg b) {
     if ((a - b).LengthSq() < 1.e-8f)
         return false;
     RayCastResult hit;
-    return g_world->GetNarrowPhaseQuery().CastRay(RRayCast(RVec3(a), b - a), hit, {}, {}, OnlyBody(gun.level)) &&
+    return level_for_cast(gun.level).CastRay(RRayCast(RVec3(a), b - a), hit) &&
            hit.mFraction < 0.999f;
 }
 
@@ -163,7 +164,8 @@ extern "C" int weapon_spawn(int slot, int id, const float pose[12], const float 
     gun.extent = longGun   ? Vec3(.039f, .075f, .42f)
                  : compact ? Vec3(.039f, .087f, .21f)
                            : Vec3(.034f, .064f, .113f);
-    BodyCreationSettings s(new BoxShape(gun.extent, .016f), RVec3(at), rotation_of(m), EMotionType::Dynamic, kMove);
+    BodyCreationSettings s(new BoxShape(gun.extent, .016f), RVec3(at), rotation_of(m), EMotionType::Dynamic,
+        ObjectLayer(kGunLayers + 2 * slot + 1));
     s.mMotionQuality = EMotionQuality::LinearCast;
     s.mUserData = kWeaponTag | slot;
     s.mFriction = .76f;

@@ -83,14 +83,14 @@ void stats_frame(void) {
     each = 1.0 / g_frames;
     bodies = ragdoll_count(&moving);
     game_log("frames %d fps %.1f, ms avg %.2f worst %.2f (mod %.2f) | present %.2f"
-        " | mod avg/worst: hooks %.2f/%.2f physics %.2f/%.2f pose %.2f/%.2f level %.2f/%.2f | bodies %d moving %d",
+        " | mod avg/worst: hooks %.2f/%.2f physics %.2f/%.2f pose %.2f/%.2f level %.2f/%.2f | bodies %d moving %d reacting %d",
         g_frames, g_frames * 1000.0 / ms(g_total), ms(g_total) * each, ms(g_worst), ms(g_worst_mod),
         ms(g_sum[STAT_PRESENT]) * each,
         ms(g_sum[STAT_HOOKS]) * each, ms(g_peak[STAT_HOOKS]),
         ms(g_sum[STAT_PHYSICS]) * each, ms(g_peak[STAT_PHYSICS]),
         ms(g_sum[STAT_POSE]) * each, ms(g_peak[STAT_POSE]),
         ms(g_sum[STAT_LEVEL]) * each, ms(g_peak[STAT_LEVEL]),
-        bodies, moving);
+        bodies, moving, ragdoll_reaction_count());
     g_since = now;
     g_total = g_worst = g_worst_mod = 0;
     g_frames = 0;

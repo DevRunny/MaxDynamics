@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_GAME_H
-#define MAXRAGDOLLS_GAME_H
+#ifndef MAXDYNAMICS_GAME_H
+#define MAXDYNAMICS_GAME_H
 
 #include "bones.h"
 
@@ -60,6 +60,7 @@ int game_knock_shift(void* character, const float from[3], const float to[3]);
 void game_fall_damage(void* character, float fraction);
 /* Living auto-aim target with a valid controller in the current level. */
 int game_knock_target(void* character, float at[3], float* radius);
+int game_reactions_ready(void);
 /* Some level scripts pass the exploding object along with the damage. */
 int game_blast_center(const void* source, float at[3]);
 /* Spray at the contact (or the reported bone if hit is NULL). Only add a

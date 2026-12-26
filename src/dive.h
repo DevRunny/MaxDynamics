@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_DIVE_H
-#define MAXRAGDOLLS_DIVE_H
+#ifndef MAXDYNAMICS_DIVE_H
+#define MAXDYNAMICS_DIVE_H
 
 #ifdef __cplusplus
 extern "C" {

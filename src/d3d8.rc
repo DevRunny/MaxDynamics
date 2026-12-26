@@ -2,8 +2,8 @@
 #include "version.h"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION MAXRAGDOLLS_VERSION_NUMBERS
-PRODUCTVERSION MAXRAGDOLLS_VERSION_NUMBERS
+FILEVERSION MAXDYNAMICS_VERSION_NUMBERS
+PRODUCTVERSION MAXDYNAMICS_VERSION_NUMBERS
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_DLL
@@ -12,13 +12,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "MaxRagdolls: ragdoll and weapon physics for Max Payne"
-            VALUE "FileVersion", MAXRAGDOLLS_VERSION
+            VALUE "FileDescription", "MaxDynamics - Advanced Physics & Combat Overhaul for Max Payne"
+            VALUE "FileVersion", MAXDYNAMICS_VERSION
             VALUE "InternalName", "d3d8"
-            VALUE "LegalCopyright", "MaxRagdolls contributors, MIT License"
+            VALUE "LegalCopyright", "MaxDynamics contributors, MIT License"
             VALUE "OriginalFilename", "d3d8.dll"
-            VALUE "ProductName", "MaxRagdolls"
-            VALUE "ProductVersion", MAXRAGDOLLS_VERSION
+            VALUE "ProductName", "MaxDynamics"
+            VALUE "ProductVersion", MAXDYNAMICS_VERSION
         END
     END
     BLOCK "VarFileInfo"

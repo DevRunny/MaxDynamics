@@ -1,5 +1,9 @@
-MaxRagdolls {version}
-Ragdoll and weapon physics for Max Payne (2001), Steam version 1.05.
+MaxDynamics {version}
+Advanced Physics & Combat Overhaul for Max Payne (2001)
+Formerly MaxRagdolls. Requires the Steam version of Max Payne 1.05.
+
+Enable EnemyReactions to let wounded enemies stagger, cover a wound
+and return fire. An enemy who loses his balance can fall and get back up.
 
 Enable ProneFire to keep shooting from the ground after a shoot dodge.
 Hold fire as Max lands and aim in any direction.
@@ -20,42 +24,89 @@ High FPS jump fix stabilizes jumps and shoot dodges above 60 FPS without
 limiting the frame rate. It is on by default.
 
 
-INSTALL
+UPDATE
 
-Install MaxRagdolls last if you use other fixes. A graphics wrapper installed
-later may replace the mod's d3d8.dll. In that case, repeat steps 3 and 4.
+Close the game and replace only the mod's d3d8.dll. Keep your
+MaxDynamics.ini and any graphics wrapper backups in place.
+
+Coming from MaxRagdolls? MaxDynamics reads only MaxDynamics.ini.
+It ignores MaxRagdolls.ini and does not migrate your settings.
+To keep them, rename MaxRagdolls.ini to MaxDynamics.ini before the first
+launch. If MaxDynamics.ini already exists, copy the values you want
+into it by hand. To start fresh, leave the old file alone.
+
+Missing settings use the defaults. The old MaxFPS setting is ignored.
+
+
+FIRST INSTALLATION
+
+Install MaxDynamics last if you use other fixes. A graphics wrapper
+installed later may replace the mod's d3d8.dll. In that case, repeat
+steps 3 and 4.
 
 1. Close the game.
 2. Open the game folder, the one with maxpayne.exe. In Steam, right-click
    Max Payne and choose Manage > Browse local files.
-3. IS THERE A d3d8.dll ALREADY? Rename it to d3d8.MaxRagdolls-backup.dll
-   before going on. It is usually dgVoodoo or DXVK; MaxRagdolls keeps the game
-   drawing through it. Do not overwrite it.
+3. If a graphics wrapper such as dgVoodoo or DXVK already provides
+   d3d8.dll, rename it to d3d8.MaxDynamics-backup.dll. Move any existing
+   backup of the same name somewhere safe first.
 4. Copy d3d8.dll from this archive into the game folder.
 
-Start the game. No other fix or mod is needed.
+Start the game. No other fix or mod is needed. MaxDynamics looks for
+d3d8.MaxDynamics-backup.dll first. If it is absent, the mod looks for
+d3d8.MaxRagdolls-backup.dll.
 
 
 SETTINGS
 
-MaxRagdolls.ini appears next to maxpayne.exe the first time you play. Open it
-in Notepad. Restart the game to apply changes. Rename the file to get a
-fresh copy with the defaults on the next launch.
+If MaxDynamics.ini is missing, the mod creates it next to maxpayne.exe
+with the defaults on launch. Edit it in Notepad and restart the game to
+apply changes. Rename the file to get a fresh copy on the next launch.
 
-Jump settings default to the following values.
+Physics settings default to the following values.
 
 [PhysicsFixes]
+WorkerThreads=-1
 HighFPSFix=1
 JumpHeight=1.0
 ShootDodgeHeight=2.0
+
+WorkerThreads=-1 automatically selects up to two helper threads for large
+groups of moving bodies. Existing INI files use this default too. Set 0
+to keep physics on the game thread, or 1 or 2 to limit the helpers.
+The physics step and joint settings are the same in all modes.
 
 HighFPSFix=0 disables the timing correction. The height settings work at
 any frame rate with either value. JumpHeight controls ordinary jumps.
 ShootDodgeHeight controls shoot dodges in all directions. Both accept 0.25
 to 2.0. Use 1.0 for original height or 2.0 for double height.
 
+Enemy reactions are experimental and off by default. To enable them,
+edit or add this section in MaxDynamics.ini and restart the game.
+
+[EnemyReactions]
+Enabled=1
+
+After a bullet hit, an enemy can take a step to regain balance or fall
+and get back up. A wounded leg bends to absorb the impact. Light hits
+can leave him on his feet even during a sprint. The mod skips the
+game's queued pain animation after a physical reaction.
+Head shots spread the push across the body and limit the extra motion
+of the head. Collision checks skip other characters' copies of the
+level geometry while retaining the same physics time step.
+
+He tries to cover the worst wound to his torso or pelvis. He can still
+fire a pistol in the other hand if he is steady.
+A long gun needs both hands back on the grip. Enable WeaponPhysics too
+to let shots break the grip. A hand wound takes effect immediately.
+Forearm and upper arm wounds depend on damage. A fall alone keeps the gun.
+
+The mod estimates wound positions from the bullet path. A hand may not
+reach a high back wound. With paired guns, a blocked shot can still
+produce a flash or sound and the game may charge a round for it.
+
 Weapon physics is experimental and off by default. To enable it, edit
-or add the following section in MaxRagdolls.ini and restart the game.
+or add the following section in MaxDynamics.ini and restart the game.
 
 [WeaponPhysics]
 Enabled=1
@@ -146,27 +197,22 @@ ignites causes no knockdown.
 If a script gives no blast position, the character recoils backwards.
 
 
-UPDATE
-
-Replace d3d8.dll with the new one. Keep your MaxRagdolls.ini. Add a
-missing setting only if you want to change its default value.
-The old MaxFPS setting is ignored.
-
-Keep any existing d3d8.MaxRagdolls-backup.dll. Only replace the mod's
-d3d8.dll when updating.
-
-
 UNINSTALL
 
-Delete d3d8.dll. If there is a d3d8.MaxRagdolls-backup.dll, rename it back to
-d3d8.dll. MaxRagdolls.ini can be deleted too.
+Close the game and delete the mod's d3d8.dll. To restore your graphics
+wrapper, rename d3d8.MaxDynamics-backup.dll back to d3d8.dll. If only
+d3d8.MaxRagdolls-backup.dll exists, restore that file instead. Keep
+MaxDynamics.ini if you plan to reinstall.
 
 
 IF SOMETHING GOES WRONG
 
-Set Enabled=1 under [Log] in MaxRagdolls.ini, play until it happens again and
-send MaxRagdolls.log with a description. If there is no MaxRagdolls.ini after
-you have started the game, the d3d8.dll is not being loaded: check that it
-lies next to maxpayne.exe.
+If MaxDynamics.ini does not appear after starting the game, check that
+the mod's d3d8.dll is next to maxpayne.exe and that the game can write
+to that folder.
 
-Licences: MaxRagdolls-licenses.txt.
+Set Enabled=1 under [Log] in MaxDynamics.ini, restart the game and
+reproduce the problem. Attach MaxDynamics.log to your report with a
+description of what happened. MaxDynamics leaves MaxRagdolls.log alone.
+
+The licence texts are in MaxDynamics-licenses.txt.

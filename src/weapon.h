@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_WEAPON_H
-#define MAXRAGDOLLS_WEAPON_H
+#ifndef MAXDYNAMICS_WEAPON_H
+#define MAXDYNAMICS_WEAPON_H
 
 #ifdef __cplusplus
 extern "C" {

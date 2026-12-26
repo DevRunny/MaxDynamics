@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_JUMP_H
-#define MAXRAGDOLLS_JUMP_H
+#ifndef MAXDYNAMICS_JUMP_H
+#define MAXDYNAMICS_JUMP_H
 
 #include <math.h>
 

@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_ACTIVE_H
-#define MAXRAGDOLLS_ACTIVE_H
+#ifndef MAXDYNAMICS_ACTIVE_H
+#define MAXDYNAMICS_ACTIVE_H
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Math/Mat44.h>

@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           $header = Get-Content src/version.h -Raw
-          if ($header -notmatch '#define MAXRAGDOLLS_VERSION "([^"]+)"') { throw 'No version in src/version.h.' }
+          if ($header -notmatch '#define MAXDYNAMICS_VERSION "([^"]+)"') { throw 'No version in src/version.h.' }
           if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) {
             throw "The tag is $env:GITHUB_REF_NAME, src/version.h says $($Matches[1])."
           }
@@ -34,8 +34,8 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: MaxRagdolls
-          path: dist/MaxRagdolls-*.zip*
+          name: MaxDynamics
+          path: dist/MaxDynamics-*.zip*
           if-no-files-found: error
 
   release:
@@ -49,7 +49,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: MaxRagdolls
+          name: MaxDynamics
           path: dist
 
       - name: Publish the release
@@ -57,4 +57,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-            --title "MaxRagdolls ${GITHUB_REF_NAME#v}" --notes-file release/notes.md
+            --title "MaxDynamics ${GITHUB_REF_NAME#v}" --notes-file release/notes.md

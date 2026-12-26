@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_KNOCKDOWN_H
-#define MAXRAGDOLLS_KNOCKDOWN_H
+#ifndef MAXDYNAMICS_KNOCKDOWN_H
+#define MAXDYNAMICS_KNOCKDOWN_H
 
 #ifdef __cplusplus
 extern "C" {

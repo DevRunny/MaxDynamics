@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_CONFIG_H
-#define MAXRAGDOLLS_CONFIG_H
+#ifndef MAXDYNAMICS_CONFIG_H
+#define MAXDYNAMICS_CONFIG_H
 
 #include <wchar.h>
 
@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* The player's settings, MaxRagdolls.ini next to the game. */
+/* The player's settings, MaxDynamics.ini next to the game. */
 
 /* Reads the file, writing it with the defaults first when it is not there.
    Anything missing or unreadable keeps its default. */
@@ -15,8 +15,12 @@ void config_load(const wchar_t* path);
 /* Whether the log file is wanted. Off until a file turns it on. */
 int config_log(void);
 int config_weapon_physics(void);
+/* Physical reactions to bullets for enemies, independent of Max's dive. */
+int config_enemy_reactions(void);
 /* Keep the player's takeoff consistent at high frame rates. */
 int config_high_fps_fix(void);
+/* -1 selects up to two helpers, 0 stays on the game thread. */
+int config_workers(void);
 /* Height multiplier for ordinary jumps (0) or shoot dodges (1) at any FPS. */
 float config_jump_height(int shoot_dodge);
 /* Brace and rebound during the player's slow-motion shoot dodges. */

@@ -54,6 +54,8 @@ rem and the previous scene's fractional time step affects the next drop.
 for %%F in (25 30 60 144) do (
     build\ragdoll_test.exe %%F weapons
     if errorlevel 1 exit /b 1
+    build\ragdoll_test.exe %%F blast-profile
+    if errorlevel 1 exit /b 1
 )
 build\ragdoll_test.exe
 if not "%ERRORLEVEL%"=="0" exit /b 1
@@ -70,15 +72,35 @@ cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:buil
 if errorlevel 1 exit /b 1
 if exist d3d8.lib del d3d8.lib
 if exist d3d8.exp del d3d8.exp
-set "TESTDIR=%TEMP%\maxragdolls-proxy-test"
-if exist "%TESTDIR%" rmdir /s /q "%TESTDIR%"
-mkdir "%TESTDIR%"
-copy /y d3d8.dll "%TESTDIR%\d3d8.dll" >nul
-copy /y build\proxy_test.exe "%TESTDIR%\proxy_test.exe" >nul
-pushd "%TESTDIR%"
-proxy_test.exe
+set "TESTDIR=build\mod\maxdynamics-proxy-test"
+mkdir "%TESTDIR%" || exit /b 1
+copy /y d3d8.dll "%TESTDIR%\d3d8.dll" >nul || exit /b 1
+copy /y build\proxy_test.exe "%TESTDIR%\proxy_test.exe" >nul || exit /b 1
+pushd "%TESTDIR%" || exit /b 1
+call :test_proxy
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" exit /b %RC%
 echo build ok
+exit /b 0
+
+:test_proxy
+proxy_test.exe || exit /b 1
+if exist MaxDynamics.ini exit /b 1
+rem Exercise the real game configuration path in an isolated test directory.
+copy /y proxy_test.exe maxpayne.exe >nul || exit /b 1
+>original.ini echo [Log]
+>>original.ini echo Enabled=1
+copy /y original.ini MaxRagdolls.ini >nul || exit /b 1
+.\maxpayne.exe --settings || exit /b 1
+findstr /c:"MaxDynamics settings" MaxDynamics.ini >nul || exit /b 1
+findstr /c:"MaxDynamics.log" MaxDynamics.ini >nul || exit /b 1
+if exist MaxDynamics.log exit /b 1
+copy /y original.ini MaxDynamics.ini >nul || exit /b 1
+.\maxpayne.exe --settings || exit /b 1
+findstr /c:"MaxRagdolls.ini is ignored" MaxDynamics.log >nul || exit /b 1
+if exist MaxRagdolls.log exit /b 1
+fc /b original.ini MaxRagdolls.ini >nul || exit /b 1
+fc /b original.ini MaxDynamics.ini >nul || exit /b 1
+echo MaxDynamics settings, rename notice and legacy INI isolation test ok
 exit /b 0

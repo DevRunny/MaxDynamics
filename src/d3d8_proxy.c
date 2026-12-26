@@ -1,6 +1,6 @@
 /* d3d8 proxy. Direct3D comes from the graphics wrapper whose d3d8.dll this one
    replaced, if there was one, otherwise from the system.
-   MaxRagdolls starts only inside maxpayne.exe. */
+   MaxDynamics starts only inside maxpayne.exe. */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -23,8 +23,9 @@ static HINSTANCE g_self;
 static void* g_vtbl[16];
 static volatile LONG g_started;
 
-/* What the installer calls a d3d8.dll it moved aside. */
+/* Keep graphics wrappers installed by either previous generation working. */
 static const struct { const wchar_t* file; const char* name; } kSaved[] = {
+    { L"d3d8.MaxDynamics-backup.dll", "d3d8.MaxDynamics-backup.dll" },
     { L"d3d8.MaxRagdolls-backup.dll", "d3d8.MaxRagdolls-backup.dll" },
     { L"d3d8.ragdolls-backup.dll", "d3d8.ragdolls-backup.dll" },
 };
@@ -77,7 +78,7 @@ static HMODULE saved_wrapper(void) {
     name = wcsrchr(path, L'\\');
     if (!name || name - path > MAX_PATH - 40)
         return NULL;
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < (int)(sizeof kSaved / sizeof kSaved[0]); i++) {
         HMODULE found;
         wcscpy_s(name + 1, MAX_PATH - (name + 1 - path), kSaved[i].file);
         if (!is_wrapper(path))

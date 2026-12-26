@@ -1,6 +1,10 @@
-# MaxRagdolls
+# MaxDynamics
 
-Ragdoll and weapon physics, prone fire, shoot dodge collisions and knockdowns for Max Payne (2001).
+**Advanced Physics & Combat Overhaul for Max Payne (2001)**
+
+Formerly **MaxRagdolls**. Wounded enemies can stagger, cover a wound and
+return fire. Max can knock a gun loose, catch it in midair or keep shooting
+from the ground after a shoot dodge.
 
 [![Build](../../actions/workflows/release.yml/badge.svg)](../../actions/workflows/release.yml)
 ![Max Payne 1.05 (Steam)](https://img.shields.io/badge/Max%20Payne-1.05%20Steam-b22222)
@@ -17,6 +21,7 @@ Ragdoll and weapon physics, prone fire, shoot dodge collisions and knockdowns fo
 ## Features
 
 - [Keep firing from the ground](#firing-from-the-ground) after a shoot dodge. Aim in any direction and finish both magazines when dual wielding.
+- With [enemy bullet reactions](#enemy-bullet-reactions) enabled, wounded enemies can stagger back, reach for a wound, return fire or lose their balance and fall.
 - With [weapon physics](#enemy-weapon-physics) enabled, shoot a gun out of an enemy's hand, knock it across the floor with a second shot or catch it in midair.
 - Disarmed enemies draw a spare or run for a dropped weapon. Each gun keeps the rounds left in its magazine.
 - Enemies and Max fall as ragdolls when they die.
@@ -33,34 +38,53 @@ Ragdoll and weapon physics, prone fire, shoot dodge collisions and knockdowns fo
 
 ## Installation
 
-You need the Steam version of Max Payne (1.05).
+You need the Steam version of Max Payne (1.05). Close the game before
+installing, updating or removing the mod.
 
-> [!IMPORTANT]
-> Install the mod on a game without fixes, or after all your fixes are
-> installed. No other fixes are required.
+### Updating from MaxRagdolls or MaxDynamics
 
-1. If the game folder already has a `d3d8.dll` (from dgVoodoo or DXVK, for
-   example), rename it to `d3d8.MaxRagdolls-backup.dll`. MaxRagdolls will keep
-   using it.
-2. Extract the zip from the [latest release](../../releases/latest) into the
-   folder with `maxpayne.exe`.
+Replace only the mod's `d3d8.dll` with the one from the
+[latest release](../../releases/latest). Keep any graphics wrapper backups
+and your existing `MaxDynamics.ini` in place.
 
-If a fix installed later replaces `d3d8.dll`, repeat these steps. Other mods
-that come as `d3d8.dll`, apart from graphics wrappers, are not compatible.
+**Coming from MaxRagdolls?** MaxDynamics ignores `MaxRagdolls.ini` and
+does not migrate your settings. To keep them, rename `MaxRagdolls.ini`
+to `MaxDynamics.ini` before the first launch if the new file does not yet
+exist. If you already have `MaxDynamics.ini`, copy the values you want
+into it by hand. To start fresh, leave the old file alone.
 
-To update, replace the mod's `d3d8.dll` and keep your `MaxRagdolls.ini`.
-To enable prone fire, add `ProneFire=1` under `[ShootDodge]`.
-Weapon physics stays off unless you set `Enabled=1` under `[WeaponPhysics]`.
+### First installation
 
-To uninstall, delete `d3d8.dll` and rename the backup back, if you have one.
+No other fixes are required. If you use any, install MaxDynamics last.
 
+1. Open the game folder containing `maxpayne.exe`.
+2. If a graphics wrapper such as dgVoodoo or DXVK already provides
+   `d3d8.dll`, rename that file to `d3d8.MaxDynamics-backup.dll`.
+   Move any existing backup of the same name somewhere safe first.
+3. Extract `MaxDynamics-*.zip` from the [latest release](../../releases/latest)
+   into the game folder. Start the game.
+
+MaxDynamics loads `d3d8.MaxDynamics-backup.dll` first. If that file is
+absent, it looks for `d3d8.MaxRagdolls-backup.dll`. If you install a
+graphics wrapper later and it replaces the mod's DLL, repeat steps 2 and 3.
+Other mods that come as `d3d8.dll` are incompatible.
 Both built-in fixes run in memory and leave the game executable unchanged.
+
+### Uninstalling
+
+Delete the mod's `d3d8.dll`. If you use a graphics wrapper, rename
+`d3d8.MaxDynamics-backup.dll` back to `d3d8.dll`. If only the older
+`d3d8.MaxRagdolls-backup.dll` exists, restore that file instead. Keep
+your INI if you plan to reinstall.
 
 ## Settings
 
-`MaxRagdolls.ini` is created next to `maxpayne.exe` on the first launch. All
-settings under `[ShootDodge]` and `[Knockdown]` default to `0`. Existing values
-take priority. Restart the game after editing the file.
+MaxDynamics reads only `MaxDynamics.ini` next to `maxpayne.exe`. If it
+is missing, the mod creates it with the defaults on launch. Missing keys
+also use the defaults. Restart the game after editing the file.
+
+Enemy reactions, weapon physics and all settings under `[ShootDodge]` and
+`[Knockdown]` are off by default.
 
 | Section | Key | Default | Range | Description |
 | --- | --- | --- | --- | --- |
@@ -71,6 +95,7 @@ take priority. Restart the game after editing the file.
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the explosion animation before the ragdoll starts. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
+| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Let enemies try to keep their footing and cover wounds after bullet hits. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
 | `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Hold fire as Max lands to keep shooting from the ground. Works with collisions off. |
@@ -81,9 +106,10 @@ take priority. Restart the game after editing the file.
 | `[Knockdown]` | `ObjectBlastEnemies` | `0` | 0 or 1 | Knock enemies down when a level object deals explosion damage. |
 | `[Knockdown]` | `ObjectBlastPlayer` | `0` | 0 or 1 | Knock Max down when a level object explodes. |
 | `[PhysicsFixes]` | `HighFPSFix` | `1` | 0 or 1 | Stabilize takeoff above 60 FPS for Max's jumps and shoot dodges. |
+| `[PhysicsFixes]` | `WorkerThreads` | `-1` | -1, 0, 1 or 2 | Jolt workers for crowds. -1 selects up to two, 0 uses only the game thread. |
 | `[PhysicsFixes]` | `JumpHeight` | `1.0` | 0.25 to 2.0 | Height multiplier for Max's ordinary jumps. |
 | `[PhysicsFixes]` | `ShootDodgeHeight` | `2.0` | 0.25 to 2.0 | Height multiplier for Max's shoot dodges in all directions. |
-| `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxRagdolls.log`. |
+| `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxDynamics.log`. |
 
 Weapon names: `LeadPipe`, `BaseballBat`, `Beretta`, `DualBeretta`,
 `DesertEagle`, `SawedOff`, `PumpShotgun`, `Ingram`, `DualIngram`,
@@ -96,6 +122,7 @@ Edit or add this section to change them. The old `MaxFPS` setting is ignored.
 
 ```ini
 [PhysicsFixes]
+WorkerThreads=-1
 HighFPSFix=1
 JumpHeight=1.0
 ShootDodgeHeight=2.0
@@ -106,10 +133,102 @@ work independently at any FPS. Shoot dodges default to double height.
 Set `ShootDodgeHeight=1.0` for the original height. Ordinary jumps use
 `JumpHeight` even during bullet time. Rolls and blast reactions are unaffected.
 
+### Enemy bullet reactions
+
+This experimental feature is **off by default**. Edit or add this section
+in `MaxDynamics.ini` and restart the game.
+
+```ini
+[EnemyReactions]
+Enabled=1
+```
+
+This works with `[Knockdown]`, `[ShootDodge]` and `[WeaponPhysics]` all off.
+The `ActiveRagdoll` switch under `[ShootDodge]` only affects Max's dives.
+
+A bullet pushes the part it hits. The mod uses foot contact and the motion
+of the enemy's centre of mass to decide when and where to take a step.
+At a sprint, the mod limits how much forward and upward speed it takes
+from the running animation. A hit to a leg lets that knee bend while
+the other leg supports the body. If the upper body starts to tip while
+the hips are high, both knees flex to lower the centre of mass.
+The starting stance sets the threshold for loss of height, so a
+crouched enemy can keep his balance.
+
+An enemy who loses his footing can fall and get back up. Light hits to
+the body or limbs let him finish getting up. The mod skips the game's
+queued pain animation for a hit already handled by physics. The game still
+decides damage and death. Head shots distribute the push by mass across
+the body, with up to 1.8 m/s of extra recoil at the head's centre of
+mass. A fatal head shot releases the muscle drives at once.
+After a lighter fatal hit to the body, the enemy may finish a step as
+his legs give way.
+
+An enemy tries to cover the worst wound to his torso or pelvis, even
+with both hands full. Nearby shotgun pellets count together. The game
+reports the bone hit, so the mod estimates the entry point from the
+bullet's path. The hand can fall short, especially high on the back.
+
+An enemy with steady footing can still shoot if the gun points forward.
+He releases a light wound sooner. A weaker follow-up hit does not
+restart the same reach.
+Wrist movement affects his aim. With paired Berettas or Ingrams he can
+fire the gun in his other hand. With a shotgun or rifle he waits until
+he has both hands back on the weapon.
+
+Enable [weapon physics](#enemy-weapon-physics) as well to disarm survivors.
+A hit to the gun or the hand holding it can knock it loose. The threshold
+is 8 points of damage to the forearm or 12 to the upper arm. Hits to the
+same arm within 0.12 seconds count together in proportion to these limits.
+Covering a wound or falling alone leaves the gun in hand.
+
+### Physics performance
+
+Each body or dropped gun has a separate collision layer for the level.
+Characters still collide with each other. A camera or render pass can reuse
+decoded vertices and faces while the object's transform and source buffers
+match. Each character keeps its own equipment exclusions and floor checks.
+Identical triangle lists reuse cooked Jolt meshes. The cache holds up to
+24 entries and 65,536 triangles in total. Individual meshes over 8,192
+triangles bypass it. A level reset clears the cache. Distinct vertices close enough
+to weld go through Jolt's standard indexing path.
+
+Jolt takes two 1/120 s substeps per tick, with 20 velocity and 8 position
+iterations. At 90 or more active rigid bodies (roughly six full ragdolls),
+the solver can use up to two workers. The worker count stays at least two
+below the logical processor count available to the process when possible. Player throws
+with impact callbacks and smaller scenes stay on the main thread. The game
+waits for the solver before reading poses or updating game objects.
+
+Run `build\ragdoll_test.exe 60 profile` after building to measure one
+second of simultaneous chest hits on a flat floor. The test also prints
+checksums for the drawn bone transforms and firing decisions. Across
+seven runs with two workers available, median physics cost per frame was
+0.124 ms for one enemy, 0.214 ms for two, 0.367 ms for six and 1.221 ms for 24.
+These timings exclude level scans,
+rendering and game AI. For a live measurement, enable `[Log]` and check
+the `physics`, `pose` and `reacting` fields of the frame summaries.
+The 24 body slots are shared with falling enemies, knockdowns and corpses.
+
+Run `build\ragdoll_test.exe 60 blast-profile` to test repeated explosions
+with 6 and 14 bodies. Each group uses one shared room, three different
+rooms, then a different mesh for every body. The first draw includes
+building the collision meshes from 2,048 triangles each. Subsequent
+physics, pose and sleep costs are reported separately. Both profiles accept
+a final `serial` argument to disable workers for comparison. Compare pose
+checksums at the same FPS. The test supplies synthetic triangles and does
+not measure the game's scene traversal, rendering, AI or frame rate.
+
+In seven paired runs at 60 FPS with 14 bodies and 14 distinct meshes,
+median first draw time fell from 25.34 to 15.73 ms. The median of the
+slowest subsequent frame in each run fell from 9.17 to 1.33 ms. With
+three distinct meshes, the first draw took 3.57 ms. These timings depend
+on the machine and on how much geometry the characters share.
+
 ### Enemy weapon physics
 
 This experimental feature is **off by default**. To enable it, edit or
-add this section in `MaxRagdolls.ini` and restart the game.
+add this section in `MaxDynamics.ini` and restart the game.
 
 ```ini
 [WeaponPhysics]
@@ -267,11 +386,13 @@ the game's own fall damage routine, which handles invulnerability.
 
 ## Troubleshooting
 
-If `MaxRagdolls.ini` does not appear, the game is not loading `d3d8.dll`. Check
-that the file is next to `maxpayne.exe`.
+If `MaxDynamics.ini` does not appear after you start the game,
+check that the mod's `d3d8.dll` is next to `maxpayne.exe`
+and that the game can write to that folder.
 
-For other problems, set `Enabled=1` under `[Log]`, reproduce the problem and
-[open an issue](../../issues) with `MaxRagdolls.log` attached.
+For other problems, set `Enabled=1` under `[Log]` in `MaxDynamics.ini`,
+restart the game, reproduce the problem and [open an issue](../../issues)
+with `MaxDynamics.log` attached. MaxDynamics leaves `MaxRagdolls.log` untouched.
 
 ## Known limitations
 
@@ -284,6 +405,12 @@ For other problems, set `Enabled=1` under `[Log]`, reproduce the problem and
 - Flying corpses bounce off enemies without hurting them. Max can knock enemies down when thrown by a blast with movement knockdowns enabled.
 - A flying body can pass through an enemy who is off screen, or between an
   enemy's legs.
+- Enemy bullet reactions need a complete skeleton and the skin's
+  `AutoAimTarget` flag. Custom models may use different bones or flags.
+- The offline tests use sample skeletons and simulate calls from the game.
+  When only one gun of a pair can fire, the game may still show a muzzle
+  flash or play a sound for a blocked shot. The round count in that magazine
+  may also be off. These effects need checking in the game.
 
 ## How it works
 
@@ -314,10 +441,11 @@ removes the build and restores the wrapper.
 
 ## Licence and credits
 
-MaxRagdolls uses the [MIT licence](LICENSE). It is built with
+MaxDynamics uses the [MIT licence](LICENSE). It is built with
 [Jolt Physics](https://github.com/jrouwe/JoltPhysics) (MIT) and
 [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause). See
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The release archive
+includes the licence texts in `MaxDynamics-licenses.txt`.
 
 This is an unofficial fan project, not affiliated with Remedy Entertainment or
 Rockstar Games.

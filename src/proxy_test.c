@@ -1,13 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 static int fail(const char* msg) {
     fprintf(stderr, "FAIL %s\n", msg);
     return 1;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
     HMODULE dll;
     typedef void* (WINAPI *CreateFn)(UINT);
     typedef UINT (WINAPI *CountFn)(void*);
@@ -47,6 +48,12 @@ int main(void) {
     }
     create = (CreateFn)names[0];
     d3d = create(220);
+    if (argc == 2 && !strcmp(argv[1], "--settings")) {
+        /* The startup path runs before Direct3D initialization, even on headless CI. */
+        if (d3d)
+            ((RelFn)(*(void***)d3d)[2])(d3d);
+        return 0;
+    }
     if (!d3d) {
         /* A build server may have no Direct3D at all; a player's PC must. */
         if (GetEnvironmentVariableA("CI", NULL, 0)) {

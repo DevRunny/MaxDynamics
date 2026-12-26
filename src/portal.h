@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_PORTAL_H
-#define MAXRAGDOLLS_PORTAL_H
+#ifndef MAXDYNAMICS_PORTAL_H
+#define MAXDYNAMICS_PORTAL_H
 
 #include <math.h>
 

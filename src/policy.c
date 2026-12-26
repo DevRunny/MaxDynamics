@@ -280,17 +280,19 @@ static int part_of(void* character, const char* bone) {
     return part;
 }
 
-/* Which way a hit pushes: as the bullet in the air is going. Without one, the
-   player's goes along the aim and anyone else's from the shooter to the victim.
-   The camera alone will not do: it leaves the aim to watch a sniper bullet. */
-static int hit_direction(void* victim, void* shooter, float dir[3]) {
-    float eye[3], from[3], to[3];
+/* The camera leaves the aim to follow a sniper bullet. Prefer the actual
+   projectile, including the start of its current flight segment. The line
+   between two characters only gives a direction, not a wound position. */
+enum { kNoDirection, kDirectionOnly, kShotRay };
+static int hit_ray(void* victim, void* shooter, float eye[3], float dir[3]) {
+    float from[3], to[3];
     if (g_moving && (g_moving->way[0] != 0.0f || g_moving->way[1] != 0.0f || g_moving->way[2] != 0.0f)) {
+        memcpy(eye, g_moving->end, sizeof g_moving->end);
         memcpy(dir, g_moving->way, sizeof g_moving->way);
-        return 1;
+        return kShotRay;
     }
     if (shooter && shooter == game_player() && game_aim_ray(eye, dir))
-        return 1;
+        return kShotRay;
     if (shooter && shooter != victim && game_bone_point(shooter, "Pelvis", from)
         && game_bone_point(victim, "Pelvis", to)) {
         float length;
@@ -302,10 +304,79 @@ static int hit_direction(void* victim, void* shooter, float dir[3]) {
             dir[0] /= length;
             dir[1] /= length;
             dir[2] /= length;
-            return 1;
+            return kDirectionOnly;
         }
     }
-    return 0;
+    return kNoDirection;
+}
+
+static int hit_direction(void* victim, void* shooter, float dir[3]) {
+    float eye[3];
+    return hit_ray(victim, shooter, eye, dir) != kNoDirection;
+}
+
+/* The origin of the upper jacket is by the collar, often closer to
+   Head than Torso. Map the stock clothing panels to the part underneath
+   before estimating the actual point of entry from the projectile. */
+static int reaction_part(const char* bone, int part) {
+    if (!_stricmp(bone, "JBack") || !_stricmp(bone, "shoulders") ||
+        !_stricmp(bone, "JfUL") || !_stricmp(bone, "JfUR"))
+        return kTorso;
+    if (!_stricmp(bone, "Belt") || !_stricmp(bone, "JFLR") || !_stricmp(bone, "JFLL") ||
+        !_stricmp(bone, "JBLL") || !_stricmp(bone, "JBRL"))
+        return kPelvis;
+    return part;
+}
+
+/* CharacterHit names the bone but not the point on its skin. Project the
+   reported segment onto the plane normal to the shot and find the nearest
+   point there. A small sphere at that point estimates the entry side. A
+   mismatched aim ray (e.g. another target) must not pull the hand away. */
+static int wound_point(void* character, int part, const float eye[3], const float dir[3], float point[3]) {
+    static const int next[RAGDOLL_PARTS] = {
+        kTorso, kHead, -1, kLoArmR, kHandR, -1, kLoArmL, kHandL, -1,
+        kLoLegR, kFootR, -1, kLoLegL, kFootL, -1
+    };
+    static const float radius[RAGDOLL_PARTS] = {
+        .13f, .16f, .10f, .06f, .05f, .04f, .06f, .05f, .04f,
+        .08f, .06f, .05f, .08f, .06f, .05f
+    };
+    float a[3], b[3], lateral[3], axis[3];
+    float t = 0, slope = 0, span = 0, offset = 0, gap = 0, u, r, depth;
+    int i;
+    if (!game_bone_point(character, kBoneName[part], a))
+        return 0;
+    if (next[part] < 0 || !game_bone_point(character, kBoneName[next[part]], b))
+        memcpy(b, a, sizeof a);
+    for (i = 0; i < 3; ++i) {
+        t += (a[i] - eye[i]) * dir[i];
+        slope += (b[i] - a[i]) * dir[i];
+    }
+    for (i = 0; i < 3; ++i) {
+        lateral[i] = eye[i] + t * dir[i] - a[i];
+        axis[i] = b[i] - a[i] - slope * dir[i];
+        span += axis[i] * axis[i];
+        offset += lateral[i] * axis[i];
+    }
+    u = span > 1.0e-6f ? fminf(1, fmaxf(0, offset / span)) : (slope < 0 ? 1.f : 0.f);
+    for (i = 0; i < 3; ++i) {
+        lateral[i] -= axis[i] * u;
+        gap += lateral[i] * lateral[i];
+    }
+    r = radius[part];
+    if (!(t + u * slope >= -r && gap <= (r + kSkin) * (r + kSkin)))
+        return 0;
+    /* A coat can extend a little beyond this estimate. Keep the point on
+       the body when the ray grazes clothing. */
+    depth = sqrtf(fmaxf(0, r * r - gap));
+    if (gap > r * r) {
+        float scale = r / sqrtf(gap);
+        for (i = 0; i < 3; ++i)
+            lateral[i] *= scale;
+    }
+    for (i = 0; i < 3; ++i)
+        point[i] = a[i] + u * (b[i] - a[i]) + lateral[i] - depth * dir[i];
+    return 1;
 }
 
 /* One bullet into a corpse. */
@@ -346,12 +417,12 @@ void policy_flight_begin(void* projectile, const float from[3], int by_player, i
             f = oldest;
         memset(f, 0, sizeof *f);
         f->projectile = projectile;
-        memcpy(f->end, from, sizeof f->end);
         /* Later the player may hold something else, and a bullet that passes
            through a body is no longer his in the game's eyes. */
         f->weapon = by_player ? game_weapon_id(game_player()) : other ? other : kOthersWeapon;
     }
     f->tick = GetTickCount();
+    memcpy(f->end, from, sizeof f->end);
     if (way)
         memcpy(f->way, way, sizeof f->way);
     else
@@ -382,7 +453,8 @@ static void* first_on_path(const struct flight* f, const float from[3], const fl
         int p;
         if (!dead || passed(f, dead))
             continue;
-        if (ragdoll_segment(dead, from, end, kSkin, &p, &along) && along < best) {
+        /* A restored save can reuse a corpse's address for a live rig. */
+        if (ragdoll_segment(dead, from, end, kSkin, &p, &along) && along < best && ragdoll_has(dead)) {
             best = along;
             *part = p;
             character = dead;
@@ -431,13 +503,13 @@ void policy_flight_end(const float from[3], const float to[3]) {
     hit_corpse(character, part, f->weapon, dir);
 }
 
-void policy_on_bullet(void* character, void* shooter, int dead, float health, float damage, int type,
+int policy_on_bullet(void* character, void* shooter, int dead, float health, float damage, int type,
     const char* bone) {
-    float dir[3];
-    int weapon, part;
+    float eye[3], dir[3];
+    int weapon, part, shot, react, ray;
 
     if (!character)
-        return;
+        return 0;
     weapon = game_weapon_id(shooter);
     part = part_of(character, bone);
     game_log("hit %p by %p%s weapon %d damage %.0f type %d bone '%s' health %.0f flight %d launch %d", character,
@@ -448,7 +520,7 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         set_on_fire(character, type == kFireDamage);
     /* Flames push nothing, whatever the one who lit them holds by now. */
     if (type == kFireDamage)
-        return;
+        return 0;
 
     if (!dead && g_inside == BLAST_EXPLOSION && type == 4) {
         int player = character == game_player();
@@ -456,7 +528,7 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         if (damage > 0 && enabled &&
             g_blast_count < (int)(sizeof g_blast_targets / sizeof g_blast_targets[0]))
             g_blast_targets[g_blast_count++] = character;
-        return;
+        return 0;
     }
 
     /* Level scripts can apply explosion damage without a projectile
@@ -465,7 +537,7 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         float at[3], victim[3], radius;
         int known;
         if (!(damage > 0) || !config_object_blast(character == game_player()))
-            return;
+            return 0;
         known = shooter != character && game_blast_center(shooter, at) && game_knock_target(character, victim, &radius);
         if (known) {
             float x = at[0] - victim[0], y = at[1] - victim[1], z = at[2] - victim[2];
@@ -474,7 +546,7 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         game_log("knock object blast %p damage %.1f origin %s", character, damage, known ? "placed" : "unknown");
         knock_blast(character, known ? at : NULL,
             force(0) * (known ? 1.0f : 0.4f + 0.6f * fminf(1.0f, damage / 45.0f)), NULL);
-        return;
+        return 0;
     }
 
     /* A hand grenade reports a direct hit as type 0 and its two pressure
@@ -487,12 +559,12 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
                 hit_direction(character, shooter, dir))
                 knock_grenade(character, part, dir, force(13));
         }
-        return;
+        return 0;
     }
 
     if (dead) {
         if (!ragdoll_has(character))
-            return;
+            return 0;
         if (g_moving) {
             /* Where the bullet flies decides, once it has moved. */
             g_reported = character;
@@ -502,11 +574,33 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         } else if (hit_direction(character, shooter, dir)) {
             hit_corpse(character, part, weapon, dir);
         }
-        return;
+        return 0;
     }
+    /* A projectile can outlive a weapon switch. Only actual bullets should
+       start a reaction, not an explosion, melee hit or fire damage. */
+    shot = g_moving ? g_moving->weapon : weapon;
+    react = config_enemy_reactions() && character != game_player() && g_inside == BLAST_NONE &&
+        health > 0 && damage > 0 && (type == 0 || type == 1) &&
+        shot != 1 && shot != 2 && weapon_of(shot).speed > 0;
+    if (react && g_moving && passed(g_moving, character))
+        return 0;
     /* This bullet has had its say: it must not push the corpse it makes. */
     mark(g_moving, character);
-    if (hit_direction(character, shooter, dir)) {
+    ray = hit_ray(character, shooter, eye, dir);
+    if (ray == kNoDirection)
+        return react;
+    if (react) {
+        float point[3];
+        int struck = reaction_part(bone, part);
+        if (struck < 0)
+            struck = ray == kShotRay ? struck_part(character, eye, dir) : kTorso;
+        int known = ray == kShotRay && wound_point(character, struck, eye, dir, point);
+        /* The live rig carries its own momentum into death, including a
+           fatal hit delivered here just before the engine takes health. */
+        if (ragdoll_react(character, struck, known ? point : NULL, dir, push_speed(shot), damage, shot))
+            return 1;
+    }
+    {
         struct hit* h = &g_hit[g_next_hit];
         g_next_hit = (g_next_hit + 1) % kHits;
         h->character = character;
@@ -515,6 +609,7 @@ void policy_on_bullet(void* character, void* shooter, int dead, float health, fl
         h->weapon = weapon;
         memcpy(h->dir, dir, sizeof h->dir);
     }
+    return react;
 }
 
 /* Throws a new corpse with the bullets that have just hit it. Returns how many

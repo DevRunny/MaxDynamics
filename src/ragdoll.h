@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_RAGDOLL_H
-#define MAXRAGDOLLS_RAGDOLL_H
+#ifndef MAXDYNAMICS_RAGDOLL_H
+#define MAXDYNAMICS_RAGDOLL_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -7,6 +7,21 @@ extern "C" {
 
 void ragdoll_drop_all(void);
 int ragdoll_has(void* character);
+/* Bullet reactions use the level frame. A successful call consumes the
+   impulse, including when the game reports death during this same shot. */
+void ragdoll_observe(void* character);
+int ragdoll_react(void* character, int part, const float* point, const float dir[3],
+    float speed, float damage, int weapon);
+int ragdoll_reacting(void* character);
+int ragdoll_reaction_count(void);
+/* -1 outside a live reaction, otherwise a permitted barrel mask (R=1,
+   L=2). Optional output adds a small level-space deflection to a unit ray. */
+int ragdoll_reaction_aim(void* character, float direction[3]);
+struct ReactionState {
+    int contacts, steps, hand, wound, firing, dying;
+    float reach, hand_gap, elapsed, support_slip;
+};
+int ragdoll_reaction_state(void* character, struct ReactionState* out);
 /* Temporary physics for a living opponent. It does not mark a kill. */
 int ragdoll_knock(void* character, const float direction[3], float speed, int low);
 int ragdoll_blast_knock(void* character, const float center[3], float strength);

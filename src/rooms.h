@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_ROOMS_H
-#define MAXRAGDOLLS_ROOMS_H
+#ifndef MAXDYNAMICS_ROOMS_H
+#define MAXDYNAMICS_ROOMS_H
 
 /* Every room of a level has coordinates of its own; an exit holds the matrix
    that takes a point of its room into the coordinates of the next one. The

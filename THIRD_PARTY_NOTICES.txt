@@ -1,4 +1,4 @@
-Third-party libraries built into MaxRagdolls:
+Third-party libraries built into MaxDynamics
 
 Jolt Physics
   Copyright 2021 Jorrit Rouwe

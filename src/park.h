@@ -1,5 +1,5 @@
-#ifndef MAXRAGDOLLS_PARK_H
-#define MAXRAGDOLLS_PARK_H
+#ifndef MAXDYNAMICS_PARK_H
+#define MAXDYNAMICS_PARK_H
 
 /* The mod moves a dead man to where his body lies. The game moves him too: a
    level that brings its enemies back takes the dead out of the way first, to a

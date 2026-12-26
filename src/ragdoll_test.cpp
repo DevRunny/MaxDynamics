@@ -9,7 +9,10 @@
 #include <cstring>
 #include <cmath>
 #include <initializer_list>
+#include <algorithm>
+#include <vector>
 #include "active.h"
+#include "level_index.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -85,6 +88,7 @@ bool g_level_on;
 float g_underside;    /* a surface facing down this far above the floor */
 float g_sill;         /* the floor is missing from here on for 0.25 m, but for its underside */
 float g_wall_z;
+int (*g_profile_triangles)(void*, float*, int);
 bool g_desk;
 bool g_door_edge;
 bool g_ledge;
@@ -415,7 +419,9 @@ void game_write_top(void* node, const float m[12]) {
 void game_invalidate(void*) {}
 
 /* Wound as the game does it: counter-clockwise when seen from inside. */
-int game_level_triangles(void*, const float* body, int points, const float*, float, float* out, int) {
+int game_level_triangles(void* character, const float* body, int points, const float*, float, float* out, int capacity) {
+    if (g_profile_triangles)
+        return g_profile_triangles(character, out, capacity);
     const float y = kFloor, w = g_wall_z ? g_wall_z : g_shelter_z, r = 60.0f, e = g_edge_z;
     const float tris[] = {
         -r, y, -r,  -r, y, e,  r, y, e,
@@ -581,6 +587,8 @@ void game_fall_damage(void* actor, float fraction) {
     }
 }
 
+int game_reactions_ready(void) { return config_enemy_reactions(); }
+
 int game_knock_target(void* actor, float at[3], float* radius) {
     Actor& a = *(Actor*)actor;
     if (a.alive_dead || (!a.target && actor != game_player()))
@@ -661,6 +669,30 @@ int game_bone_point(void* character, const char* name, float out[3]) {
 } // extern "C"
 
 namespace {
+
+// Optional A/B check. Sample after timing each step so recording the
+// displayed transforms and fire decisions does not enter the solver cost.
+static bool profiling;
+static unsigned poseChecksum;
+static void record_frame(int count) {
+    if (!profiling)
+        return;
+    auto add = [](const float* matrix) {
+        for (int i = 0; i < 12; ++i) {
+            unsigned bits;
+            memcpy(&bits, matrix + i, sizeof bits);
+            poseChecksum = (poseChecksum ^ bits) * 16777619u;
+        }
+    };
+    for (int i = 0; i < count; ++i) {
+        const Actor& actor = g_actor[i];
+        add(actor.top);
+        for (int n = 0; n < kNodes; ++n)
+            add(actor.node[n].local);
+        int fire = ragdoll_reaction_aim(&g_actor[i], nullptr);
+        poseChecksum = (poseChecksum ^ unsigned(fire)) * 16777619u;
+    }
+}
 
 void draw(int k, const float home[12]) {
     /* The renderer places the model again before every draw. */
@@ -3358,7 +3390,7 @@ void settings() {
     printf("settings\n");
     wchar_t path[MAX_PATH], folder[MAX_PATH];
     GetTempPathW(MAX_PATH, folder);
-    swprintf_s(path, L"%smaxragdolls-test.ini", folder);
+    swprintf_s(path, L"%smaxdynamics-test.ini", folder);
     DeleteFileW(path);
     config_load(path);
     check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "a missing file is written");
@@ -3855,6 +3887,7 @@ void crowd() {
         worst = ms > worst ? ms : worst;
         for (int k = 0; k < men; k++)
             draw(k, home[k]);
+        record_frame(men);
     }
     printf("%d men falling at once: %.2f ms a frame, worst %.2f; at rest %.3f\n", men, first, worst, last);
     ragdoll_drop_all();
@@ -4151,17 +4184,53 @@ static void check_weapons(const wchar_t* path) {
     printf("weapon physics checked at %.0f FPS\n",g_fps);
 }
 
+#include "reaction_policy_test.inl"
+#include "reaction_test.inl"
+#include "blast_profile.inl"
+
 int main(int argc, char** argv) {
     if (argc > 1 && atof(argv[1]) >= 20.0)
         g_fps = (float)atof(argv[1]);
     printf("ragdoll test at %.0f frames a second\n", g_fps);
     wchar_t base[MAX_PATH], temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
-    swprintf_s(base, L"%smaxragdolls-test-base.ini", temp);
-    write_ini(base, "");
+    swprintf_s(base, L"%smaxdynamics-test-base.ini", temp);
+    bool serial = argc > 3 && !strcmp(argv[3], "serial");
+    write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "blast-profile")) {
+        blast_profile();
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "profile")) {
+        g_quiet = g_level_on = profiling = true;
+        g_weapon = 3;
+        write_ini(base, serial ? "[EnemyReactions]\r\nEnabled=1\r\n[PhysicsFixes]\r\nWorkerThreads=0\r\n"
+                               : "[EnemyReactions]\r\nEnabled=1\r\n");
+        config_load(base);
+        for (int count : {1, 2, 6, 24}) {
+            poseChecksum = 2166136261u;
+            reaction_cost(count, 1.0f / g_fps);
+            printf("pose check %d %08x\n", count, poseChecksum);
+        }
+        poseChecksum = 2166136261u;
+        g_level_on = false;
+        crowd();
+        printf("pose check crowd %08x\n", poseChecksum);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "reactions")) {
+        check_reaction_policy(base);
+        check_reactions(base);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "weapons")) {
         check_weapons(base);
+        check_reaction_policy(base);
+        check_reactions(base);
         DeleteFileW(base);
         return g_failures ? 1 : 0;
     }
@@ -4173,6 +4242,7 @@ int main(int argc, char** argv) {
     const float soft[3] = { 0, 0.2f, 0 };
 
     run("shot in the chest from the front", 0.0f, -10.029f, 1, back_hit, false);
+    check_level_indices();
     run("shot in the head from behind", 1.9f, 12.02f, 2, front_hit, false);
     run("shot in the knee from the side", -2.4f, 0.0f, 10, side_hit, false);
     run("blast", 0.7f, 30.0f, 0, blast, false);

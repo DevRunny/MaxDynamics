@@ -1,6 +1,6 @@
 /* Max Payne skeleton bone names. These are the game's node names. */
-#ifndef MAXRAGDOLLS_BONES_H
-#define MAXRAGDOLLS_BONES_H
+#ifndef MAXDYNAMICS_BONES_H
+#define MAXDYNAMICS_BONES_H
 
 #define RAGDOLL_PARTS 15
 

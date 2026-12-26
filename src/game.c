@@ -46,6 +46,9 @@ static void guns_finish_actor(struct GunOwner* owner, void* actor);
 static void guns_death(void* actor);
 static void guns_frame(float dt);
 static int gun_hit(void* actor, void* shooter, const char* bone);
+static void gun_arm_wound(void* actor, const char* bone, float damage);
+static int gun_pause_reaction(void* actor, struct GunOwner** ready);
+static void gun_reaction_tick(struct GunOwner* owner, void* edx, void* time);
 static void gun_mount(void* actor, const char* bone, const float place[12], const float relative[12]);
 static void gun_idle(void* anims, void** lower, void** upper, unsigned char* copies);
 
@@ -353,6 +356,15 @@ static const float kStands = 0.97f;     /* a character's own place is this far a
 static const float kEyeTime = 0.2f;     /* seconds a camera is behind the body it watches */
 static float g_world_dt;                /* the last frame, in the time of the world */
 
+/* A paused enemy can still have a hit queued when he gets up. Track the
+   original animation owner separately from the weapon, which can change
+   hands or disappear as a result of the very same shot. */
+static struct PhysicalHit {
+    void *actor, *anims, *skeleton;
+    unsigned number;
+    float remaining;
+} g_physical_hit[kBodies];
+
 /* Which of the models drawn are men, and the bones that say where one stands. */
 enum { kModels = 256 };
 static struct Model {
@@ -382,7 +394,7 @@ void game_log(const char* fmt, ...) {
             *wcsrchr(path, L'\\') = 0;
         if (wcslen(path) + 20 >= MAX_PATH)
             return;
-        wcscat_s(path, MAX_PATH, L"\\MaxRagdolls.log");
+        wcscat_s(path, MAX_PATH, L"\\MaxDynamics.log");
         g_log = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (g_log == INVALID_HANDLE_VALUE)
@@ -677,14 +689,82 @@ static MeshCountFn g_mesh_count;
 static MeshFn g_mesh;
 static void* g_scene;
 
-/* Where each mesh of each object lies, so far meshes are skipped at once. */
-enum { kBounds = 4096, kVertices = 65536 };
+/* The view adds objects while drawing it. Always walk the current scene and
+   ask for fresh transforms and buffers. Only the expensive decoded vertices
+   and faces of an unchanged mesh are shared between queries in this pass.
+   The bounded pools fall back to streaming when full. */
+enum { kBounds = 4096, kVertices = 65536, kLevelFaces = 32768 };
+struct LevelFace {
+    float lo[3], hi[3];
+    unsigned short v[3];
+};
+static struct {
+    unsigned pass;
+    int vertices, faces;
+    struct {
+        const void* table;
+        unsigned pass;
+        int kind;
+    } types[128];
+    float point[kVertices][3];
+    struct LevelFace face[kLevelFaces];
+} g_geometry;
 static const float kSmall = 0.45f;
 static struct Bounds {
-    const void* object;
-    const void* mesh;
-    float at[3], lo[3], hi[3];
+    const void *object, *mesh, *vb, *tb;
+    int vertices, triangles;
+    float world[12], lo[3], hi[3];
+    unsigned pass;
+    float (*point)[3];
+    struct LevelFace* face;
+    int decoded;
 } g_bounds[kBounds];
+
+static void geometry_pass(void) {
+    g_geometry.vertices = g_geometry.faces = 0;
+    if (!++g_geometry.pass) {
+        memset(g_bounds, 0, sizeof g_bounds);
+        memset(g_geometry.types, 0, sizeof g_geometry.types);
+    }
+}
+
+static void geometry_reset(void* scene) {
+    g_scene = scene;
+    geometry_pass();
+}
+
+/* All instances of one engine class have the same RTTI. The object's name,
+   attachment and contents can differ, so check those separately every time. */
+enum { kOtherClass, kSolidClass, kVerticesClass, kTrianglesClass };
+static int geometry_class(const void* object) {
+    static const char* const kSkip[] = {
+        ".?AVX_CharacterShadow@@", ".?AVX_DecalMeshCombination@@", ".?AVP_Sprite@@",
+        ".?AVX_AdvSprite@@", ".?AVX_SpriteDivider@@", ".?AVP_Text@@"
+    };
+    const void* table = rd_ptr(object, 0);
+    int slot = ((size_t)table >> 3) % 128;
+    int i, kind = kOtherClass;
+    if (!table)
+        return kOtherClass;
+    if (g_geometry.types[slot].pass == g_geometry.pass && g_geometry.types[slot].table == table)
+        return g_geometry.types[slot].kind;
+    if (is_a(object, ".?AVP_VertexBuffer@@"))
+        kind = kVerticesClass;
+    else if (is_a(object, ".?AVP_TriangleBuffer@@"))
+        kind = kTrianglesClass;
+    else if (is_a(object, ".?AVP_VirtualObject@@")) {
+        kind = kSolidClass;
+        for (i = 0; i < (int)(sizeof kSkip / sizeof kSkip[0]); ++i)
+            if (is_a(object, kSkip[i])) {
+                kind = kOtherClass;
+                break;
+            }
+    }
+    g_geometry.types[slot].table = table;
+    g_geometry.types[slot].pass = g_geometry.pass;
+    g_geometry.types[slot].kind = kind;
+    return kind;
+}
 
 /* Things found on a character when he died: his backpack, the gun in his hand.
    They move with the body, so for a corpse they are never part of the level. */
@@ -767,63 +847,97 @@ static int worn(struct Gather* g, const void* object, const float lo[3], const f
 }
 
 static void gather_mesh(struct Gather* g, void* object, void* mesh, const float world[12]) {
-    static float point[kVertices][3];
+    static float scratch[kVertices][3];
+    float (*point)[3];
     unsigned char* a = rd_ptr(mesh, 0x18);
     unsigned char* b = rd_ptr(mesh, 0x1C);
     unsigned char* vb;
     unsigned char* tb;
     struct Bounds* cached;
     float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
-    int vertices = 0, triangles = 0, t, k, c;
+    int vertices = 0, triangles = 0, t, k, c, same;
 
     cached = &g_bounds[(((size_t)mesh >> 4) ^ ((size_t)object >> 9)) % kBounds];
-    if (cached->mesh == mesh && cached->object == object && !memcmp(cached->at, world + 9, 12)
-        && !near_box(g, cached->lo, cached->hi))
+    if (!a || !b || a == b)
         return;
-    vb = is_a(a, ".?AVP_VertexBuffer@@") ? a : b;
+    vb = geometry_class(a) == kVerticesClass ? a : b;
     tb = vb == a ? b : a;
-    if (!is_a(vb, ".?AVP_VertexBuffer@@") || !is_a(tb, ".?AVP_TriangleBuffer@@")
+    if ((vb != a && geometry_class(vb) != kVerticesClass) || geometry_class(tb) != kTrianglesClass
         || !rd(vb + 8, &vertices, 4) || !rd(tb + 8, &triangles, 4)
         || vertices < 3 || vertices > kVertices || triangles < 1 || triangles > 100000)
+        return;
+    same = cached->pass == g_geometry.pass && cached->mesh == mesh && cached->object == object &&
+        cached->vb == vb && cached->tb == tb &&
+        vertices == cached->vertices && triangles == cached->triangles && !memcmp(cached->world, world, 48);
+    if (same && !g->points && !near_box(g, cached->lo, cached->hi))
         return;
     __try {
         PositionFn position = (PositionFn)(*(void***)vb)[kSlotGetPosition];
         IndexFn index = (IndexFn)(*(void***)tb)[kSlotGetVertexIndex];
-        for (t = 0; t < vertices; t++) {
-            float p[3];
-            position(vb, NULL, p, t);
-            for (c = 0; c < 3; c++) {
-                point[t][c] = world[c] * p[0] + world[3 + c] * p[1] + world[6 + c] * p[2] + world[9 + c];
-                if (!(point[t][c] > -1.0e5f && point[t][c] < 1.0e5f))
-                    return;
-                if (point[t][c] < lo[c]) lo[c] = point[t][c];
-                if (point[t][c] > hi[c]) hi[c] = point[t][c];
+        point = same ? cached->point : NULL;
+        if (!point) {
+            point = vertices <= kVertices - g_geometry.vertices ? g_geometry.point + g_geometry.vertices : scratch;
+            for (t = 0; t < vertices; t++) {
+                float p[3];
+                position(vb, NULL, p, t);
+                for (c = 0; c < 3; c++) {
+                    point[t][c] = world[c] * p[0] + world[3 + c] * p[1] + world[6 + c] * p[2] + world[9 + c];
+                    if (!(point[t][c] > -1.0e5f && point[t][c] < 1.0e5f))
+                        return;
+                    if (point[t][c] < lo[c]) lo[c] = point[t][c];
+                    if (point[t][c] > hi[c]) hi[c] = point[t][c];
+                }
             }
+            if (point != scratch)
+                g_geometry.vertices += vertices;
+            cached->object = object;
+            cached->mesh = mesh;
+            cached->vb = vb;
+            cached->tb = tb;
+            cached->vertices = vertices;
+            cached->triangles = triangles;
+            memcpy(cached->world, world, 48);
+            memcpy(cached->lo, lo, sizeof lo);
+            memcpy(cached->hi, hi, sizeof hi);
+            cached->pass = g_geometry.pass;
+            cached->point = point == scratch ? NULL : point;
+            cached->face = NULL;
+            cached->decoded = 0;
+        } else {
+            memcpy(lo, cached->lo, sizeof lo);
+            memcpy(hi, cached->hi, sizeof hi);
         }
-        cached->object = object;
-        cached->mesh = mesh;
-        memcpy(cached->at, world + 9, 12);
-        memcpy(cached->lo, lo, sizeof lo);
-        memcpy(cached->hi, hi, sizeof hi);
         if (worn(g, object, lo, hi))
             return;
         /* Weapons, clips and other small items are not obstacles. */
         if (!near_box(g, lo, hi)
             || (hi[0] - lo[0] < kSmall && hi[1] - lo[1] < kSmall && hi[2] - lo[2] < kSmall))
             return;
+        if (!cached->face && cached->point && triangles <= kLevelFaces - g_geometry.faces) {
+            cached->face = g_geometry.face + g_geometry.faces;
+            g_geometry.faces += triangles;
+        }
+        /* A shorter first query may stop before the rest of the mesh is
+           decoded. Publish each face only after all three indices pass. */
         for (t = 0; t < triangles && g->count < g->max; t++) {
-            int v[3];
-            float tlo[3], thi[3];
-            for (k = 0; k < 3; k++) {
-                v[k] = index(tb, NULL, t, k);
-                if (v[k] < 0 || v[k] >= vertices)
-                    return;
+            struct LevelFace local;
+            struct LevelFace* face = cached->face ? cached->face + t : &local;
+            unsigned short* v = face->v;
+            if (t >= cached->decoded) {
+                for (k = 0; k < 3; k++) {
+                    int vertex = index(tb, NULL, t, k);
+                    if (vertex < 0 || vertex >= vertices)
+                        return;
+                    v[k] = (unsigned short)vertex;
+                }
+                for (c = 0; c < 3; c++) {
+                    face->lo[c] = fminf(point[v[0]][c], fminf(point[v[1]][c], point[v[2]][c]));
+                    face->hi[c] = fmaxf(point[v[0]][c], fmaxf(point[v[1]][c], point[v[2]][c]));
+                }
+                if (cached->face)
+                    ++cached->decoded;
             }
-            for (c = 0; c < 3; c++) {
-                tlo[c] = fminf(point[v[0]][c], fminf(point[v[1]][c], point[v[2]][c]));
-                thi[c] = fmaxf(point[v[0]][c], fmaxf(point[v[1]][c], point[v[2]][c]));
-            }
-            if (!near_box(g, tlo, thi))
+            if (!near_box(g, face->lo, face->hi))
                 continue;
             for (k = 0; k < 3; k++)
                 memcpy(g->out + g->count * 9 + k * 3, point[v[k]], 12);
@@ -835,19 +949,12 @@ static void gather_mesh(struct Gather* g, void* object, void* mesh, const float 
 
 /* Things with triangles that a body must not rest on or bump into. */
 static int not_solid(const void* object) {
-    static const char* const kClass[] = {
-        ".?AVX_CharacterShadow@@", ".?AVX_DecalMeshCombination@@", ".?AVP_Sprite@@",
-        ".?AVX_AdvSprite@@", ".?AVX_SpriteDivider@@", ".?AVP_Text@@"
-    };
     static const char* const kWeapon[] = {
         "Beretta", "DesertEagle", "Ingram", "PumpShotgun", "SawedoffShotgun", "Jackhammer",
         "ColtCommando", "M79", "Sniper", "BaseballBat", "LeadPipe", "Molotov", "Grenade", "Gun"
     };
     char name[48];
     int i;
-    for (i = 0; i < (int)(sizeof kClass / sizeof kClass[0]); i++)
-        if (is_a(object, kClass[i]))
-            return 1;
     node_name(object, name, sizeof name);
     if (strstr(name, "tracer") || !strncmp(name, "case_", 5) || !strncmp(name, "ammo_", 5)
         || !strncmp(name, "clip_", 5) || !strncmp(name, "Merc_Bag", 8))
@@ -862,7 +969,7 @@ static int not_solid(const void* object) {
 static void gather_object(struct Gather* g, void* object) {
     float world[12];
     int count = 0, before = g->count, i;
-    if (!is_a(object, ".?AVP_VirtualObject@@") || not_solid(object) || carried(object))
+    if (geometry_class(object) != kSolidClass || not_solid(object) || carried(object))
         return;
     __try {
         count = g_mesh_count(object, NULL);
@@ -988,12 +1095,13 @@ static void rooms_sync(const void* room) {
         prone_reset();
         guns_clear();
         ragdoll_drop_all();
+        memset(g_physical_hit, 0, sizeof g_physical_hit);
         memset(g_place, 0, sizeof g_place);
         memset(g_carried, 0, sizeof g_carried);
-        memset(g_bounds, 0, sizeof g_bounds);
         memset(g_body, 0, sizeof g_body);
         memset(g_model, 0, sizeof g_model);
     }
+    geometry_reset(NULL);
     g_rooms.level = level;
     g_rooms.begin = begin;
     g_rooms.end = end;
@@ -1391,6 +1499,7 @@ static void check_fall_view(void* view);
 static void* __fastcall view_detour(void* view, void* edx) {
     unsigned char* room;
     stats_enter(STAT_HOOKS);
+    geometry_pass();
     room = rd_ptr(view, kViewRoom);
     g_view = view;
     rooms_sync(room);
@@ -1513,7 +1622,8 @@ static void model_added(void* object, void* container) {
     /* Identity means the model was not placed; keep the last real placement. */
     if (m[9] == 0.0f && m[10] == 0.0f && m[11] == 0.0f)
         return;
-    g_scene = container;
+    if (g_scene != container)
+        geometry_reset(container);
     if (g_weapon_enabled) weapon_collect_level();
     rooms_compose(g_draw, m, m);
     remember_placement(object, m);
@@ -1970,6 +2080,10 @@ void game_fall_damage(void* actor, float fraction) {
     }
 }
 
+int game_reactions_ready(void) {
+    return g_knock_enabled && g_set_place && g_refresh && config_enemy_reactions();
+}
+
 int game_knock_target(void* actor, float at[3], float* radius) {
     unsigned char* skin;
     unsigned char target = 0;
@@ -2098,14 +2212,17 @@ static void jump_after_move(const unsigned char* actor) {
     }
 }
 
-/* Suspend only the fallen character's actions. Damage, death, the camera
+/* Suspend only the affected character's actions. Damage, death, the camera
    clock and equipment remain live. No persistent input flag to clear. */
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
     float radius, at[3];
-    struct GunOwner* runner = NULL;
-    if (g_weapon_enabled && actor != g_player)
+    struct GunOwner *runner = NULL, *aiming = NULL;
+    int down = g_knock_enabled && ragdoll_downed(actor);
+    int pause = !down && g_knock_enabled && actor != g_player && config_enemy_reactions() &&
+        gun_pause_reaction(actor, &aiming);
+    if (g_weapon_enabled && actor != g_player && !pause && !aiming)
         runner = guns_actor(actor);
-    if (g_knock_enabled && ragdoll_downed(actor)) {
+    if (down || pause) {
         // The normal tick queues a separate weapon pass. Retain that pass
         // while actions are suspended. It queries both hand mounts through
         // bone_asked and clears the flag itself, including on the last frame.
@@ -2130,6 +2247,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         }
         if (wr((unsigned char*)actor + kUpdateEquipment, &refresh, 1)) {
             tick_accessories(actor, time);
+            if (pause && knock_tracking() && game_knock_target(actor, at, &radius))
+                knock_candidate(actor, at, radius);
             return;
         }
     }
@@ -2146,17 +2265,58 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         }
         return;
     }
-    g_character_tick(actor, edx, time);
+    if (aiming)
+        gun_reaction_tick(aiming, edx, time);
+    else
+        g_character_tick(actor, edx, time);
+    if (g_knock_enabled && config_enemy_reactions() && actor != g_player)
+        ragdoll_observe(actor);
     if (runner)
         guns_finish_actor(runner, actor);
     if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
         knock_candidate(actor, at, radius);
 }
 
+static void remember_physical_hit(void* actor) {
+    struct PhysicalHit* slot = g_physical_hit;
+    unsigned number;
+    void *anims, *skeleton;
+    if (!actor || actor == g_player || (!ragdoll_reacting(actor) && !ragdoll_downed(actor)) ||
+        !(anims = rd_ptr(actor, kAnimsOff)) || !(skeleton = skeleton_of(actor)) ||
+        !rd((unsigned char*)actor + kIdOff, &number, 4))
+        return;
+    for (int i = 0; i < kBodies; ++i) {
+        struct PhysicalHit* hit = &g_physical_hit[i];
+        if (hit->actor == actor || hit->anims == anims) {
+            slot = hit;
+            break;
+        }
+        if (!hit->actor || hit->remaining < slot->remaining)
+            slot = hit;
+    }
+    slot->actor = actor;
+    slot->anims = anims;
+    slot->skeleton = skeleton;
+    slot->number = number;
+    slot->remaining = .25f;
+}
+
+/* Count only game time after control returns. The lower and upper
+   selectors can start their two halves on separate resumed ticks. */
+static void age_physical_hits(float dt) {
+    for (int i = 0; i < kBodies; ++i) {
+        struct PhysicalHit* hit = &g_physical_hit[i];
+        if (hit->actor && !ragdoll_reacting(hit->actor) && !ragdoll_downed(hit->actor) &&
+            (hit->remaining -= dt) <= 0)
+            memset(hit, 0, sizeof *hit);
+    }
+}
+
 static void after_camera(const void* time) {
     LARGE_INTEGER now;
     float dt = 0.0f;
     int slow = 0;
+    geometry_pass();
     if (g_qpc_freq.QuadPart && QueryPerformanceCounter(&now)) {
         if (g_qpc_prev)
             dt = (float)(now.QuadPart - g_qpc_prev) / (float)g_qpc_freq.QuadPart;
@@ -2164,12 +2324,14 @@ static void after_camera(const void* time) {
     }
     /* A long gap is a pause or a load screen, not time the corpses lived through. */
     if (dt > 0.25f) {
+        geometry_reset(NULL);
         if (dive_active())
             game_log("dive stop: long frame %.3f", dt);
         dive_reset();
         knock_reset();
         prone_reset();
         ragdoll_release_down();
+        memset(g_physical_hit, 0, sizeof g_physical_hit);
         dt = 0.0f;
     }
     if (dt > 0.0f)
@@ -2186,6 +2348,8 @@ static void after_camera(const void* time) {
         knock_frame(g_player, g_player && character_place(g_player, m) ? m + 9 : NULL, dt);
     }
     policy_frame(dt);
+    if (config_enemy_reactions() && dt > 0)
+        age_physical_hits(dt);
     ragdoll_advance(dt);
     if (g_weapon_enabled && dt > 0) guns_frame(dt);
     follow_fall();
@@ -2244,12 +2408,52 @@ static void trace_dive_play(void* anims, const void* lower, const void* upper, i
     }
 }
 
+/* The standing and wounded variants of the two weapon stances use
+   four 70-clip banks. Each has two directional pain reactions. */
+static int hurt_clip(int clip) {
+    return clip >= 0 && clip < 280 && (clip % 70 == 47 || clip % 70 == 48);
+}
+
+static int physical_hit_owner(void* anims) {
+    for (int i = 0; i < kBodies; ++i) {
+        struct PhysicalHit* hit = &g_physical_hit[i];
+        unsigned number;
+        void* actor = hit->actor;
+        if (!actor || hit->anims != anims)
+            continue;
+        if (actor != g_player && rd((unsigned char*)actor + kIdOff, &number, 4) &&
+            number == hit->number && rd_ptr(actor, kAnimsOff) == anims &&
+            skeleton_of(actor) == hit->skeleton && !game_is_dead(actor))
+            return 1;
+        memset(hit, 0, sizeof *hit);
+    }
+    return 0;
+}
+
+/* Consume the native choice without replaying the hit. Work on this
+   call's copy only. A shot or reload message has its own clip number. */
+static int skip_hurt(void** layer, unsigned char* copy) {
+    int clip, event;
+    if (!*layer || !rd(*layer, copy, kChoiceBytes))
+        return 0;
+    memcpy(&clip, copy + kChoiceNumber, 4);
+    memcpy(&event, copy + kChoiceMessageNumber, 4);
+    if (!(copy[kChoiceStarts] && hurt_clip(clip)) && !(copy[kChoiceSpeaks] && hurt_clip(event)))
+        return 0;
+    if (hurt_clip(clip))
+        copy[kChoiceStarts] = 0;
+    if (hurt_clip(event))
+        copy[kChoiceSpeaks] = 0;
+    *layer = copy;
+    return 1;
+}
+
 /* The scream of a dying man belongs to the first frame of his death animation.
    He dies once, so once that has begun nothing more is started for him: neither
    the same animation again nor another one. */
 static void __fastcall play_detour(void* anims, void* edx, void* lower, void* upper, int keep, int turn) {
     static int said;
-    unsigned char copies[2 * kChoiceBytes];
+    unsigned char copies[2 * kChoiceBytes], filtered[2 * kChoiceBytes];
     int i, a, b, any;
     stats_enter(STAT_HOOKS);
     any = starts(lower, &a);
@@ -2289,6 +2493,12 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
         }
         stats_leave();
         return;
+    }
+    if (any && anims && config_enemy_reactions() && physical_hit_owner(anims)) {
+        int skipped = skip_hurt(&lower, filtered);
+        skipped |= skip_hurt(&upper, filtered + kChoiceBytes);
+        if (skipped)
+            game_log("reaction consumed native hurt %p choice %d/%d", anims, a, b);
     }
     if (g_weapon_enabled && anims)
         gun_idle(anims, &lower, &upper, copies);
@@ -2418,8 +2628,8 @@ static int shooter_weapon(const void* projectile) {
 static int __fastcall bullet_detour(void* character, void* edx, float damage, int type, void* shooter,
     void* bone) {
     char name[32];
-    float hp;
-    int corpse = 0;
+    float hp = 0, after;
+    int corpse = 0, held = 0, result;
     stats_enter(STAT_HOOKS);
     read_text((const char*)rd_ptr(bone, 4), name, sizeof name);
     note_man(character);
@@ -2429,7 +2639,11 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
             stats_leave();
             return 0;
         }
-        policy_on_bullet(character, shooter, game_is_dead(character), hp, damage, type, name);
+        if (policy_on_bullet(character, shooter, game_is_dead(character), hp, damage, type, name)) {
+            remember_physical_hit(character);
+            if (g_weapon_enabled)
+                held = game_weapon_id(character);
+        }
         corpse = hp <= 0.0f && (marked_dead(character) || still_dead(character));
     }
     stats_leave();
@@ -2437,7 +2651,13 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
        hurt. Blood and the sound of the hit are the projectile's own. */
     if (corpse)
         return 0;
-    return g_bullet(character, edx, damage, type, shooter, bone);
+    result = g_bullet(character, edx, damage, type, shooter, bone);
+    /* A wounded hand takes ordinary damage. Only a survivor can lose
+       the weapon this way. Death has its own one-shot drop and magazine. */
+    if (held && health_of(character, &after) && after > 0 && after < hp && !marked_dead(character) &&
+        held == game_weapon_id(character))
+        gun_arm_wound(character, name, damage);
+    return result;
 }
 
 /* PS_StartEffect and P_CreateProjectile are separate effects. The latter
@@ -2693,7 +2913,8 @@ static int install_hook(void* target, void* detour, void** original) {
 static void install_hooks(void) {
     HMODULE e2;
     int die, camera, add, explosion, bullet, flight, bone, view, settled, played;
-    int tick = 0, knock = config_knockdown() || config_any_blast(0) || config_any_blast(1);
+    int tick = 0, knock = config_knockdown() || config_any_blast(0) || config_any_blast(1) ||
+        config_enemy_reactions();
     if (g_hooks)
         return;
     g_base = (unsigned char*)GetModuleHandleW(NULL);
@@ -2703,7 +2924,6 @@ static void install_hooks(void) {
     if (!g_base || !e2 || MH_Initialize() != MH_OK)
         return;
     g_hooks = 1;
-    game_log("MaxRagdolls %s, build %s %s", MAXRAGDOLLS_VERSION, __DATE__, __TIME__);
     g_invalidate = (ThisFn)GetProcAddress(e2, "?invalidateMatrices@P_BaseObject@@IAEXXZ");
     g_calc_world = (ThisFn)GetProcAddress(e2, "?calculateObjectToWorldMatrix@P_BaseObject@@IAEXXZ");
     g_mesh_count = (MeshCountFn)GetProcAddress(e2, "?getTriangleMeshCount@P_VirtualObject@@QBEHXZ");
@@ -2758,6 +2978,10 @@ static void install_hooks(void) {
             g_mesh && g_mesh_count && g_create_projectile && guns_install();
         game_log("weapon physics %s", g_weapon_enabled ? "on" : "off (missing game functions)");
     }
+    if (config_enemy_reactions() && tick && bullet && g_create_projectile && !g_gun_init && !g_gun_create)
+        guns_install_fire();
+    if (config_enemy_reactions())
+        game_log("enemy reaction fire %s", g_gun_fire_ready ? "on" : "pause only");
     if (config_high_fps_fix()) {
         g_jump_enabled = tick && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
             find_sig(kJumpTimerRva, kJumpTimerSig, sizeof kJumpTimerSig) &&
@@ -2771,6 +2995,7 @@ static void install_hooks(void) {
         g_knock_enabled = tick && played && view && add && bone && g_mesh && g_mesh_count &&
             find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig);
         game_log("knockdown %s", g_knock_enabled ? "on" : "off (missing hooks)");
+        game_log("enemy reactions %s", game_reactions_ready() && bullet ? "on" : "off");
         game_log("knock skin items %s", g_knock_enabled && g_accessories_tick ? "on" : "off");
         game_log("grenade impact %s", g_knock_enabled && bullet && flight && config_grenade_impact() ? "on" : "off");
         game_log("grenade blast enemies %d player %d", g_knock_enabled && bullet && flight && explosion &&
@@ -2840,20 +3065,26 @@ static void fix_jpeg(void) {
 }
 
 void game_boot(void) {
+    static const wchar_t ini[] = L"MaxDynamics.ini";
     wchar_t exe[MAX_PATH];
+    wchar_t* name;
     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
     HMODULE self = NULL;
     if (n == 0 || n >= MAX_PATH)
         return;
-    if (!wcsrchr(exe, L'\\') || _wcsicmp(wcsrchr(exe, L'\\'), L"\\maxpayne.exe") != 0)
+    name = wcsrchr(exe, L'\\');
+    if (!name || _wcsicmp(name + 1, L"maxpayne.exe") != 0)
         return;
+    ++name;
     /* The renderer DLL may free d3d8.dll while the hooks stay in place. */
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         (LPCWSTR)game_boot, &self);
-    if (wcslen(exe) + 8 < MAX_PATH) {
-        wcscpy_s(wcsrchr(exe, L'\\') + 1, MAX_PATH - (wcsrchr(exe, L'\\') + 1 - exe), L"MaxRagdolls.ini");
+    if (name - exe + sizeof ini / sizeof ini[0] <= MAX_PATH) {
+        wcscpy_s(name, MAX_PATH - (name - exe), ini);
         config_load(exe);
     }
+    game_log("MaxDynamics %s, build %s %s", MAXDYNAMICS_VERSION, __DATE__, __TIME__);
+    game_log("MaxRagdolls is now MaxDynamics. Only MaxDynamics.ini is used. MaxRagdolls.ini is ignored.");
     fix_jpeg();
     install_hooks();
 }

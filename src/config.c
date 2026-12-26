@@ -15,13 +15,15 @@ static const wchar_t* const kName[kWeapons] = {
 };
 
 static const char kDefaults[] =
-    "; MaxRagdolls settings. Restart the game to apply changes.\r\n"
+    "; MaxDynamics settings. Restart the game to apply changes.\r\n"
     "\r\n"
     "[Log]\r\n"
-    "; 1 writes MaxRagdolls.log to the game folder, 0 turns it off.\r\n"
+    "; 1 writes MaxDynamics.log to the game folder, 0 turns it off.\r\n"
     "Enabled=0\r\n"
     "\r\n"
     "[PhysicsFixes]\r\n"
+    "; Jolt helpers for crowded scenes. -1 auto, 0 game thread only, 1 or 2 helpers.\r\n"
+    "WorkerThreads=-1\r\n"
     "; Stabilize jumps and shoot dodges above 60 FPS without a frame cap. 0 turns it off.\r\n"
     "HighFPSFix=1\r\n"
     "; Height multipliers for Max at any FPS. From 0.25 to 2.0, 1.0 is original.\r\n"
@@ -30,6 +32,10 @@ static const char kDefaults[] =
     "\r\n"
     "[WeaponPhysics]\r\n"
     "; 1 enables physical weapon drops, disarming, magazine tracking and enemy pickups.\r\n"
+    "Enabled=0\r\n"
+    "\r\n"
+    "[EnemyReactions]\r\n"
+    "; 1 enables physical hit reactions, balance and wound guarding for enemies.\r\n"
     "Enabled=0\r\n"
     "\r\n"
     "[ShootDodge]\r\n"
@@ -102,9 +108,11 @@ static float g_gravity = 1.0f;
 static float g_blast_time = 0.2f;
 static float g_burn_time = 2.5f;
 static int g_high_fps_fix = 1;
+static int g_workers = -1;
 static float g_jump_height = 1.0f;
 static float g_shoot_dodge_height = 2.0f;
 static int g_weapon_physics;
+static int g_enemy_reactions;
 static int g_shoot_dodge;
 static int g_active_ragdoll;
 static int g_prone_fire;
@@ -148,6 +156,7 @@ void config_load(const wchar_t* path) {
     }
     g_log = number(path, L"Log", L"Enabled", 0.0f) != 0.0f;
     g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 0.0f) == 1.0f;
+    g_enemy_reactions = number(path, L"EnemyReactions", L"Enabled", 0.0f) == 1.0f;
     g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
     g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
     g_prone_fire = number(path, L"ShootDodge", L"ProneFire", 0.0f) == 1.0f;
@@ -158,6 +167,7 @@ void config_load(const wchar_t* path) {
     g_object_enemies = number(path, L"Knockdown", L"ObjectBlastEnemies", 0.0f) == 1.0f;
     g_object_player = number(path, L"Knockdown", L"ObjectBlastPlayer", 0.0f) == 1.0f;
     g_high_fps_fix = number(path, L"PhysicsFixes", L"HighFPSFix", 1.0f) == 1.0f;
+    g_workers = (int)clamped(number(path, L"PhysicsFixes", L"WorkerThreads", -1.0f), -1.0f, 2.0f);
     g_jump_height = clamped(number(path, L"PhysicsFixes", L"JumpHeight", 1.0f), 0.25f, 2.0f);
     g_shoot_dodge_height = clamped(number(path, L"PhysicsFixes", L"ShootDodgeHeight", 2.0f), 0.25f, 2.0f);
     g_all = bounded(number(path, L"Impulse", L"All", 2.5f));
@@ -171,6 +181,10 @@ void config_load(const wchar_t* path) {
 
 int config_high_fps_fix(void) {
     return g_high_fps_fix;
+}
+
+int config_workers(void) {
+    return g_workers;
 }
 
 float config_jump_height(int shoot_dodge) {
@@ -227,6 +241,10 @@ float config_burn_time(void) {
 
 int config_weapon_physics(void) {
     return g_weapon_physics;
+}
+
+int config_enemy_reactions(void) {
+    return g_enemy_reactions;
 }
 
 int config_log(void) {

@@ -11,10 +11,10 @@
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Geometry/RayCapsule.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/Body.h>
-#include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -27,7 +27,7 @@
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
-#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/TransformedShape.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -35,6 +35,7 @@
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
 #include <Jolt/Skeleton/Skeleton.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +51,7 @@ extern "C" {
 }
 #include "config.h"
 #include "active.h"
+#include "level_index.h"
 #include "stats.h"
 #include "rise_file.h"
 #include "weapon.h"
@@ -106,6 +108,10 @@ constexpr float kBlowFresh = 0.2f;
 constexpr float kBlowSpent = 0.5f;
 constexpr int kMaxPushes = 16;              /* hits held until the bodies exist */
 constexpr int kMaxDolls = 24;
+// Each slot pairs its own static floor/mesh (even) with its moving
+// parts (odd). All pairs still share the same two broad-phase trees.
+constexpr ObjectLayer kDollLayers = 4;
+constexpr ObjectLayer kGunLayers = kDollLayers + 2 * kMaxDolls;
 constexpr int kMaxTriangles = 20000;
 constexpr int kMaxSteps = 8;                 /* a frame longer than that slows the bodies down */
 constexpr float kLevelReach = 9.0f;          /* thrown corpses travel metres */
@@ -227,7 +233,7 @@ class BroadMap final : public BroadPhaseLayerInterface {
 public:
     uint GetNumBroadPhaseLayers() const override { return 2; }
     BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer layer) const override {
-        return BroadPhaseLayer(static_cast<BroadPhaseLayer::Type>(layer == kMan ? kMove : layer));
+        return BroadPhaseLayer(static_cast<BroadPhaseLayer::Type>(layer == kMan ? kMove : layer & 1));
     }
 };
 
@@ -235,9 +241,15 @@ public:
 class Pairs final : public ObjectLayerPairFilter {
 public:
     bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
-        if (a == kMan || b == kMan)
-            return a == kMove || b == kMove;
-        return true;
+        // Discard other slots' private level copies before testing their
+        // triangles. OwnGround still checks the full owner id on contact.
+        if (a == kMan || b == kMan) {
+            ObjectLayer other = a == kMan ? b : a;
+            return other < kGunLayers && (other & 1);
+        }
+        if (a >= kGunLayers || b >= kGunLayers || !(a & b & 1))
+            return (a >> 1) == (b >> 1);
+        return true; // moving characters can still collide with each other
     }
 };
 
@@ -276,14 +288,21 @@ Walk g_player_walk;
 /* Every corpse brings its own floor and walls, with its number as user data.
    Ground of one corpse does not exist for the others. A man's user data is his
    slot, and the corpses he appeared inside do not feel him. */
+void support_contact(const Body& a, const Body& b, const ContactManifold& m);
+int g_balancing = 0;
+
 class OwnGround final : public ContactListener {
 public:
     unsigned thrown = 0;
     Vec3 travel = Vec3::sZero();
 
-    // The single-threaded solver owns the bodies here. Save the incoming
-    // contact only. Adding another ragdoll must wait until after Update.
+    // Jolt serializes callbacks for each pair. A supporting foot accepts
+    // exactly one ground body and writes only its own contact accumulator.
+    // Player impacts can involve many different pairs, so their steps
+    // run on the game thread. Never call the game from a Jolt callback.
     void OnContactAdded(const Body& a, const Body& b, const ContactManifold& m, ContactSettings&) override {
+        if (g_balancing && (a.IsStatic() || b.IsStatic()))
+            support_contact(a, b, m);
         if (!thrown || (a.GetObjectLayer() != kMan && b.GetObjectLayer() != kMan))
             return;
         bool first = a.GetObjectLayer() == kMan;
@@ -337,15 +356,6 @@ public:
     }
 };
 
-/* Rays ask about one body only: the level of one corpse. */
-class OnlyBody final : public BodyFilter {
-public:
-    explicit OnlyBody(BodyID body) : mBody(body) {}
-    bool ShouldCollide(const BodyID& id) const override { return id == mBody; }
-private:
-    BodyID mBody;
-};
-
 /* Data kept per joint, to measure how far the doll is from its limits. */
 struct Joint {
     int parent;        /* part index, -1 for the pelvis */
@@ -354,8 +364,8 @@ struct Joint {
     Vec3 axis;         /* flex axis, parent body space */
     Vec3 upper;        /* parent segment, parent body space */
     Vec3 lower;        /* child segment, child body space */
-    Quat frame1;       /* other joints: the constraint's frame in the parent body */
-    Quat frame2;       /* and in the child body */
+    Quat frame1;       /* constraint frames in parent and child. For a hinge these */
+    Quat frame2;       /* hold the inverse frames used for active two-link IK. */
     float swing, side, twist;  /* anatomical limits, radians; `swing` is the most flexion of a hinge */
     float lo, hi;              /* what a hinge starts with */
     float wide_swing, wide_side, wide_twist;  /* and the others, to hold the pose he died in */
@@ -429,6 +439,9 @@ struct Rise {
     int slides = 0;
 };
 
+#include "reaction_arms.h"
+#include "reaction_state.h"
+
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
@@ -484,12 +497,14 @@ struct Doll {
     float identity_mm = 0.0f;
     float identity_deg = 0.0f;
     unsigned born = 0;
+    ObjectLayer layer = kStill;
     float anchor[12];              /* base for pose queries, before any temporary player draw offset */
     bool drawn = false;
     bool checked = false;          /* engine agrees with our matrix math */
     bool built = false;
     bool live = false;
     bool down = false;             /* living, temporarily under physics control */
+    Reaction reaction;
     Rise rise;
 };
 
@@ -508,6 +523,7 @@ float rise_length(const Rise& r) {
 PhysicsSystem* g_world;
 TempAllocatorImpl* g_temp;
 JobSystemSingleThreaded* g_jobs;
+JobSystemThreadPool* g_pool;
 BroadMap* g_broad;
 ObjectVsBroadPhaseLayerFilter g_vs_broad;
 Pairs g_vs_layer;
@@ -540,6 +556,33 @@ float chance() {
     return float(g_dice & 0xFFFF) / 32767.5f - 1.0f;
 }
 
+// The pool belongs to the same process-lifetime world as g_jobs.
+// Initialize outside DllMain. Update waits for all work before touching
+// the renderer, character controllers or level geometry again.
+void init_workers() {
+    DWORD_PTR cores, system;
+    int workers = config_workers();
+    if (!workers || !GetProcessAffinityMask(GetCurrentProcess(), &cores, &system))
+        return;
+    int available = 0;
+    for (; cores; cores &= cores - 1)
+        ++available;
+    workers = min(workers < 0 ? 2 : workers, available - 2);
+    if (workers < 1)
+        return;
+    try {
+        g_pool = new JobSystemThreadPool();
+        unsigned control = _mm_getcsr();
+        g_pool->SetThreadInitFunction([control](int) { _mm_setcsr(control); });
+        g_pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
+        game_log("physics worker threads %d", workers);
+    } catch (...) {
+        delete g_pool;
+        g_pool = nullptr;
+        game_log("physics worker pool unavailable, using game thread");
+    }
+}
+
 void ensure_world() {
     if (g_world)
         return;
@@ -556,6 +599,7 @@ void ensure_world() {
     settings.mNumVelocitySteps = 20;
     settings.mNumPositionSteps = 8;
     g_world->SetPhysicsSettings(settings);
+    init_workers();
 }
 
 Mat44 load(const float m[12]) {
@@ -587,17 +631,21 @@ Mat44 body_matrix(BodyID id) {
     return Mat44::sRotationTranslation(q, Vec3(p));
 }
 
+// Called only by the owning thread between synchronous Jolt updates.
+// Borrow a body for a single read, never across an Update or game call.
+const Body* read_part(BodyID id) {
+    return g_world->GetBodyLockInterfaceNoLock().TryGetBody(id);
+}
+
 /* Keeps where the bodies are, to draw them between this step and the next. */
 void remember(Doll& d) {
-    BodyInterface& bi = g_world->GetBodyInterface();
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         if (d.body[i].IsInvalid())
             continue;
-        RVec3 p;
-        Quat q;
-        bi.GetPositionAndRotation(d.body[i], p, q);
-        d.was_at[i] = Vec3(p);
-        d.was_turned[i] = q;
+        if (const Body* b = read_part(d.body[i])) {
+            d.was_at[i] = Vec3(b->GetPosition());
+            d.was_turned[i] = b->GetRotation();
+        }
     }
 }
 
@@ -662,6 +710,10 @@ void destroy(Doll& d) {
         g_thrown = nullptr;
     if (d.down)
         resume_animation(d);
+    if (d.reaction.active) {
+        d.reaction.active = false;
+        --g_balancing;
+    }
     d.down = false;
     if (d.ragdoll != nullptr) {
         d.ragdoll->RemoveFromPhysicsSystem();
@@ -811,11 +863,12 @@ bool joined(int i, int j) {
 
 /* How deep two parts of one corpse are in each other, m, and where: `from_b`
    points out of the second into the first. */
-float overlap(const Doll& d, int i, int j, Vec3& from_b) {
+float overlap(const Doll& d, int i, int j, Vec3& from_b, const Mat44* initial = nullptr) {
     Vec3 a[2], b[2];
     float radius[2], deepest = -1.0f;
     int parts[2] = { i, j };
-    Mat44 m[2] = { body_matrix(d.body[i]), body_matrix(d.body[j]) };
+    Mat44 m[2] = { initial ? initial[i] : body_matrix(d.body[i]),
+                   initial ? initial[j] : body_matrix(d.body[j]) };
     int count[2] = { 1, 1 };
     for (int k = 0; k < 2; k++)
         count[k] = parts[k] == kTorso && d.shoulders ? 2 : 1;
@@ -905,15 +958,21 @@ void set_limits(Doll& d, float left) {
         if (!d.constraint[i])
             continue;
         if (j.hinge) {
-            static_cast<HingeConstraint*>(d.constraint[i])->SetLimits(j.lo * left, j.swing + (j.hi - j.swing) * left);
+            if (j.lo != 0.0f || j.hi != j.swing)
+                static_cast<HingeConstraint*>(d.constraint[i])->SetLimits(j.lo * left, j.swing + (j.hi - j.swing) * left);
             continue;
         }
+        // Each setter rebuilds Jolt's limit data. Only expanded axes need easing.
         SwingTwistConstraint* c = static_cast<SwingTwistConstraint*>(d.constraint[i]);
-        float twist = j.twist + (j.wide_twist - j.twist) * left;
-        c->SetPlaneHalfConeAngle(j.swing + (j.wide_swing - j.swing) * left);
-        c->SetNormalHalfConeAngle(j.side + (j.wide_side - j.side) * left);
-        c->SetTwistMinAngle(-twist);
-        c->SetTwistMaxAngle(twist);
+        if (j.wide_swing != j.swing)
+            c->SetPlaneHalfConeAngle(j.swing + (j.wide_swing - j.swing) * left);
+        if (j.wide_side != j.side)
+            c->SetNormalHalfConeAngle(j.side + (j.wide_side - j.side) * left);
+        if (j.wide_twist != j.twist) {
+            float twist = j.twist + (j.wide_twist - j.twist) * left;
+            c->SetTwistMinAngle(-twist);
+            c->SetTwistMaxAngle(twist);
+        }
     }
 }
 
@@ -1782,17 +1841,26 @@ void down_pose(Doll& d, Mat44Arg placement, const Mat44* desired, bool write, Ma
     }
 }
 
+// These casts only accept one static mesh. Use the same transformed
+// shape as NarrowPhaseQuery without searching the other bodies in the world.
+TransformedShape level_for_cast(BodyID id) {
+    const Body* level = id.IsInvalid() ? nullptr : read_part(id);
+    return level && level->IsInBroadPhase() ? level->GetTransformedShape() : TransformedShape();
+}
+
 /* The first surface of the level on the way, if any; `normal` points to the side
    it is seen from. */
-bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal) {
-    if (d.level.IsInvalid())
-        return false;
+bool first_surface(const TransformedShape& level, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal) {
     RayCastResult hit;
-    if (!g_world->GetNarrowPhaseQuery().CastRay(RRayCast(RVec3(from), way), hit, {}, {}, OnlyBody(d.level)))
+    if (!level.CastRay(RRayCast(RVec3(from), way), hit) || !(hit.mFraction <= 1.0f))
         return false;
     fraction = hit.mFraction;
-    normal = d.level_shape->GetSurfaceNormal(hit.mSubShapeID2, from + way * fraction);
+    normal = level.mShape->GetSurfaceNormal(hit.mSubShapeID2, from + way * fraction);
     return true;
+}
+
+bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& normal) {
+    return first_surface(level_for_cast(d.level), from, way, fraction, normal);
 }
 
 /* How far below `at` the floor is, or -1 without one within `depth`. The ceiling
@@ -1801,24 +1869,25 @@ bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& norm
    thing right over a floor does not take the floor away, nor does a lintel high
    above the floor he comes from. */
 float floor_below(const Doll& d, Vec3Arg at, float depth) {
+    const TransformedShape level = level_for_cast(d.level);
     Vec3 down(0.0f, -depth, 0.0f);
     float fraction;
     Vec3 normal;
-    if (!meets(d, at, down, fraction, normal))
+    if (!first_surface(level, at, down, fraction, normal))
         return -1.0f;
     if (normal.GetY() > 0.0f)
         return fraction * depth;
     RayCastSettings both_sides;
     both_sides.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
     AllHitCollisionCollector<CastRayCollector> all;
-    g_world->GetNarrowPhaseQuery().CastRay(RRayCast(RVec3(at), down), both_sides, all, {}, {}, OnlyBody(d.level));
+    level.CastRay(RRayCast(RVec3(at), down), both_sides, all);
     all.Sort();
     float underside = fraction * depth;
     for (const RayCastResult& hit : all.mHits) {
         float below = hit.mFraction * depth;
         if (below > underside + kUnderside && std::abs(at.GetY() - below - d.ground) > kSameFloor)
             continue;
-        if (d.level_shape->GetSurfaceNormal(hit.mSubShapeID2, at + down * hit.mFraction).GetY() > 0.0f)
+        if (level.mShape->GetSurfaceNormal(hit.mSubShapeID2, at + down * hit.mFraction).GetY() > 0.0f)
             return below;
     }
     return -1.0f;
@@ -1832,6 +1901,11 @@ bool over_floor(const Doll& d, Vec3Arg at) {
     return floor_below(d, at, drop_depth(d) + 0.3f) >= 0.0f;
 }
 
+Vec3 part_position(const Doll& d, int i) {
+    const Body* part = read_part(d.body[i]);
+    return part ? Vec3(part->GetPosition()) : Vec3::sZero();
+}
+
 // The hips have already travelled a collision-tested arc under Jolt.
 // Check the short move from where they landed and the room to stand
 // there. Sweeping a standing man across the roof instead can hit a lip
@@ -1842,7 +1916,8 @@ bool lower_landing(Doll& d) {
     if (d.level.IsInvalid() || !game_knock_target(d.character, controller, &radius))
         return false;
     Vec3 from(controller[0], controller[1] - 0.975f, controller[2]);
-    Vec3 pelvis = body_matrix(d.body[kPelvis]).GetTranslation();
+    const Body* hipsBody = read_part(d.body[kPelvis]);
+    Vec3 pelvis = hipsBody ? Vec3(hipsBody->GetPosition()) : Vec3::sZero();
     Vec3 shift = from - d.rise.feet;
     // On a narrow railing the ground probe can see a walkway below
     // the controller. Use the actual controller height for the landing.
@@ -1853,7 +1928,7 @@ bool lower_landing(Doll& d) {
     // The animation pivot can be less than a sweep radius above the
     // surface when upside down. Start inside the physical hip capsule.
     BodyInterface& bi = g_world->GetBodyInterface();
-    Vec3 center(bi.GetCenterOfMassPosition(d.body[kPelvis]));
+    Vec3 center = hipsBody ? Vec3(hipsBody->GetCenterOfMassPosition()) : Vec3::sZero();
     SphereShape hips(0.055f), standing(0.48f);
     hips.SetEmbedded();
     standing.SetEmbedded();
@@ -1864,7 +1939,7 @@ bool lower_landing(Doll& d) {
         ShapeCastSettings settings;
         settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
         ClosestHitCollisionCollector<CastShapeCollector> hit;
-        g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, a, hit, {}, {}, OnlyBody(d.level));
+        level_for_cast(d.level).CastShape(sweep, settings, a, hit);
         return !hit.HadHit();
     };
     int supportBlocked = 0, pathBlocked = 0, occupied = 0, rejected = 0;
@@ -2023,7 +2098,7 @@ void settle_knock(Doll& d, float seconds, bool landing) {
     // Do not walk the controller along the launch ledge between retries.
     if (r.player && r.blockedAt >= 0)
         return;
-    Vec3 way = body_matrix(d.body[kPelvis]).GetTranslation() - r.pelvis;
+    Vec3 way = part_position(d, kPelvis) - r.pelvis;
     way.SetY(0);
     float travel = way.Length();
     // Let a player thrown in mid-jump get up where the hips landed.
@@ -2044,7 +2119,7 @@ void settle_knock(Doll& d, float seconds, bool landing) {
         ShapeCastSettings settings;
         settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
         ClosestHitCollisionCollector<CastShapeCollector> hit;
-        g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, center, hit, {}, {}, OnlyBody(d.level));
+        level_for_cast(d.level).CastShape(sweep, settings, center, hit);
         if (hit.HadHit())
             distance = max(0.0f, distance * hit.mHit.mFraction - 0.03f);
         auto supported = [&](Vec3 at) {
@@ -2210,7 +2285,7 @@ bool meets_man(Vec3Arg from, Vec3Arg to) {
 void add_floor(Doll& d, Vec3Arg under) {
     RefConst<Shape> shape = new BoxShape(Vec3(15.0f, 0.25f, 15.0f));
     BodyCreationSettings settings(shape, RVec3(under.GetX(), d.floor_y - 0.25f, under.GetZ()),
-        Quat::sIdentity(), EMotionType::Static, kStill);
+        Quat::sIdentity(), EMotionType::Static, d.layer);
     settings.mFriction = 0.9f;
     settings.mUserData = d.born;
     drop_body(d.floor);
@@ -2271,8 +2346,22 @@ void close_gaps(TriangleList& triangles) {
             min(v[0].z, min(v[1].z, v[2].z)), max(v[0].z, max(v[1].z, v[2].z)) };
         (n.GetY() > 0.0f ? up : down).push_back(flat);
     }
+    if (down.empty() || up.empty())
+        return;
+    // Only the existence of an overlapping floor matters. Sorting the
+    // lookup array leaves the output triangle order unchanged.
+    bool sorted = up.size() > 64 && down.size() > 16;
+    if (sorted)
+        std::sort(up.begin(), up.end(), [](const Flat& a, const Flat& b) { return a.y < b.y; });
     for (const Flat& a : down) {
-        for (const Flat& b : up) {
+        auto start = up.begin();
+        if (sorted)
+            start = std::lower_bound(start, up.end(), a.y,
+                [](const Flat& b, float y) { return y - b.y >= kLevelWith; });
+        for (auto it = start; it != up.end(); ++it) {
+            const Flat& b = *it;
+            if (sorted && b.y - a.y >= kLevelWith)
+                break;
             if (std::abs(a.y - b.y) < kLevelWith && a.x0 < b.x1 + kLevelWith && b.x0 < a.x1 + kLevelWith
                 && a.z0 < b.z1 + kLevelWith && b.z0 < a.z1 + kLevelWith) {
                 const Float3* v = triangles[a.triangle].mV;
@@ -2282,6 +2371,50 @@ void close_gaps(TriangleList& triangles) {
             }
         }
     }
+}
+
+// The game has already culled geometry against this character. Only
+// identical ordered vertex streams can share a cooked Jolt mesh. Each
+// character keeps its own body, floor test, material and collision layer.
+// Cap both the number of references and the size of their input copies.
+struct LevelMesh {
+    Array<float> vertices;
+    RefConst<MeshShape> shape;
+};
+// Keep a full crowd's small meshes across rescans, with a shared cap of
+// 2.25 MiB for vertex keys. Eviction only releases the cache's reference.
+constexpr int kMeshTriangles = 8192, kMeshBudget = 65536;
+LevelMesh g_meshCache[kMaxDolls];
+int g_meshFirst, g_meshCount, g_meshTriangles;
+
+const MeshShape* cached_level(const float* raw, int count) {
+    if (count < 1 || count > kMeshTriangles)
+        return nullptr;
+    size_t size = size_t(count) * 9;
+    for (int i = 0; i < g_meshCount; ++i) {
+        const auto& entry = g_meshCache[(g_meshFirst + i) % kMaxDolls];
+        if (entry.vertices.size() == size && !memcmp(entry.vertices.data(), raw, size * sizeof(float)))
+            return entry.shape.GetPtr();
+    }
+    return nullptr;
+}
+
+void cache_level(const float* raw, int count, const MeshShape* shape) {
+    if (count < 1 || count > kMeshTriangles)
+        return;
+    while (g_meshCount == kMaxDolls || g_meshTriangles + count > kMeshBudget) {
+        auto& oldest = g_meshCache[g_meshFirst];
+        g_meshTriangles -= int(oldest.vertices.size() / 9);
+        oldest = LevelMesh();
+        g_meshFirst = (g_meshFirst + 1) % kMaxDolls;
+        --g_meshCount;
+    }
+    auto& entry = g_meshCache[(g_meshFirst + g_meshCount) % kMaxDolls];
+    entry.vertices.resize(size_t(count) * 9);
+    memcpy(entry.vertices.data(), raw, entry.vertices.size() * sizeof(float));
+    entry.shape = shape;
+    ++g_meshCount;
+    g_meshTriangles += count;
 }
 
 /* Puts the real triangles around the corpse in place of the slab, when they
@@ -2305,7 +2438,11 @@ void add_level(Doll& d, Vec3Arg at) {
     /* The game winds every surface the same way: up for a floor. Seen from above
        a ceiling below looks down, and says nothing about the rest. */
     int floors = 0;
+    RefConst<MeshShape> shape = cached_level(raw, count);
+    bool reused = shape != nullptr;
     TriangleList triangles;
+    if (!reused && count > 0)
+        triangles.reserve(count);
     for (int i = 0; i < count; i++) {
         const float* v = raw + i * 9;
         Vec3 a(v[0], v[1], v[2]), b(v[3], v[4], v[5]), c(v[6], v[7], v[8]);
@@ -2323,21 +2460,28 @@ void add_level(Doll& d, Vec3Arg at) {
                     floors++;
             }
         }
-        triangles.push_back(Triangle(Float3(v[0], v[1], v[2]), Float3(v[3], v[4], v[5]), Float3(v[6], v[7], v[8])));
+        if (!reused)
+            triangles.push_back(Triangle(Float3(v[0], v[1], v[2]), Float3(v[3], v[4], v[5]), Float3(v[6], v[7], v[8])));
     }
     if (!floors) {
         game_log("rag %p level %d triangles, no floor under it, keeping what it has", d.character, count);
         return;
     }
-    close_gaps(triangles);
-    MeshShapeSettings mesh(triangles);
-    mesh.SetEmbedded();
-    ShapeSettings::ShapeResult shape = mesh.Create();
-    if (shape.HasError()) {
-        game_log("rag %p level mesh error %s", d.character, shape.GetError().c_str());
-        return;
+    if (!reused) {
+        close_gaps(triangles);
+        MeshShapeSettings mesh;
+        level::index_mesh(triangles, mesh.mTriangleVertices, mesh.mIndexedTriangles);
+        mesh.Sanitize();
+        mesh.SetEmbedded();
+        auto created = mesh.Create();
+        if (created.HasError()) {
+            game_log("rag %p level mesh error %s", d.character, created.GetError().c_str());
+            return;
+        }
+        shape = static_cast<const MeshShape*>(created.Get().GetPtr());
+        cache_level(raw, count, shape.GetPtr());
     }
-    BodyCreationSettings settings(shape.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, kStill);
+    BodyCreationSettings settings(shape.GetPtr(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, d.layer);
     settings.mFriction = 0.9f;
     settings.mUserData = d.born;
     BodyInterface& bi = g_world->GetBodyInterface();
@@ -2348,12 +2492,13 @@ void add_level(Doll& d, Vec3Arg at) {
         EActivation::DontActivate);
     drop_body(d.level);
     d.level = body;
-    d.level_shape = static_cast<const MeshShape*>(shape.Get().GetPtr());
+    d.level_shape = shape;
     /* The search for floors above takes a point just past an edge too. */
     if (over_floor(d, at))
         d.over = at;
     d.lost = 0;
-    game_log("rag %p level %d triangles, floors %d", d.character, int(triangles.size()), floors);
+    game_log("rag %p level %d triangles, floors %d%s", d.character,
+        reused ? count : int(triangles.size()), floors, reused ? " reused" : "");
 }
 
 /* A killing shot or a hit to the trunk can throw the body. A follow-up
@@ -2564,6 +2709,9 @@ void free_arms(Doll& d, bool free) {
 
 /* One step for the parts which wait to collide again. */
 void part_ways(Doll& d) {
+    // The last tick of this window has already re-enabled every pair.
+    if (d.parting < 0.0f)
+        return;
     BodyInterface& bi = g_world->GetBodyInterface();
     bool push = d.parting > 0.0f && d.ragdoll->IsActive();
     d.parting -= kStep;
@@ -2777,6 +2925,8 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
             b = origin[kUpLegR] + pelvis_up * 0.05f;
         }
         RefConst<Shape> shape = capsule(a, b, kRadius[i], inverse);
+        if (d.reaction.active && (i == kFootR || i == kFootL))
+            shape = reaction_sole(d.reaction, i, a, b, inverse, forward, right);
         part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
         part.mMassPropertiesOverride.mMass = kMass[i];
         if (i == kTorso && d.shoulders) {
@@ -2808,8 +2958,8 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
         part.mRotation = q;
         part.mMotionType = EMotionType::Dynamic;
         part.mMotionQuality = driven ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
-        part.mObjectLayer = kMove;
-        part.mFriction = 0.8f;
+        part.mObjectLayer = d.layer | kMove;
+        part.mFriction = d.reaction.active && (i == kFootR || i == kFootL) ? 1.15f : 0.8f;
         part.mRestitution = 0.0f;
         part.mLinearDamping = driven ? drag : 0.05f;
         part.mAngularDamping = driven ? 3.0f : 0.20f;
@@ -2931,10 +3081,15 @@ bool build(Doll& d, const float placement[12]) {
     for (int i = 0; i < RAGDOLL_PARTS; ++i)
         origin[i] = d.skel.part[i] >= 0 ? world[d.skel.part[i]].GetTranslation() : Vec3::sZero();
     d.ease = kEase;
+    // keep_apart only changes collision filtering during this pass.
+    Mat44 initial[RAGDOLL_PARTS];
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        if (!d.body[i].IsInvalid())
+            initial[i] = body_matrix(d.body[i]);
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
             Vec3 from;
-            if (!d.body[i].IsInvalid() && !d.body[k].IsInvalid() && !joined(i, k) && overlap(d, i, k, from) > kTouching)
+            if (!d.body[i].IsInvalid() && !d.body[k].IsInvalid() && !joined(i, k) && overlap(d, i, k, from, initial) > kTouching)
                 keep_apart(d, i, k);
         }
     }
@@ -2988,7 +3143,10 @@ bool build(Doll& d, const float placement[12]) {
     return true;
 }
 
-void measure(const Doll& d, RagdollState& s) {
+#include "reaction_arms.inl"
+#include "reaction_balance.inl"
+
+void measure(const Doll& d, RagdollState& s, bool detailed = true) {
     BodyInterface& bi = g_world->GetBodyInterface();
     bool first = true;
     s = RagdollState();
@@ -3005,7 +3163,7 @@ void measure(const Doll& d, RagdollState& s) {
             continue;
         Mat44 body = body_matrix(d.body[i]);
         s.lowest = min(s.lowest, float(bi.GetCenterOfMassPosition(d.body[i]).GetY()) - d.floor_y);
-        for (int k = i + 1; k < RAGDOLL_PARTS; k++) {
+        for (int k = i + 1; detailed && k < RAGDOLL_PARTS; k++) {
             if (d.body[k].IsInvalid() || joined(i, k))
                 continue;
             Vec3 from;
@@ -3021,7 +3179,7 @@ void measure(const Doll& d, RagdollState& s) {
             continue;
         Mat44 parent = body_matrix(d.body[j.parent]);
         s.max_gap = max(s.max_gap, (parent * j.anchor - body.GetTranslation()).Length());
-        float over = over_limit(j, parent, body);
+        float over = detailed ? over_limit(j, parent, body) : 0;
         if (over > s.over_limit) {
             s.over_limit = over;
             s.over_part = i;
@@ -3289,6 +3447,10 @@ extern "C" void ragdoll_record_rise(void* top) {
 }
 
 extern "C" void ragdoll_drop_all(void) {
+    for (auto& entry : g_meshCache)
+        entry = LevelMesh();
+    g_meshFirst = g_meshCount = g_meshTriangles = 0;
+    forget_reactions();
     weapon_reset();
     ragdoll_camera_done();
     g_capture.player = nullptr;
@@ -3306,7 +3468,7 @@ extern "C" int ragdoll_has(void* character) {
 
 extern "C" int ragdoll_downed(void* character) {
     int slot = find(character);
-    return slot >= 0 && g_doll[slot].down && valid_owner(g_doll[slot]);
+    return slot >= 0 && g_doll[slot].down && !g_doll[slot].reaction.active && valid_owner(g_doll[slot]);
 }
 
 extern "C" int ragdoll_camera_target(void* player, float target[3]) {
@@ -3353,7 +3515,7 @@ extern "C" int ragdoll_camera_clear(void* player, const float eye[3], float to[3
     ShapeCastSettings settings;
     settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
     ClosestHitCollisionCollector<CastShapeCollector> hit;
-    g_world->GetNarrowPhaseQuery().CastShape(sweep, settings, start, hit, {}, {}, OnlyBody(level));
+    level_for_cast(level).CastShape(sweep, settings, start, hit);
     if (hit.HadHit())
         delta *= max(0.0f, hit.mHit.mFraction - 0.025f / length);
     Vec3 result = start + delta;
@@ -3387,6 +3549,7 @@ extern "C" int ragdoll_landing(void* player, const float controller[3]) {
 }
 
 extern "C" void ragdoll_release_down(void) {
+    forget_reactions();
     ragdoll_camera_done();
     g_capture.player = nullptr;
     for (Doll& d : g_doll)
@@ -3424,14 +3587,22 @@ static void interrupt_rise(Doll& d) {
         d.rise.shownAt, moved, d.flying[kPelvis].Length());
 }
 
-static int spawn_doll(void* character, float follow, bool down) {
+static int spawn_doll(void* character, float follow, bool down, bool reacting = false) {
     int slot = find(character);
+    if (slot >= 0 && !game_skeleton_matches(character, &g_doll[slot].skel)) {
+        destroy(g_doll[slot]);
+        slot = -1;
+    }
     if (slot >= 0) {
         if (down)
             return 0;
         // A real kill during a fall keeps the existing bodies and velocities.
         // No recovery and no second spawn at the standing pose.
         Doll& prior = g_doll[slot];
+        if (prior.down && prior.reaction.active) {
+            end_living_reaction(prior, follow);
+            return 1;
+        }
         if (prior.down) {
             release_brace(prior);
             interrupt_rise(prior);
@@ -3445,7 +3616,8 @@ static int spawn_doll(void* character, float follow, bool down) {
             slot = i;
             break;
         }
-        if (!down && (slot < 0 || g_doll[i].born < g_doll[slot].born))
+        if (!g_doll[i].down && !g_doll[i].reaction.active && (!down || reacting) &&
+            (slot < 0 || g_doll[i].born < g_doll[slot].born))
             slot = i;
     }
     if (slot < 0)
@@ -3458,7 +3630,7 @@ static int spawn_doll(void* character, float follow, bool down) {
         game_log("rag %p no skeleton", character);
         return 0;
     }
-    /* He is no longer one of the living. */
+    /* A physical skeleton replaces this character's walking collider. */
     for (Man& man : g_man)
         if (man.top == d.skel.top)
             remove_man(man);
@@ -3471,8 +3643,15 @@ static int spawn_doll(void* character, float follow, bool down) {
     d.character = character;
     d.live = true;
     d.down = down;
+    d.reaction = Reaction();
+    if (reacting) {
+        d.reaction.active = true;
+        ++g_balancing;
+        d.rise = Rise();
+    }
     d.built = false;
     d.born = ++g_born;
+    d.layer = ObjectLayer(kDollLayers + 2 * slot);
     d.checked = false;
     d.drawn = false;
     d.scanned = false;
@@ -3501,6 +3680,8 @@ static int spawn_doll(void* character, float follow, bool down) {
     /* The model origin is between the feet, so it is the floor under the corpse. */
     if (known)
         d.floor_y = placement[10];
+    if (known && reacting)
+        inherit_motion(d, load(placement));
     if (known && follow > 0.0f)
         watch_animation(d, placement);
     else if (known && !build(d, placement))
@@ -3515,6 +3696,8 @@ static int spawn_doll(void* character, float follow, bool down) {
 extern "C" int ragdoll_spawn(void* character, float follow) {
     return spawn_doll(character, follow, false);
 }
+
+#include "reaction_game.inl"
 
 static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool explosion) {
     if (d.character == game_player())
@@ -3556,29 +3739,19 @@ static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool 
 
     // Load the struck segments. Let the constraints transmit the impulse
     // to the head and arms. The near knee buckles first.
-    auto brace = [&](int part, float angle, float torque) {
-        auto* c = static_cast<HingeConstraint*>(d.constraint[part]);
-        if (!c)
-            return;
-        MotorSettings motor(3.8f, 0.90f);
-        motor.SetTorqueLimit(torque);
-        c->GetMotorSettings() = motor;
-        c->SetTargetAngle(DegreesToRadians(angle));
-        c->SetMotorState(EMotorState::Position);
-    };
     for (int thigh : {kUpLegR, kUpLegL}) {
         int shin = thigh + 1;
         if (!d.constraint[shin])
             continue;
         bool nearSide = thigh == lead;
-        brace(shin, nearSide ? 106.0f : 58.0f, nearSide ? 90.0f : 60.0f);
+        brace_limb(d, shin, nearSide ? 106.0f : 58.0f, nearSide ? 90.0f : 60.0f);
         Vec3 axis = bi.GetRotation(d.body[thigh]) * d.joint[shin].axis;
         swing(d, thigh, thigh + 2, Vec3(bi.GetPosition(d.body[thigh])), axis * (nearSide ? -2.6f : -0.9f));
         if (low)
             bi.AddImpulse(d.body[shin], (along * (nearSide ? 31.0f : 23.0f) + Vec3(0, 6, 0)) * strength);
     }
-    brace(kLoArmR, lead == kUpLegR ? 80.0f : 43.0f, 23.0f);
-    brace(kLoArmL, lead == kUpLegL ? 80.0f : 43.0f, 23.0f);
+    brace_limb(d, kLoArmR, lead == kUpLegR ? 80.0f : 43.0f, 23.0f);
+    brace_limb(d, kLoArmL, lead == kUpLegL ? 80.0f : 43.0f, 23.0f);
     // A small whole-body launch unloads the feet. The separate shoulder
     // or shin impulse above/below the centre of mass still turns the body.
     Vec3 launch = along * (0.53f + 0.49f * strength) + Vec3::sAxisY() * (0.63f + 0.48f * strength);
@@ -3597,10 +3770,17 @@ static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool 
 
 extern "C" int ragdoll_knock(void* character, const float direction[3], float speed, int low) {
     if (!config_knockdown() || !character || character == game_player() || game_is_dead(character) ||
-        !direction || !(speed > 0) || find(character) >= 0)
+        !direction || !(speed > 0))
         return 0;
     Vec3 along(direction[0], 0, direction[2]);
-    if (!(along.LengthSq() > 0.01f) || !spawn_doll(character, 0, true))
+    if (!(along.LengthSq() > 0.01f))
+        return 0;
+    int slot = find(character);
+    if (slot >= 0) {
+        if (!ragdoll_reacting(character) || !g_doll[slot].built)
+            return 0;
+        drop_balance(g_doll[slot]);
+    } else if (!spawn_doll(character, 0, true))
         return 0;
     launch_knock(g_doll[find(character)], along.Normalized(), Clamp(speed / 6.0f, 0.35f, 1.25f), low != 0, false);
     return 1;
@@ -3613,7 +3793,7 @@ extern "C" int ragdoll_blast_knock(void* character, const float center[3], float
     int slot = find(character);
     bool repeat = slot >= 0;
     if (repeat) {
-        if (!ragdoll_downed(character) || !g_doll[slot].built)
+        if (!g_doll[slot].down || !valid_owner(g_doll[slot]) || !g_doll[slot].built)
             return 0;
     } else {
         if (!spawn_doll(character, 0, true))
@@ -3644,6 +3824,8 @@ extern "C" int ragdoll_blast_knock(void* character, const float center[3], float
         away = Vec3::sAxisY().Cross(right);
     }
     if (repeat) {
+        if (d.reaction.active)
+            drop_balance(d);
         interrupt_rise(d);
         d.age = 0;
         d.next_log = 0.5f;
@@ -3795,6 +3977,8 @@ extern "C" void ragdoll_carry(void* character, float share) {
 
 extern "C" void ragdoll_place(void* top, const float placement[12]) {
     Timed timed(STAT_POSE);
+    if (config_enemy_reactions())
+        observe_draw(top, placement);
     for (Doll& d : g_doll) {
         if (!d.live || d.skel.top != top)
             continue;
@@ -3863,7 +4047,9 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
             if (!d.body[i].IsInvalid())
                 desired[i] = shown_matrix(d, i) * d.offset[i];
         Mat44 anchor = load(placement);
-        if (d.down) {
+        if (d.down && d.reaction.active) {
+            reaction_pose(d, anchor, desired, true, world);
+        } else if (d.down) {
             down_pose(d, anchor, desired, true, world);
             if (d.rise.player && !d.rise.landed && config_log()) {
                 Vec3 hips = world[d.skel.part[kPelvis]].GetTranslation();
@@ -3914,7 +4100,9 @@ extern "C" int ragdoll_bone(void* character, const char* name, const float place
         for (int i = 0; i < RAGDOLL_PARTS; i++)
             if (!d.body[i].IsInvalid())
                 desired[i] = shown_matrix(d, i) * d.offset[i];
-        if (d.down)
+        if (d.down && d.reaction.active)
+            reaction_pose(d, load(d.anchor), desired, false, world);
+        else if (d.down)
             down_pose(d, load(d.anchor), desired, false, world);
         else
             pose(d, load(d.anchor), desired, false, world, nullptr, nullptr);
@@ -3947,14 +4135,17 @@ void hold_limbs(Doll& d) {
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         if (i == kPelvis || d.body[i].IsInvalid())
             continue;
-        Vec3 at = body_matrix(d.body[i]).GetTranslation();
+        const Body* part = read_part(d.body[i]);
+        if (!part)
+            continue;
+        Vec3 at(part->GetPosition());
         Vec3 in = d.over - at;
         in.SetY(0.0f);
         float far_off = in.Length();
         if (far_off < 0.05f)
             continue;
         in /= far_off;
-        Vec3 v = bi.GetLinearVelocity(d.body[i]);
+        Vec3 v = part->GetLinearVelocity();
         float out = -v.Dot(in);
         if (out > 0.3f && !over_floor(d, at)) {
             bi.SetLinearVelocity(d.body[i], v + in * (out + kEdgeReturn));
@@ -3968,7 +4159,7 @@ void hold_limbs(Doll& d) {
    And past the last known floor there is only emptiness: the level is looked
    up again there, and when nothing turns up the body goes no further. */
 void hold_inside(Doll& d) {
-    Vec3 now = body_matrix(d.body[kPelvis]).GetTranslation();
+    Vec3 now = part_position(d, kPelvis);
     if (d.level.IsInvalid()) {
         d.last = now;
         return;
@@ -4026,6 +4217,8 @@ void hold_inside(Doll& d) {
 #include "weapon_physics.inl"
 
 extern "C" void ragdoll_advance(float seconds) {
+    if (seconds > 0 && config_enemy_reactions())
+        age_observations(seconds);
     for (Man& man : g_man)
         man.impact.speed = 0;
     if (g_capture.player && seconds > 0 && (g_capture.age += seconds) > 2.1f)
@@ -4084,6 +4277,10 @@ extern "C" void ragdoll_advance(float seconds) {
             if (d.live && d.built)
                 part_ways(d);
 
+        if (g_balancing)
+            for (Doll& d : g_doll)
+                if (d.live && d.built && d.reaction.active)
+                    balance_step(d);
         g_own_ground.thrown = 0;
         if (ragdoll_player_thrown()) {
             BodyInterface& bi = g_world->GetBodyInterface();
@@ -4092,16 +4289,28 @@ extern "C" void ragdoll_advance(float seconds) {
                 bi.GetLinearVelocity(g_thrown->body[kTorso])) * 0.5f;
         }
         /* Hard hits need substeps of 1/120 s to keep the joints shut. */
-        g_world->Update(kStep, 2, g_temp, g_jobs);
+        JobSystem* jobs = g_jobs;
+        if (g_pool && !g_own_ground.thrown &&
+            g_world->GetNumActiveBodies(EBodyType::RigidBody) >= 6 * RAGDOLL_PARTS)
+            jobs = g_pool;
+        g_world->Update(kStep, 2, g_temp, jobs);
         weapon_sample_step();
         g_ahead += kStep;
         for (Doll& d : g_doll)
-            if (d.live && d.built && d.ragdoll->IsActive())
+            if (d.live && d.built && !d.reaction.active && d.ragdoll->IsActive())
                 hold_inside(d);
         for (Doll& d : g_doll) {
             if (!d.live || !d.built)
                 continue;
             d.age += kStep;
+            if (d.reaction.active) {
+                if (d.ease > 0.0f) {
+                    d.ease -= kStep;
+                    set_limits(d, max(d.ease, 0.0f) / kEase);
+                }
+                balance_result(d);
+                continue;
+            }
             if (d.down && d.rise.player && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
                 d.age < kRiseAt + d.rise.delay) {
                 // Stay fully simulated through the first bounce. Wait
@@ -4150,10 +4359,10 @@ extern "C" void ragdoll_advance(float seconds) {
             }
             if (d.loose > 0.0f && (d.loose -= kStep) <= 0.0f)
                 free_arms(d, false);
-            if (d.age < d.next_log || d.next_log > 6.0f)
+            if (d.age < d.next_log || d.next_log > 6.0f || !config_log())
                 continue;
             RagdollState s;
-            measure(d, s);
+            measure(d, s, false);
             game_log("rag %p t %.1f pelvis %.2f %.2f %.2f low %.2f gap %.3f flex %.0f..%.0f speed %.2f %s",
                 d.character, d.age, s.pelvis[0], s.pelvis[1], s.pelvis[2], s.lowest, s.max_gap,
                 s.min_flex, s.max_flex, s.max_speed, s.awake ? "moving" : "asleep");
@@ -4163,6 +4372,10 @@ extern "C" void ragdoll_advance(float seconds) {
     /* Too slow a machine falls behind: that time is given up. */
     g_ahead = max(g_ahead, 0.0f);
     for (Doll& d : g_doll) {
+        if (d.live && d.down && d.built && d.reaction.active) {
+            follow_reaction(d, seconds);
+            continue;
+        }
         if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready &&
             (d.rise.player || d.age < kRiseAt + d.rise.delay)) {
             bool landing = d.age >= kRiseAt - kLandingLead + d.rise.delay;
@@ -4200,6 +4413,8 @@ extern "C" void ragdoll_hit(void* character, int part, const float velocity[3], 
     push.limit = limit;
     push.part = part;
     if (d.built) {
+        if (!d.down && d.reaction.active && (part == kHead || push.velocity.Length() >= 36.0f))
+            stop_muscles(d);
         apply_hit(d, push);
         return;
     }
@@ -4214,7 +4429,7 @@ extern "C" void ragdoll_corpse_hit(void* character, int part, const float veloci
     if (slot < 0 || part < 0 || part >= RAGDOLL_PARTS)
         return;
     Doll& d = g_doll[slot];
-    if (part != kTorso && part != kPelvis && d.built && !d.body[part].IsInvalid() &&
+    if (!d.reaction.active && part != kTorso && part != kPelvis && d.built && !d.body[part].IsInvalid() &&
         lying(d, body_matrix(d.body[kPelvis]).GetTranslation())) {
         apply_hit(d, { Vec3(velocity[0], velocity[1], velocity[2]), limit, part }, true);
         return;
@@ -4285,6 +4500,8 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
             Vec3 blow = blast(w, pelvis);
             if (blow.IsNearZero() || sheltered(d, w, pelvis))
                 continue;
+            if (!d.down && d.reaction.active && bursting)
+                stop_muscles(d);
             if (bursting)
                 track_throw(d);
             if (w.lift > 0.0f && lying(d, pelvis)) {

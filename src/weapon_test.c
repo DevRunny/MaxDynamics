@@ -1,11 +1,46 @@
-/* Offline inventory and prone fire tests with fake engine callbacks.
+/* Offline inventory, wound and fire tests with fake engine callbacks.
    Link with /Gy and /OPT:REF to omit unused game code. */
 #define game_level_triangles native_level_triangles
+#define ragdoll_bone test_bone
+#define ragdoll_reaction_aim test_aim
+#define ragdoll_reacting test_reacting
+#define ragdoll_downed test_down
 #include "game.c"
 #undef game_level_triangles
+#undef ragdoll_bone
+#undef ragdoll_reaction_aim
+#undef ragdoll_reacting
+#undef ragdoll_downed
 
 static unsigned char actor[0x800], arsenal[64], hands[kHandBytes * 2], pocket[16][32], flags[16];
 static unsigned char image[0x500000];
+static int firing_mask = -1;
+static int knocked_down;
+
+int test_down(void* who) {
+    return who == actor && knocked_down;
+}
+
+int test_reacting(void* who) {
+    return who == actor && firing_mask >= 0;
+}
+int test_aim(void* who, float direction[3]) {
+    if (!test_reacting(who))
+        return -1;
+    if (direction) {
+        direction[0] = .10f;
+        direction[1] = direction[2] = 0;
+    }
+    return firing_mask;
+}
+int test_bone(void* who, const char* name, const float place[12], float m[12]) {
+    if (!test_reacting(who) || (_stricmp(name, "Gun") && _stricmp(name, "Hand-L")))
+        return 0;
+    rooms_identity(m);
+    m[9] = !_stricmp(name, "Gun") ? .25f : -.25f;
+    m[10] = 1.20f;
+    return 1;
+}
 static int failed;
 #define CHECK(x)                                                                                                   \
     do {                                                                                                           \
@@ -278,9 +313,10 @@ static void __fastcall fake_init(void* shot, void* edx, unsigned owner, void* db
 static void __fastcall fake_create(void* sys, void* edx, void* msg, unsigned owner, void* here, const float* from,
                                    const float* at, const float* axes, void* extra) {
     CHECK(sys == system_object && here == room && owner == 123);
-    CHECK(!strcmp((char*)msg + kCreateName, game_weapon_id(actor) == 7 ? "enemy_pumpshotgun" : "enemy_beretta"));
+    CHECK(!strcmp((char*)msg + kCreateName, g_drop_type[weapon_single(game_weapon_id(actor))]));
     gun_init(flying, NULL, owner, skin, here, from, at, axes);
 }
+static int gun_placements;
 static void __fastcall fake_place(void* placed, void* edx, void* r, const float* at, const float* axes) {
     if (placed == actor + kPlacedOff) {
         CHECK(r == room);
@@ -289,10 +325,128 @@ static void __fastcall fake_place(void* placed, void* edx, void* r, const float*
         return;
     }
     CHECK(placed == flying + 0x3d && r == room);
+    ++gun_placements;
     memcpy(flying + kShotAxesOff, axes, 48);
     memcpy(flying + kShotPosOff, at, 12);
 }
 static void __fastcall fake_refresh(void* placed, void* edx) {}
+
+/* Fake the three RTTI descriptors used by the real scene walker. Count the
+   expensive engine calls, not elapsed time on the machine running the test. */
+struct SceneType {
+    void* slots[kSlotGetPosition + 2];
+    void* locator[5];
+    void* hierarchy[4];
+    void* base;
+    void* type;
+    char name[80];
+};
+static void** scene_type(struct SceneType* type, const char* name) {
+    type->slots[0] = type->locator;
+    type->locator[4] = type->hierarchy;
+    type->hierarchy[2] = (void*)1;
+    type->hierarchy[3] = &type->base;
+    type->base = &type->type;
+    type->type = type->name;
+    strcpy_s(type->name + 8, sizeof type->name - 8, name);
+    return type->slots + 1;
+}
+
+static unsigned char scene_mesh[32];
+static int positions, indices;
+static float scene_y;
+static int __fastcall scene_count(void* object, void* edx) { return 1; }
+static void* __fastcall scene_get(void* object, void* edx, int i) { return scene_mesh; }
+static void __fastcall scene_position(void* buffer, void* edx, float* out, int i) {
+    ++positions;
+    out[0] = (i >= 3 ? 5.f : 0.f) + (i % 3 == 2 ? 1.f : 0.f);
+    out[1] = scene_y;
+    out[2] = i % 3 == 1 ? 1.f : 0.f;
+}
+static int __fastcall scene_index(void* buffer, void* edx, int t, int k) {
+    ++indices;
+    return 3 * t + k;
+}
+
+static void scene_test(void) {
+    static struct SceneType solid, vertices, triangles;
+    static unsigned char scene[2][16], object[256], vb[12], tb[12], replacement[12];
+    float center[3] = {0}, out[18], *world = (float*)(object + kWorld);
+    *(void**)(scene[0] + kChild) = *(void**)(scene[1] + kChild) = object;
+    *(void***)object = scene_type(&solid, ".?AVP_VirtualObject@@");
+    *(void***)vb = scene_type(&vertices, ".?AVP_VertexBuffer@@");
+    *(void***)tb = scene_type(&triangles, ".?AVP_TriangleBuffer@@");
+    (*(void***)vb)[kSlotGetPosition] = (void*)scene_position;
+    (*(void***)tb)[kSlotGetVertexIndex] = (void*)scene_index;
+    *(int*)(vb + 8) = 6;
+    *(int*)(tb + 8) = 2;
+    *(void**)(scene_mesh + 0x18) = vb;
+    *(void**)(scene_mesh + 0x1c) = tb;
+    g_mesh_count = scene_count;
+    g_mesh = scene_get;
+    g_calc_world = fake_refresh;
+    rooms_identity(world);
+    geometry_reset(scene[0]);
+    /* A limited first query must not truncate the next body's mesh. */
+    CHECK(native_level_triangles(actor, NULL, 0, center, 8, out, 1) == 1 && out[0] == 0);
+    CHECK(positions == 6 && indices == 3);
+    center[0] = 5;
+    CHECK(native_level_triangles(skin, NULL, 0, center, 1, out, 2) == 1 && out[0] == 5);
+    CHECK(native_level_triangles(actor, NULL, 0, center, 8, out, 2) == 2 && out[0] == 0 && out[9] == 5);
+    CHECK(positions == 6 && indices == 6);
+    *(void**)(scene[0] + kChild) = NULL;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 8, out, 2) == 0);
+    *(void**)(scene[0] + kChild) = object;
+
+    /* Rotation without translation, buffer replacement, a new pass and a
+       new scene must all read fresh data, even at the same object address. */
+    world[0] = world[8] = -1;
+    center[0] = -5;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 1, out, 2) == 1 && out[0] == -5);
+    memcpy(replacement, vb, sizeof vb);
+    *(void**)(scene_mesh + 0x18) = replacement;
+    scene_y = .25f;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 1, out, 2) == 1 && out[1] == .25f);
+    geometry_pass();
+    center[1] = scene_y = -4.f; /* now entirely outside the previous bounds */
+    CHECK(native_level_triangles(actor, NULL, 0, center, 1, out, 2) == 1 && out[1] == -4.f);
+    geometry_reset(scene[1]);
+    center[1] = scene_y = .75f;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 1, out, 2) == 1 && out[1] == .75f);
+    CHECK(positions == 30 && indices == 30);
+
+    /* The same small object touches only one query's body. */
+    *(int*)(replacement + 8) = 3;
+    *(int*)(tb + 8) = 1;
+    center[0] = 0;
+    center[1] = scene_y;
+    g_player = actor;
+    *(float*)(actor + kHealthOff) = 1;
+    CHECK(native_level_triangles(actor, center, 1, center, 2, out, 2) == 0);
+    CHECK(native_level_triangles(skin, NULL, 0, center, 2, out, 2) == 1);
+    CHECK(positions == 33 && indices == 33);
+    *(void**)(object + kName) = "M79";
+    CHECK(native_level_triangles(skin, NULL, 0, center, 2, out, 2) == 0);
+    *(void**)(object + kName) = NULL;
+    geometry_pass();
+    g_geometry.faces = kLevelFaces;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 2, out, 2) == 1);
+    CHECK(native_level_triangles(actor, NULL, 0, center, 2, out, 2) == 1);
+    CHECK(positions == 36 && indices == 39);
+    geometry_pass();
+    g_geometry.vertices = kVertices;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 2, out, 2) == 1);
+    CHECK(native_level_triangles(actor, NULL, 0, center, 2, out, 2) == 1);
+    CHECK(positions == 42 && indices == 45);
+    geometry_reset(NULL);
+    CHECK(native_level_triangles(actor, NULL, 0, center, 2, out, 2) == 0);
+    g_player = NULL;
+    g_mesh_count = NULL;
+    g_mesh = NULL;
+    g_calc_world = NULL;
+    if (!failed)
+        puts("scene geometry reuse, per-body filters, invalidation and capacity test ok");
+}
 static void __fastcall fake_expire(void* p, void* edx, int stop) {
     CHECK((p == flying || p == bullet) && stop);
     if (p == flying)
@@ -453,13 +607,9 @@ static void shotgun_idle_test(float from[3], float way[3]) {
     guns_clear();
 }
 
-static void drop_test(void) {
-    int i;
-    unsigned char message[0x60] = {0};
-    unsigned char camera[1024] = {0};
-    float line[3] = {0, 1.2f, -1}, way[3] = {0, 0, 1}, m[12];
+static void weapon_scene(int id) {
     float bounds[] = {-30, -2, -30, 30, 30, 30};
-    setup(3);
+    setup(id);
     g_weapon_enabled = 1;
     g_gun_init = fake_init;
     g_create_projectile = g_gun_create = fake_create;
@@ -483,6 +633,14 @@ static void drop_test(void) {
     *(void**)system_object = vtable;
     *(void**)(vtable + 0x2c) = (void*)fake_create;
     gun_load_clip(arsenal, 0, 3);
+}
+
+static void drop_test(void) {
+    int i;
+    unsigned char message[0x60] = {0};
+    unsigned char camera[1024] = {0};
+    float line[3] = {0, 1.2f, -1}, way[3] = {0, 0, 1}, m[12];
+    weapon_scene(3);
     gun_ray_begin(bullet, NULL, 1, line, way);
     CHECK(!gun_hit(actor, NULL, "Hand-R") && !g_gun_count);
     CHECK(gun_hit(actor, NULL, "Gun"));
@@ -495,6 +653,12 @@ static void drop_test(void) {
     }
     CHECK(g_gun_count == 1 && weapon_pose(0, m));
     CHECK(m[11] > 1 && !consumed);
+    gun_placements = 0;
+    CHECK(gun_move_model(&g_drop[0], m) && !gun_placements);
+    *(float*)(flying + kShotAxesOff) += .01f;
+    CHECK(gun_move_model(&g_drop[0], m) && gun_placements == 1);
+    *(float*)(flying + kShotPosOff) += .01f;
+    CHECK(gun_move_model(&g_drop[0], m) && gun_placements == 2);
     memcpy(actor + kPlaceOff + 36, m + 9, 12);
     *(float*)(actor + kPlaceOff + 40) = kStands;
     for (i = 0; i < 5; i++) {
@@ -572,16 +736,272 @@ static void drop_test(void) {
     }
 }
 
+static int damages, invulnerable;
+static int __fastcall hit_native(void* who, void* edx, float amount, int type, void* shooter, void* bone) {
+    CHECK(who == actor && shooter == image);
+    if (!invulnerable)
+        *(float*)(actor + kHealthOff) -= amount;
+    ++damages;
+    return 17;
+}
+
+static void enemy_scene(int id) {
+    guns_clear();
+    weapon_scene(id);
+    damages = invulnerable = 0;
+    g_bullet = hit_native;
+    g_player = image;
+    *(int*)(image + kWeaponOff) = 3;
+    *(float*)(actor + kHealthOff) = 100;
+    if (weapon_single(id) != id)
+        gun_load_clip(arsenal, 1, 7);
+    *(int*)pocket[weapon_single(id)] = 22;
+}
+
+static void hit_arm(const char* bone, float damage, int type) {
+    void* label[2] = {NULL, (void*)bone};
+    float line[3] = {.25f, 1.2f, -1}, way[3] = {0, 0, 1};
+    int calls = damages, gun = !strcmp(bone, "Gun");
+    float hp = *(float*)(actor + kHealthOff);
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(bullet_detour(actor, NULL, damage, type, image, label) == (gun ? 0 : 17));
+    CHECK(damages == calls + !gun);
+    CHECK(*(float*)(actor + kHealthOff) == hp - (gun || invulnerable ? 0 : damage));
+}
+
+static int playback;
+static void __fastcall capture_play(void* anims, void* edx, void* lower, void* upper, int keep, int turn) {
+    unsigned char *lo = lower, *hi = upper;
+    CHECK(keep == 1 && turn == 2);
+    playback = lo[kChoiceStarts] + 2 * lo[kChoiceSpeaks] + 4 * hi[kChoiceStarts] + 8 * hi[kChoiceSpeaks];
+}
+
+static void play_pair(void* anims, int lower, int upper, int event, int expected) {
+    unsigned char lo[kChoiceBytes] = {0}, hi[kChoiceBytes] = {0};
+    lo[kChoiceStarts] = hi[kChoiceStarts] = lo[kChoiceSpeaks] = hi[kChoiceSpeaks] = 1;
+    memcpy(lo + kChoiceNumber, &lower, 4);
+    memcpy(lo + kChoiceMessageNumber, &lower, 4);
+    memcpy(hi + kChoiceNumber, &upper, 4);
+    memcpy(hi + kChoiceMessageNumber, &event, 4);
+    playback = -1;
+    play_detour(anims, NULL, lo, hi, 1, 2);
+    CHECK(playback == expected);
+    CHECK(lo[kChoiceStarts] && hi[kChoiceStarts] && lo[kChoiceSpeaks] && hi[kChoiceSpeaks]);
+}
+
+static void hurt_animation_test(void) {
+    static unsigned char nodes[6][0x130];
+    void* anims = image + 100;
+    g_play = capture_play;
+    for (int enabled = 0; enabled < 2; ++enabled) {
+        enemy_scene(enabled ? 7 : 3);
+        g_weapon_enabled = enabled;
+        *(void**)(actor + kAnimsOff) = anims;
+        *(void**)(actor + kSkelOff) = nodes[0];
+        *(void**)(nodes[0] + kListOff) = nodes[1];
+        *(void**)(nodes[1] + 0x11C) = nodes[2];
+        *(void**)(nodes[2] + 4) = nodes[3];
+        *(void**)(nodes[3] + kListOff) = nodes[4];
+        *(void**)nodes[4] = nodes[5];
+        *(void**)(nodes[5] + kName) = "test skeleton";
+        play_pair(anims, 47, 47, 47, 15);
+        firing_mask = 0;
+        hit_arm("LoArm-L", 1, 0);
+        CHECK(game_weapon_id(actor) == (enabled ? 7 : 3));
+        play_pair(anims, 47, 47, 47, 0);
+        play_pair(anims, 48, 45, 45, 12);
+        play_pair(anims, 12, 118, 45, 11); // preserve an unrelated shot message
+        play_pair(anims, 12, 45, 118, 7); // late pain message during a shot
+        firing_mask = -1;
+        knocked_down = 1;
+        for (int frame = 0; frame < 135; ++frame)
+            age_physical_hits(1.f / 60);
+        knocked_down = 0;
+        play_pair(anims, 187, 188, 188, 0);
+        age_physical_hits(.1f);
+        play_pair(anims, 12, 257, 257, 3);
+        play_pair(anims, 258, 12, 12, 12);
+        play_pair(image + 101, 47, 47, 47, 15);
+        play_pair(anims, 2, 45, 45, 15);
+        age_physical_hits(.2f);
+        play_pair(anims, 47, 47, 47, 15);
+        firing_mask = 1;
+        remember_physical_hit(actor);
+        ++*(unsigned*)(actor + kIdOff); // address reused
+        play_pair(anims, 47, 47, 47, 15);
+        remember_physical_hit(actor);
+        *(float*)(actor + kHealthOff) = 0;
+        play_pair(anims, 47, 47, 47, 15);
+        firing_mask = -1;
+    }
+    g_play = NULL;
+    guns_clear();
+    if (!failed)
+        puts("reaction playback across fall, recovery and staggered layers test ok");
+}
+
+static void injury_test(void) {
+    int id, side;
+    float line[3] = {.25f, 1.2f, -1}, way[3] = {0, 0, 1};
+    enemy_scene(3);
+    hit_arm("Torso", 10, 0);
+    hit_arm("Hand-L", 10, 0);
+    hit_arm("Hand-R", 5, 4); // explosion
+    CHECK(!g_gun_count && game_weapon_id(actor) == 3);
+    hit_arm("Hand-R", 1, 0);
+    CHECK(g_gun_count == 1 && g_drop[0].ammo == 3 && !game_weapon_id(actor));
+    enemy_scene(7);
+    hit_arm("Hand-L", 60, 0); // support hand on the fore-end
+    hit_arm("UpArm-R", 10, 0);
+    CHECK(!g_gun_count && game_weapon_id(actor) == 7);
+    guns_frame(.13f);
+    hit_arm("LoArm-R", 5, 1);
+    CHECK(!g_gun_count);
+    hit_arm("LoArm-R", 5, 1);
+    CHECK(g_gun_count == 1 && !game_weapon_id(actor));
+    enemy_scene(3);
+    hit_arm("UpArm-R", 12, 0);
+    CHECK(g_gun_count == 1);
+    enemy_scene(3);
+    policy_flight_begin(bullet, line, 1, 0, way);
+    hit_arm("LoArm-R", 5, 0);
+    hit_arm("LoArm-R", 5, 0); // repeated message from the same projectile
+    policy_flight_end(NULL, NULL);
+    CHECK(!g_gun_count && damages == 2);
+    enemy_scene(3);
+    skin[kAutoAimTarget] = 0;
+    hit_arm("Hand-R", 5, 0);
+    CHECK(!g_gun_count && game_weapon_id(actor) == 3);
+    for (id = 4; id <= 9; id += 5)
+        for (side = 0; side < 2; ++side) {
+            enemy_scene(id);
+            hit_arm("LoArm-L", 5, 0);
+            hit_arm("LoArm-R", 5, 0);
+            CHECK(!g_gun_count && game_weapon_id(actor) == id);
+            hit_arm(side ? "hand-l" : "Hand-R", 3, 0);
+            CHECK(g_gun_count == 1 && g_drop[0].hand == side && g_drop[0].ammo == (side ? 7 : 3));
+            CHECK(game_weapon_id(actor) == id - 1 && gun_clip(arsenal, 0) == (side ? 3 : 7));
+            CHECK(*(int*)pocket[id - 1] == 22);
+        }
+    enemy_scene(3);
+    hit_arm("Gun", 10, 0);
+    CHECK(g_gun_count == 1 && !game_weapon_id(actor));
+    enemy_scene(3);
+    invulnerable = 1;
+    hit_arm("Hand-R", 10, 0);
+    CHECK(!g_gun_count);
+    invulnerable = 0;
+    hit_arm("Hand-R", 100, 0);
+    CHECK(!g_gun_count); // death owns its separate drop
+    enemy_scene(3);
+    g_weapon_enabled = 0;
+    hit_arm("Hand-R", 10, 0);
+    CHECK(!g_gun_count && gun_clip(arsenal, 0) == 3);
+    g_weapon_enabled = 1;
+    guns_clear();
+}
+
+/* Fake the native tick spending a round before CreateProjectile, then check
+   the real detours, including the early stop before an unsupported shot. */
+enum { FireBoth, FireBlocked, Reload, SwitchGun, UnknownHand, DoubleEvent, FreeShot };
+static int fire_mode, fired, ticks;
+static void __fastcall fire_create(void* sys, void* edx, void* msg, unsigned owner, void* here, const float* from,
+                                   const float* at, const float* axes, void* extra) {
+    float* v = (float*)(bullet + kShotWayOff);
+    fired |= from[0] < 0 ? 2 : 1;
+    v[0] = v[1] = 0;
+    v[2] = 100;
+    gun_init(bullet, NULL, owner, skin, here, from, at, axes);
+    CHECK(firing_mask < 0 ? v[0] == 0 : (v[0] > 9.f && v[0] < 10.f));
+    CHECK(fabsf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2] - 10000.f) < .02f);
+}
+static void __fastcall fire_tick(void* who, void* edx, void* time) {
+    unsigned char msg[0x60] = {0};
+    float m[12];
+    int side;
+    ++ticks;
+    *(void**)msg = image + kCreateMessageVtableRva;
+    strcpy_s((char*)msg + kCreateName, 28, "bullet_beretta");
+    rooms_identity(m);
+    m[10] = 1.2f;
+    for (side = 0; side < 2; ++side) {
+        if (fire_mode != FireBoth && side != 1)
+            continue;
+        m[9] = fire_mode == UnknownHand ? 0 : (side ? -.25f : .25f);
+        if (fire_mode != FreeShot)
+            gun_load_clip(arsenal, side, gun_clip(arsenal, side) - 1);
+        gun_create(system_object, NULL, msg, 123, room, m + 9, m + 9, m, NULL);
+        if (fire_mode == DoubleEvent)
+            gun_create(system_object, NULL, msg, 123, room, m + 9, m + 9, m, NULL);
+    }
+    if (fire_mode == Reload)
+        --*(int*)pocket[3];
+    if (fire_mode == SwitchGun)
+        *(int*)(actor + kWeaponOff) = 5;
+}
+static void fire_case(int enabled, int mask, int mode, int allowed, int right, int left) {
+    enemy_scene(4);
+    g_weapon_enabled = enabled;
+    g_gun_create = fire_create;
+    firing_mask = mask;
+    fire_mode = mode;
+    fired = ticks = 0;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(!g_gun_turn && !g_request && fired == allowed);
+    CHECK(ticks == (mask != 0) && (mask || actor[kUpdateEquipment]));
+    CHECK(gun_clip(arsenal, 0) == right && gun_clip(arsenal, 1) == left);
+    CHECK(*(int*)pocket[3] == 22 - (mode == Reload));
+}
+static void reaction_fire_test(void) {
+    struct GunOwner* aiming = NULL;
+    g_gun_fire_ready = g_knock_enabled = 1;
+    g_character_tick = fire_tick;
+    fire_case(1, -1, FireBoth, 3, 2, 6);
+    fire_case(1, 0, FireBoth, 0, 3, 7);
+    fire_case(1, 1, FireBoth, 1, 2, 7);
+    fire_case(1, 2, FireBoth, 2, 3, 6);
+    fire_case(0, 2, FireBoth, 2, 3, 6);
+    fire_case(1, 3, FireBoth, 3, 2, 6);
+    fire_case(1, 1, FireBlocked, 0, 3, 7);
+    fire_case(1, 1, FreeShot, 0, 3, 7);
+    fire_case(1, 1, Reload, 0, 3, 6);
+    fire_case(1, 1, SwitchGun, 0, 3, 6);
+    fire_case(1, 1, UnknownHand, 0, 3, 6);
+    fire_case(1, 1, DoubleEvent, 0, 3, 6);
+    enemy_scene(9);
+    gun_load_clip(arsenal, 0, 0);
+    CHECK(gun_pause_reaction(actor, &aiming) && !aiming);
+    enemy_scene(7);
+    firing_mask = 0;
+    CHECK(gun_pause_reaction(actor, &aiming) && !aiming);
+    firing_mask = 1;
+    CHECK(!gun_pause_reaction(actor, &aiming) && aiming);
+    if (aiming)
+        aiming->draw = .3f;
+    CHECK(gun_pause_reaction(actor, &aiming) && !aiming);
+    enemy_scene(3);
+    g_gun_fire_ready = 0;
+    CHECK(gun_pause_reaction(actor, &aiming) && !aiming);
+    firing_mask = -1;
+    CHECK(!gun_pause_reaction(actor, &aiming) && !aiming);
+    g_knock_enabled = 0;
+    g_character_tick = NULL;
+    guns_clear();
+    if (!failed)
+        puts("weapon wounds, single-hand fire, aim and blocked-shot accounting test ok");
+}
+
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
     CHECK(!config_weapon_physics());
+    scene_test();
     prone_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
         return 1;
     CHECK(WritePrivateProfileStringW(L"WeaponPhysics", L"Enabled", L"1", ini));
     config_load(ini);
-    DeleteFileW(ini);
     if (!config_weapon_physics()) {
+        DeleteFileW(ini);
         puts("could not enable weapon physics for inventory tests");
         return 1;
     }
@@ -649,6 +1069,13 @@ int main(void) {
     item.retired = 1;
     CHECK(!gun_receive(&item, actor));
     drop_test();
+    CHECK(WritePrivateProfileStringW(L"EnemyReactions", L"Enabled", L"1", ini));
+    config_load(ini);
+    DeleteFileW(ini);
+    CHECK(config_enemy_reactions());
+    hurt_animation_test();
+    injury_test();
+    reaction_fire_test();
     if (!failed)
         puts("weapon inventory and recovery test ok");
     return failed;

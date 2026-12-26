@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet('Install', 'Uninstall')]
     [string]$Action = 'Install',
     [string]$GameDir = '',
@@ -9,23 +9,26 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $Root = $PSScriptRoot
 
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.Application]::EnableVisualStyles()
+if (-not $Quiet) {
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+}
 
 function Show-Note([string]$Text, [string]$Icon) {
     Write-Host $Text
     if ($Quiet) { return }
     [void][System.Windows.Forms.MessageBox]::Show(
         $Text,
-        'MaxRagdolls',
+        'MaxDynamics',
         [System.Windows.Forms.MessageBoxButtons]::OK,
         $Icon
     )
 }
 
 function Test-OurDll([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    if ((Get-Item -LiteralPath $Path).VersionInfo.ProductName -eq 'MaxRagdolls') { return $true }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $product = (Get-Item -LiteralPath $Path -Force).VersionInfo.ProductName
+    if ($product) { return $product -in @('MaxDynamics', 'MaxRagdolls') }
     # Builds from before the file said what it is carry this mark instead.
     $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Path))
     return $text.Contains('MaxRagdolls-1')
@@ -96,7 +99,7 @@ function Select-GameFolder([string]$Initial, [string]$Title) {
         if ($resolved) { return $resolved }
         [void][System.Windows.Forms.MessageBox]::Show(
             "There is no maxpayne.exe in this folder.`nChoose the game folder.",
-            'MaxRagdolls',
+            'MaxDynamics',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
         )
@@ -107,46 +110,60 @@ function Select-GameFolder([string]$Initial, [string]$Title) {
 # The installer no longer does it: the Steam executable, as shipped, answers a
 # changed header with "Steam Error".
 function Clear-LargeAddress([string]$GameDir) {
-    # The mark was once named ragdolls.laa.
-    $marks = @('MaxRagdolls.laa', 'ragdolls.laa') | ForEach-Object { Join-Path $GameDir $_ } |
-        Where-Object { Test-Path -LiteralPath $_ }
+    $marks = @('MaxDynamics.laa', 'MaxRagdolls.laa', 'ragdolls.laa') | ForEach-Object { Join-Path $GameDir $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
     $exe = Join-Path $GameDir 'maxpayne.exe'
     if (-not $marks) { return }
-    if (-not (Test-Path -LiteralPath $exe)) { return }
+    if (-not (Test-GameExe $exe)) { return }
     $bytes = [System.IO.File]::ReadAllBytes($exe)
+    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { return }
     $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($pe -lt 64 -or $pe -gt $bytes.Length - 24 -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { return }
     $chars = [BitConverter]::ToUInt16($bytes, $pe + 22)
-    $chars = $chars -band (-bnot 0x20)
-    $bytes[$pe + 22] = [byte]($chars -band 0xFF)
-    $bytes[$pe + 23] = [byte](($chars -shr 8) -band 0xFF)
-    [System.IO.File]::WriteAllBytes($exe, $bytes)
+    if ($chars -band 0x20) {
+        $bytes[$pe + 22] = [byte]($chars -band 0xDF)
+        [System.IO.File]::WriteAllBytes($exe, $bytes)
+        Write-Host 'The large-address flag has been removed from maxpayne.exe.'
+    }
     $marks | ForEach-Object { Remove-Item -LiteralPath $_ -Force }
-    Write-Host 'The large-address flag has been removed from maxpayne.exe.'
 }
 
-$initial = Find-SteamGame
-if (-not $GameDir) {
+if (-not $GameDir -and -not $Quiet) {
     $prompt = if ($Action -eq 'Uninstall') {
-        'Choose the Max Payne folder to remove MaxRagdolls from'
+        'Choose the Max Payne folder to remove MaxDynamics from'
     } else {
         'Choose the Max Payne folder (the one with maxpayne.exe)'
     }
-    $GameDir = Select-GameFolder $initial $prompt
+    $GameDir = Select-GameFolder (Find-SteamGame) $prompt
 }
 $GameDir = Resolve-GameDir $GameDir
 if (-not $GameDir) {
-    Show-Note 'No game folder was chosen.' ([System.Windows.Forms.MessageBoxIcon]::Information)
+    Show-Note 'No game folder was chosen.' 'Information'
     exit 1
+}
+$GameDir = (Get-Item -LiteralPath $GameDir).FullName
+$dest = Join-Path $GameDir 'd3d8.dll'
+# Keep the proxy's search order. A previous installation can still be using
+# either old name. Preserve these files in place during an upgrade.
+$backupNames = @('d3d8.MaxDynamics-backup.dll', 'd3d8.MaxRagdolls-backup.dll', 'd3d8.ragdolls-backup.dll')
+$exists = Test-Path -LiteralPath $dest
+if ($exists) {
+    $item = Get-Item -LiteralPath $dest -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Show-Note "Cannot replace a directory or link at `"$dest`". Nothing has been changed." 'Error'
+        exit 1
+    }
 }
 
 if ($Action -eq 'Uninstall') {
-    $dest = Join-Path $GameDir 'd3d8.dll'
-    $backup = Join-Path $GameDir 'd3d8.MaxRagdolls-backup.dll'
-    if (-not (Test-Path -LiteralPath $backup)) {
-        $backup = Join-Path $GameDir 'd3d8.ragdolls-backup.dll'
-    }
     if (Test-OurDll $dest) {
-        if (Test-Path -LiteralPath $backup) {
+        $backup = $backupNames | ForEach-Object { Join-Path $GameDir $_ } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($backup) {
+            if ((Get-Item -LiteralPath $backup -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Show-Note "The backup is a link. Restore it manually from `"$backup`". Nothing has been changed." 'Error'
+                exit 1
+            }
             Move-Item -LiteralPath $backup -Destination $dest -Force
             Write-Host 'The previous d3d8.dll has been restored.'
         } else {
@@ -157,29 +174,49 @@ if ($Action -eq 'Uninstall') {
         Write-Host 'The game folder has no d3d8.dll of this mod.'
     }
     Clear-LargeAddress $GameDir
-    Show-Note "MaxRagdolls has been removed.`n$GameDir" ([System.Windows.Forms.MessageBoxIcon]::Information)
+    Show-Note "MaxDynamics has been removed.`n$GameDir" 'Information'
     exit 0
 }
 
 $dll = Join-Path $Root 'd3d8.dll'
 if (-not (Test-OurDll $dll)) {
-    Show-Note 'There is no built d3d8.dll in the mod folder. Run build.cmd first.' ([System.Windows.Forms.MessageBoxIcon]::Error)
+    Show-Note 'There is no built d3d8.dll in the mod folder. Run build.cmd first.' 'Error'
     exit 1
 }
 $exe = Join-Path $GameDir 'maxpayne.exe'
 if (-not (Test-GameExe $exe)) {
-    Show-Note "This maxpayne.exe does not look like Max Payne 1.05.`nNothing has been changed." ([System.Windows.Forms.MessageBoxIcon]::Error)
+    Show-Note "This maxpayne.exe does not look like Max Payne 1.05.`nNothing has been changed." 'Error'
     exit 1
 }
 
-$dest = Join-Path $GameDir 'd3d8.dll'
-$backup = Join-Path $GameDir 'd3d8.MaxRagdolls-backup.dll'
-$older = Join-Path $GameDir 'd3d8.ragdolls-backup.dll'
-if ((Test-Path -LiteralPath $dest) -and -not (Test-OurDll $dest) -and -not (Test-Path -LiteralPath $backup) `
-        -and -not (Test-Path -LiteralPath $older)) {
-    Copy-Item -LiteralPath $dest -Destination $backup -Force
-    Write-Host 'The previous d3d8.dll is saved as d3d8.MaxRagdolls-backup.dll.'
+if ($exists -and -not (Test-OurDll $dest)) {
+    $backup = Join-Path $GameDir $backupNames[0]
+    if (Test-Path -LiteralPath $backup) {
+        $item = Get-Item -LiteralPath $backup -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath $backup).Hash) {
+            Show-Note "The existing d3d8.dll differs from $($backupNames[0]) or the backup path is in use.`nKeep both files safe and free the backup path before installing MaxDynamics. Nothing has been changed." 'Error'
+            exit 1
+        }
+    } else {
+        [IO.File]::Copy($dest, $backup, $false)
+        Write-Host "The previous d3d8.dll is saved as $($backupNames[0])."
+    }
 }
-Copy-Item -LiteralPath $dll -Destination $dest -Force
-Show-Note "MaxRagdolls has been installed.`n$GameDir`n`nIf the game is running, close it and start it again." ([System.Windows.Forms.MessageBoxIcon]::Information)
+# Stage on the same volume. Replacing the directory entry also preserves
+# wrappers installed as hard links to a shared DLL.
+if ($dll -ne $dest) {
+    $stage = Join-Path $GameDir ([IO.Path]::GetRandomFileName())
+    [IO.File]::Copy($dll, $stage, $false)
+    try {
+        if ($exists) {
+            [IO.File]::Replace($stage, $dest, [NullString]::Value)
+        } else {
+            [IO.File]::Move($stage, $dest)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
+    }
+}
+Show-Note "MaxDynamics has been installed.`n$GameDir`n`nIf the game is running, close it and start it again." 'Information'
 exit 0
