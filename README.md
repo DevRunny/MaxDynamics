@@ -1,6 +1,6 @@
 # MaxRagdolls
 
-Ragdoll physics, shoot dodge collisions and knockdowns for Max Payne (2001).
+Ragdoll and weapon physics, shoot dodge collisions and knockdowns for Max Payne (2001).
 
 [![Build](../../actions/workflows/release.yml/badge.svg)](../../actions/workflows/release.yml)
 ![Max Payne 1.05 (Steam)](https://img.shields.io/badge/Max%20Payne-1.05%20Steam-b22222)
@@ -16,6 +16,8 @@ Ragdoll physics, shoot dodge collisions and knockdowns for Max Payne (2001).
 
 ## Features
 
+- With [weapon physics](#enemy-weapon-physics) enabled, shoot a gun out of an enemy's hand, knock it across the floor with a second shot or catch it in midair.
+- Disarmed enemies draw a spare or run for a dropped weapon. Each gun keeps the rounds left in its magazine.
 - Enemies and Max fall as ragdolls when they die.
 - Shots into bodies on the ground move the struck limb and can produce blood effects. Fatal shots keep their original force.
 - Explosions throw bodies into the air, including those already on the ground.
@@ -45,7 +47,8 @@ You need the Steam version of Max Payne (1.05).
 If a fix installed later replaces `d3d8.dll`, repeat these steps. Other mods
 that come as `d3d8.dll`, apart from graphics wrappers, are not compatible.
 
-To update, overwrite `d3d8.dll`. Do not rename the old one.
+To update, replace the mod's `d3d8.dll` and keep your `MaxRagdolls.ini`.
+Weapon physics stays off unless you set `Enabled=1` under `[WeaponPhysics]`.
 
 To uninstall, delete `d3d8.dll` and rename the backup back, if you have one.
 
@@ -65,7 +68,7 @@ take priority. Restart the game after editing the file.
 | `[Body]` | `Gravity` | `1.0` | 0.2 to 3 | Higher values make bodies fall faster. |
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the explosion animation before the ragdoll starts. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. A bullet or grenade ends it early. |
-| `[WeaponPhysics]` | `Enabled` | `1` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
+| `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
 | `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock enemies down on contact during a roll, jump, shoot dodge or when an explosion throws Max into them. Works at normal speed and in slow motion. |
@@ -100,25 +103,29 @@ work independently at any FPS. Shoot dodges default to double height.
 Set `ShootDodgeHeight=1.0` for the original height. Ordinary jumps use
 `JumpHeight` even during bullet time. Rolls and blast reactions are unaffected.
 
-### Enemy weapon physics (experimental)
+### Enemy weapon physics
+
+This experimental feature is **off by default**. To enable it, edit or
+add this section in `MaxRagdolls.ini` and restart the game.
 
 ```ini
 [WeaponPhysics]
 Enabled=1
 ```
 
-Shoot a gun in an enemy's hand to disarm them. A hit on the gun alone
-costs no health. A second bullet can spin or push the dropped gun, even
-in bullet time. Weapons placed by the level keep their original behaviour.
+A hit on the gun alone disarms the enemy without dealing damage.
+Guns knocked loose or dropped on death react to bullets in midair and
+on the ground, even in bullet time. Weapons placed by level designers
+keep their original behaviour.
 
 Max can catch the gun in flight. Its previous owner can catch a rebound
 after it leaves their reach. An enemy with a spare draws it using the
 game's weapon animation. Losing one of a pair leaves the other in hand.
-An enemy who loses their last gun turns and runs to recover it. They
-can also take a nearby loaded weapon dropped by another enemy once it
-lands. Each pursuer picks a separate target. If Max gets there first,
-the enemy looks for another gun or moves to cover. The search covers
-up to eight metres within the same room.
+An enemy who loses their last gun turns and runs to recover it. Wounded
+enemies resume the chase after reacting to the hit. They can also take a
+loaded gun dropped by another enemy once it lands. The search covers up
+to eight metres within the same room. If Max gets there first, the enemy
+looks for another gun or tries to reach cover.
 
 Each drop carries its remaining magazine. Max takes as many rounds as
 will fit. If his ammunition is full he can still collect a missing gun

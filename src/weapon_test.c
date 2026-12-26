@@ -388,6 +388,17 @@ static void drop_test(void) {
 }
 
 int main(void) {
+    wchar_t folder[MAX_PATH], ini[MAX_PATH];
+    CHECK(!config_weapon_physics());
+    if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
+        return 1;
+    CHECK(WritePrivateProfileStringW(L"WeaponPhysics", L"Enabled", L"1", ini));
+    config_load(ini);
+    DeleteFileW(ini);
+    if (!config_weapon_physics()) {
+        puts("could not enable weapon physics for inventory tests");
+        return 1;
+    }
     struct GunOwner chase = {0};
     CHECK(!gun_stalled(&chase, 2.46f, .25f));
     CHECK(!gun_stalled(&chase, 6.99f, .75f));

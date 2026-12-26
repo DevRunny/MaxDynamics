@@ -29,8 +29,8 @@ static const char kDefaults[] =
     "ShootDodgeHeight=2.0\r\n"
     "\r\n"
     "[WeaponPhysics]\r\n"
-    "; Enemy weapon drops, disarming, magazine tracking and recovery. 0 restores the game's handling.\r\n"
-    "Enabled=1\r\n"
+    "; 1 enables physical weapon drops, disarming, magazine tracking and enemy pickups.\r\n"
+    "Enabled=0\r\n"
     "\r\n"
     "[ShootDodge]\r\n"
     "; 1 makes Max brace and bounce slightly off walls and furniture in slow motion.\r\n"
@@ -101,7 +101,7 @@ static float g_burn_time = 2.5f;
 static int g_high_fps_fix = 1;
 static float g_jump_height = 1.0f;
 static float g_shoot_dodge_height = 2.0f;
-static int g_weapon_physics = 1;
+static int g_weapon_physics;
 static int g_shoot_dodge;
 static int g_active_ragdoll;
 static int g_knockdown;
@@ -143,7 +143,7 @@ void config_load(const wchar_t* path) {
         CloseHandle(file);
     }
     g_log = number(path, L"Log", L"Enabled", 0.0f) != 0.0f;
-    g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 1.0f) == 1.0f;
+    g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 0.0f) == 1.0f;
     g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
     g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
     g_knockdown = number(path, L"Knockdown", L"Enabled", 0.0f) == 1.0f;

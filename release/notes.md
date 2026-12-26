@@ -1,23 +1,28 @@
-Ragdoll physics for Max Payne (2001), Steam version 1.05.
+Ragdoll and weapon physics for Max Payne (2001), Steam version 1.05.
 
-**JPEG fix** prevents `Failed to decode JPG image` on modern CPUs. Always on.
+### Weapon physics in 1.3.0
 
-### New in 1.2.0
+Shoot a gun out of an enemy's hand, catch it in midair or send it sliding across the floor with another shot.
 
-**High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without a frame cap. Enabled by default (`HighFPSFix=1`).
+**Off by default.** To enable weapon physics, edit or add this section in `MaxRagdolls.ini` and restart the game.
 
-- Adjust jump heights independently at any FPS. Defaults are `JumpHeight=1.0` and `ShootDodgeHeight=2.0`. Set both to `1.0` for original heights.
-- Max can brace and rebound off walls and furniture while firing. Active Ragdoll uses Jolt Physics to move his joints on impact.
-- Max can knock down several enemies in a roll, jump or shoot dodge, or when a blast throws him into them. A direct grenade hit can knock an enemy down before detonation.
-- Grenades, M79 rounds and exploding objects can knock down survivors. The camera follows Max through landing and recovery. Falls over 5 m can deal extra damage.
-- Characters get up according to their landing pose. Backpacks stay attached. Enemies killed mid-rise fall from their current pose.
-- Shots into bodies on the ground move the part hit and can produce blood effects. Fatal shots retain their original force.
+```ini
+[WeaponPhysics]
+Enabled=1
+```
 
-The eight options under `[ShootDodge]` and `[Knockdown]` default to off. See `MaxRagdolls.txt` for examples.
+- A shot that hits only the gun deals no damage. With paired Berettas or Ingrams, only the gun you hit drops.
+- Enemies draw a spare or turn and run for a weapon. Even wounded enemies can recover their own gun or pick up a loaded one dropped nearby.
+- Guns keep the rounds left in their magazines. Guns dropped on death also react to bullets. Weapons placed by level designers keep their original behaviour.
+
+### Built-in fixes
+
+- **JPEG fix** prevents `Failed to decode JPG image` on modern CPUs. Always on.
+- **High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without a frame cap. Enabled by default.
 
 ### Update
 
-Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Missing settings use the defaults. The old `MaxFPS` setting is ignored.
+Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Existing settings take priority. If the INI has no `[WeaponPhysics]` section, weapon physics stays off.
 
 ### Install
 
