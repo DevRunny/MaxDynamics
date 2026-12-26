@@ -1,19 +1,19 @@
 Ragdoll and weapon physics for Max Payne (2001), Steam version 1.05.
 
-### Weapon physics in 1.3.0
+### Prone fire in 1.4.0
 
-Shoot a gun out of an enemy's hand, catch it in midair or send it sliding across the floor with another shot.
+Hold fire as Max lands after a shoot dodge to keep shooting from the ground. You can aim in any direction. Slow motion ends at the usual time.
 
-**Off by default.** To enable weapon physics, edit or add this section in `MaxRagdolls.ini` and restart the game.
+**Off by default.** Edit or add these lines in `MaxRagdolls.ini` and restart the game. Prone fire works independently of collisions and weapon physics.
 
 ```ini
-[WeaponPhysics]
-Enabled=1
+[ShootDodge]
+ProneFire=1
 ```
 
-- A shot that hits only the gun deals no damage. With paired Berettas or Ingrams, only the gun you hit drops.
-- Enemies draw a spare or turn and run for a weapon. Even wounded enemies can recover their own gun or pick up a loaded one dropped nearby.
-- Guns keep the rounds left in their magazines. Guns dropped on death also react to bullets. Weapons placed by level designers keep their original behaviour.
+- Max gets up when you release fire or empty the magazine. With paired Berettas or Ingrams, he can finish both magazines.
+- Press a movement key to get up early. Holding the direction of the dive won't interrupt firing.
+- Reload or select another weapon and Max gets up first, then carries out the command.
 
 ### Built-in fixes
 
@@ -22,7 +22,7 @@ Enabled=1
 
 ### Update
 
-Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`. Existing settings take priority. If the INI has no `[WeaponPhysics]` section, weapon physics stays off.
+Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxRagdolls.ini` and any `d3d8.MaxRagdolls-backup.dll`.
 
 ### Install
 

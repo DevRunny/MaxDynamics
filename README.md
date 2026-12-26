@@ -1,6 +1,6 @@
 # MaxRagdolls
 
-Ragdoll and weapon physics, shoot dodge collisions and knockdowns for Max Payne (2001).
+Ragdoll and weapon physics, prone fire, shoot dodge collisions and knockdowns for Max Payne (2001).
 
 [![Build](../../actions/workflows/release.yml/badge.svg)](../../actions/workflows/release.yml)
 ![Max Payne 1.05 (Steam)](https://img.shields.io/badge/Max%20Payne-1.05%20Steam-b22222)
@@ -16,6 +16,7 @@ Ragdoll and weapon physics, shoot dodge collisions and knockdowns for Max Payne 
 
 ## Features
 
+- [Keep firing from the ground](#firing-from-the-ground) after a shoot dodge. Aim in any direction and finish both magazines when dual wielding.
 - With [weapon physics](#enemy-weapon-physics) enabled, shoot a gun out of an enemy's hand, knock it across the floor with a second shot or catch it in midair.
 - Disarmed enemies draw a spare or run for a dropped weapon. Each gun keeps the rounds left in its magazine.
 - Enemies and Max fall as ragdolls when they die.
@@ -48,6 +49,7 @@ If a fix installed later replaces `d3d8.dll`, repeat these steps. Other mods
 that come as `d3d8.dll`, apart from graphics wrappers, are not compatible.
 
 To update, replace the mod's `d3d8.dll` and keep your `MaxRagdolls.ini`.
+To enable prone fire, add `ProneFire=1` under `[ShootDodge]`.
 Weapon physics stays off unless you set `Enabled=1` under `[WeaponPhysics]`.
 
 To uninstall, delete `d3d8.dll` and rename the backup back, if you have one.
@@ -56,7 +58,7 @@ Both built-in fixes run in memory and leave the game executable unchanged.
 
 ## Settings
 
-`MaxRagdolls.ini` is created next to `maxpayne.exe` on the first launch. All eight
+`MaxRagdolls.ini` is created next to `maxpayne.exe` on the first launch. All
 settings under `[ShootDodge]` and `[Knockdown]` default to `0`. Existing values
 take priority. Restart the game after editing the file.
 
@@ -71,6 +73,7 @@ take priority. Restart the game after editing the file.
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Simulate enemy weapon drops, disarming, magazine contents and recovery attempts. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Set to 1 to brace before impact and rebound slightly during a slow-motion shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Set to 1 to simulate the impact with Jolt joint motors. Requires `Enabled=1` in this section. |
+| `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Hold fire as Max lands to keep shooting from the ground. Works with collisions off. |
 | `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Knock enemies down on contact during a roll, jump, shoot dodge or when an explosion throws Max into them. Works at normal speed and in slow motion. |
 | `[Knockdown]` | `GrenadeImpact` | `0` | 0 or 1 | Knock enemies down on direct hits from Max's hand grenades. Requires `Enabled=1` in this section. |
 | `[Knockdown]` | `GrenadeBlastEnemies` | `0` | 0 or 1 | Throw surviving enemies away from hand grenades and M79 blasts. |
@@ -137,9 +140,23 @@ It uses the game's enemy drop models, which do not include a separate
 flying bat or lead pipe. Set
 `Enabled=0` and restart to restore the original handling of weapons.
 
+### Firing from the ground
+
+Set `ProneFire=1` under `[ShootDodge]` and restart the game. This works
+even with `Enabled=0` in the same section and weapon physics off.
+
+Hold fire as Max lands after a shoot dodge. He stays on the ground and
+can fire in any direction. Slow motion ends at the usual time. Max gets
+up as soon as you release fire or empty the magazine. With paired
+Berettas or Ingrams, he can finish both magazines.
+
+Press a movement key to get up early. You can keep holding the direction
+of the dive or release it without getting up. If you reload or select
+another weapon, Max gets up first and then carries out the command.
+
 ### Shoot dodge collisions
 
-If you already have an INI, add the following lines to try shoot dodge collisions.
+Edit or add these settings to try shoot dodge collisions.
 Restart the game after editing. Set `Enabled=0` in this section to turn them off.
 
 ```ini

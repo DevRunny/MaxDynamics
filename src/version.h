@@ -3,7 +3,7 @@
 
 /* The version of the mod: the DLL, its log and the release archive take it
    from here. Change both lines together. */
-#define MAXRAGDOLLS_VERSION_NUMBERS 1, 3, 0, 0
-#define MAXRAGDOLLS_VERSION "1.3.0"
+#define MAXRAGDOLLS_VERSION_NUMBERS 1, 4, 0, 0
+#define MAXRAGDOLLS_VERSION "1.4.0"
 
 #endif

@@ -1,6 +1,9 @@
 MaxRagdolls {version}
 Ragdoll and weapon physics for Max Payne (2001), Steam version 1.05.
 
+Enable ProneFire to keep shooting from the ground after a shoot dodge.
+Hold fire as Max lands and aim in any direction.
+
 Enable weapon physics to shoot a gun out of an enemy's hand and catch
 it in midair, or send it sliding across the floor with another shot.
 Disarmed enemies draw a spare or run to pick up a weapon.
@@ -71,17 +74,28 @@ Each gun keeps the rounds left in its magazine. Max takes what fits.
 With full ammunition he can still pick up a missing gun or a second
 pistol. Listen for the pickup sound and check the HUD.
 
-All eight settings in [ShootDodge] and [Knockdown] default to 0. The
+All settings in [ShootDodge] and [Knockdown] default to 0. The
 examples below show how to enable them. Existing INI values take priority.
 
-For experimental shoot dodge collisions, set Enabled=1 under [ShootDodge].
-Add these lines if your file predates the option.
+Edit or add these settings to try firing from the ground and experimental
+shoot dodge collisions. You can use either feature on its own.
 
 [ShootDodge]
 Enabled=1
 ActiveRagdoll=1
+ProneFire=1
 
-Max braces before hitting walls or furniture in a slow-motion shoot dodge.
+With ProneFire=1, hold fire as Max lands after a shoot dodge. He stays
+on the ground and can fire in any direction. Slow motion ends as usual.
+Max gets up when you release fire or empty the magazine. With paired
+Berettas or Ingrams he can finish both magazines.
+
+Press a movement key to get up early. Holding or releasing the direction
+of the dive keeps Max on the ground. If you reload or switch weapons,
+Max gets up first and then carries out the command. ProneFire works
+even with Enabled=0 in this section and weapon physics off.
+
+With Enabled=1, Max braces before hitting walls or furniture during a dive.
 The speed and angle of impact determine the rebound. You can still aim
 and fire. Collision checks approximate the shape of the body, so clothing
 and weapons may still clip. Set Enabled=0 in this section to turn it off.
@@ -89,7 +103,6 @@ and weapons may still clip. Set Enabled=0 in this section to turn it off.
 ActiveRagdoll=1 lets Jolt transfer the impact through Max's joints while
 he keeps his grip on the weapon. It requires Enabled=1 in [ShootDodge].
 Set ActiveRagdoll=0 or omit it to keep the original brace and rebound.
-Both settings default to 0. Restart the game after editing the file.
 
 To knock enemies over with a roll, jump or shoot dodge, add this section.
 

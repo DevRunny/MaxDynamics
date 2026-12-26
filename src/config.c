@@ -37,6 +37,9 @@ static const char kDefaults[] =
     "Enabled=0\r\n"
     "; 1 uses a motor-driven Jolt ragdoll on impact. Requires Enabled=1 above.\r\n"
     "ActiveRagdoll=0\r\n"
+    "; 1 lets Max keep firing from the ground if you hold fire as he lands.\r\n"
+    "; Works even with shoot dodge collisions off.\r\n"
+    "ProneFire=0\r\n"
     "\r\n"
     "[Knockdown]\r\n"
     "; 1 lets Max knock enemies down by jumping, diving, rolling or being thrown into them by a blast.\r\n"
@@ -104,6 +107,7 @@ static float g_shoot_dodge_height = 2.0f;
 static int g_weapon_physics;
 static int g_shoot_dodge;
 static int g_active_ragdoll;
+static int g_prone_fire;
 static int g_knockdown;
 static int g_grenade_impact;
 static int g_blast_enemies, g_blast_player;
@@ -146,6 +150,7 @@ void config_load(const wchar_t* path) {
     g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 0.0f) == 1.0f;
     g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
     g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
+    g_prone_fire = number(path, L"ShootDodge", L"ProneFire", 0.0f) == 1.0f;
     g_knockdown = number(path, L"Knockdown", L"Enabled", 0.0f) == 1.0f;
     g_grenade_impact = g_knockdown && number(path, L"Knockdown", L"GrenadeImpact", 0.0f) == 1.0f;
     g_blast_enemies = number(path, L"Knockdown", L"GrenadeBlastEnemies", 0.0f) == 1.0f;
@@ -178,6 +183,10 @@ int config_shoot_dodge(void) {
 
 int config_active_ragdoll(void) {
     return g_active_ragdoll;
+}
+
+int config_prone_fire(void) {
+    return g_prone_fire;
 }
 
 int config_knockdown(void) {

@@ -1502,6 +1502,7 @@ void write_ini(const wchar_t* path, const char* text) {
 /* What a player starts with. */
 void defaults(const char* what) {
     check(!config_weapon_physics(), "weapon physics defaults to off");
+    check(!config_prone_fire(), "prone fire defaults to off");
     bool push = true;
     for (int i = 0; i < 16; i++)
         push = push && config_push(i) == 2.5f;
@@ -3369,14 +3370,19 @@ void settings() {
     check(GetPrivateProfileIntW(L"PhysicsFixes", L"JumpHeight", -1, path) == 1 &&
         GetPrivateProfileIntW(L"PhysicsFixes", L"ShootDodgeHeight", -1, path) == 2, "new file documents both heights");
     check(GetPrivateProfileIntW(L"WeaponPhysics", L"Enabled", -1, path) == 0, "new INI leaves weapon physics off");
-    for (auto key : {L"Enabled", L"ActiveRagdoll"})
-        check(GetPrivateProfileIntW(L"ShootDodge", key, -1, path) == 0, "new INI leaves shoot dodge reactions off");
+    for (auto key : {L"Enabled", L"ActiveRagdoll", L"ProneFire"})
+        check(GetPrivateProfileIntW(L"ShootDodge", key, -1, path) == 0, "new INI leaves shoot dodge options off");
     for (auto key : {L"Enabled", L"GrenadeImpact", L"GrenadeBlastEnemies", L"GrenadeBlastPlayer",
                      L"ObjectBlastEnemies", L"ObjectBlastPlayer"})
         check(GetPrivateProfileIntW(L"Knockdown", key, -1, path) == 0, "new INI leaves knockdown reactions off");
     write_file(path, "[WeaponPhysics]\r\nEnabled=1\r\n");
     config_load(path);
     check(config_weapon_physics(), "explicit opt-in enables weapon physics");
+    write_file(path, "[ShootDodge]\r\nEnabled=0\r\nProneFire=1\r\n"
+        "[PhysicsFixes]\r\nHighFPSFix=0\r\nJumpHeight=1.0\r\nShootDodgeHeight=1.0\r\n");
+    config_load(path);
+    check(config_prone_fire() && !config_shoot_dodge() && !config_active_ragdoll() && !config_knockdown() &&
+        !config_weapon_physics() && !config_high_fps_fix(), "prone fire works independently of physics options");
     write_file(path, "[ShootDodge]\r\nEnabled=1\r\nActiveRagdoll=1\r\n[Knockdown]\r\nEnabled=1\r\n"
         "GrenadeImpact=1\r\nGrenadeBlastEnemies=1\r\nGrenadeBlastPlayer=1\r\nObjectBlastEnemies=1\r\nObjectBlastPlayer=1\r\n");
     config_load(path);
@@ -3384,6 +3390,13 @@ void settings() {
         config_grenade_blast(0) && config_grenade_blast(1) && config_object_blast(0) && config_object_blast(1),
         "explicit ones in existing files keep every reaction on");
     check(!config_weapon_physics(), "older INI without WeaponPhysics keeps original weapon handling");
+    check(!config_prone_fire(), "older INI with shoot dodge collisions keeps the original get-up");
+    write_file(path, "[ShootDodge]\r\nEnabled=1\r\nActiveRagdoll=1\r\nProneFire=1\r\n");
+    config_load(path);
+    check(config_prone_fire() && config_active_ragdoll(), "prone fire can run alongside shoot dodge collisions");
+    write_file(path, "[ShootDodge]\r\nProneFire=2\r\n");
+    config_load(path);
+    check(!config_prone_fire(), "only 1 enables prone fire");
     write_file(path, "[Impulse]\r\n");
     config_load(path);
     defaults("an empty file");

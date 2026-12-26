@@ -22,6 +22,8 @@ float config_jump_height(int shoot_dodge);
 /* Brace and rebound during the player's slow-motion shoot dodges. */
 int config_shoot_dodge(void);
 int config_active_ragdoll(void);
+/* Keep firing after a shoot dodge, independently of collisions. */
+int config_prone_fire(void);
 int config_knockdown(void);
 int config_grenade_impact(void);
 /* Independent switches for living enemies (0) and the player (1). */

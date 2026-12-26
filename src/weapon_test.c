@@ -1,11 +1,11 @@
-/* Offline inventory tests. No game is launched. Only the weapon bridge gets
-   fake engine callbacks. Link with /Gy and /OPT:REF to omit unused game code. */
+/* Offline inventory and prone fire tests with fake engine callbacks.
+   Link with /Gy and /OPT:REF to omit unused game code. */
 #define game_level_triangles native_level_triangles
 #include "game.c"
 #undef game_level_triangles
 
 static unsigned char actor[0x800], arsenal[64], hands[kHandBytes * 2], pocket[16][32], flags[16];
-static unsigned char image[0x400000];
+static unsigned char image[0x500000];
 static int failed;
 #define CHECK(x)                                                                                                   \
     do {                                                                                                           \
@@ -53,6 +53,191 @@ static void setup(int id) {
     flags[id] = 1;
     *(int*)(actor + kWeaponOff) = id;
 }
+/* The evaluator must see the temporary hold or command, and the rest of
+   the game must see the original landing flags after that call returns. */
+enum { PF_FORWARD = 1, PF_BACK = 2, PF_LEFT = 4, PF_RIGHT = 8, PF_FIRE = 16, PF_RELOAD = 32 };
+enum { PF_AIR, PF_HOLD, PF_RISE, PF_FINISH, PF_LOAD, PF_SWITCH, PF_NORMAL };
+static unsigned char pf_eval[0x300], pf_input[0x100], pf_bindings[8], pf_gate = 1;
+static unsigned char *pf_props = actor + 0x22e, *pf_dodge = pf_eval + 0xf0, *pf_shoot = pf_eval + 9;
+static int pf_keys, pf_phase, pf_calls;
+
+static int __fastcall pf_held(void* action, void* edx, int side) {
+    CHECK(side == 0 || side == 1);
+    if (action == image + 0x4a9168) return !!(pf_keys & (PF_FORWARD << side));
+    if (action == image + 0x4a9191) return !!(pf_keys & (PF_LEFT << side));
+    if (action == image + 0x4a91ba) return !!(pf_keys & PF_FIRE);
+    if (action == image + 0x4a91e3) return !!(pf_keys & PF_RELOAD);
+    return 0;
+}
+static int __fastcall pf_best(void* input, void* edx) {
+    CHECK(input == pf_input);
+    return 5;
+}
+static void __fastcall pf_original(void* evaluator, void* edx) {
+    ++pf_calls;
+    CHECK(evaluator == pf_eval);
+    if (pf_phase == PF_HOLD) {
+        CHECK(!pf_props[0x45] && !pf_dodge[5] && pf_dodge[6] && *(int*)(pf_dodge + 7) == 28);
+    } else if (pf_phase == PF_RISE) {
+        CHECK(pf_props[0x45] && pf_dodge[5]);
+        *(int*)(pf_dodge + 7) = 36;
+        pf_dodge[5] = 0;
+    } else if (pf_phase == PF_FINISH || pf_phase == PF_LOAD || pf_phase == PF_SWITCH) {
+        CHECK(pf_dodge[5] && pf_dodge[6] && *(int*)(pf_dodge + 7) == 36);
+        CHECK(!!pf_shoot[0x0e] == (pf_phase == PF_LOAD));
+        CHECK(!!pf_input[0x84] == (pf_phase == PF_SWITCH));
+        if (pf_phase == PF_LOAD) CHECK(!pf_shoot[0x0a]);
+        if (pf_phase == PF_SWITCH) CHECK(*(int*)(pf_props + 0xc7) == 5);
+        pf_dodge[5] = pf_dodge[6] = 0;
+        *(int*)(pf_dodge + 7) = 0;
+    } else if (pf_phase == PF_NORMAL) {
+        CHECK(pf_shoot[0x0a] && !pf_shoot[0x0e] && !pf_input[0x84]);
+    }
+}
+static void pf_frame(int phase, int keys) {
+    pf_keys = keys;
+    pf_phase = phase;
+    pf_calls = 0;
+    prone_evaluate(pf_eval, NULL);
+    CHECK(pf_calls == 1);
+    if (phase == PF_HOLD)
+        CHECK(pf_props[0x45] && pf_dodge[5]);
+}
+static void pf_start(int id, int keys) {
+    setup(id);
+    prone_reset();
+    g_player = actor;
+    *(float*)(actor + kHealthOff) = 100;
+    *(unsigned*)(actor + kIdOff) = 123;
+    gun_load_clip(arsenal, 0, 3);
+    memset(pf_eval, 0, sizeof pf_eval);
+    memset(pf_input, 0, sizeof pf_input);
+    *(void**)pf_input = image + 0x3cf974;
+    *(void**)(pf_input + 5) = pf_bindings;
+    *(void**)pf_bindings = &pf_gate;
+    *(void**)(pf_input + 0x85) = *(void**)(pf_eval + 5) = pf_props;
+    *(void**)pf_dodge = image + 0x3d9ee0;
+    *(void**)(pf_dodge + 0x0c) = pf_input;
+    *(void**)(pf_dodge + 0x10) = pf_props;
+    *(void**)(pf_dodge + 0x15) = pf_shoot;
+    *(void**)(pf_dodge + 0x19) = arsenal;
+    pf_shoot[0x0a] = pf_shoot[0x0b] = pf_dodge[6] = 1;
+    *(int*)(pf_dodge + 7) = 28;
+    pf_props[0x3f] = 1;
+    pf_frame(PF_AIR, keys);
+    pf_props[0x3f] = 0;
+    pf_props[0x45] = pf_dodge[5] = 1;
+}
+
+static void __fastcall pf_clocks(void* player, void* edx, void* time) {
+    unsigned char* anims = rd_ptr(player, kAnimsOff);
+    unsigned char* tracks = rd_ptr(anims, 0x25);
+    CHECK(!rd_ptr(tracks, 0)[0x3f] && !rd_ptr(tracks, 4)[0x3f]);
+    CHECK(!anims[0x3d + 0x16] && anims[0x70 + 0x16]); // fire messages still run
+    *(int*)(rd_ptr(tracks, 4) + 0x5a) = 176; // a new clip owns its own loop bit
+}
+
+static void pf_clock_test(void) {
+    unsigned char anims[0xb0] = {0}, lower[0x60] = {0}, upper[0x60] = {0};
+    unsigned char* tracks[] = {lower, upper};
+    pf_start(3, PF_FIRE);
+    pf_frame(PF_HOLD, PF_FIRE);
+    CHECK(prone_repeat(28, -1) && prone_repeat(-1, 168) && !prone_repeat(176, -1));
+    *(void**)(actor + kAnimsOff) = anims;
+    *(void**)(anims + 0x25) = tracks;
+    *(int*)(lower + 0x5a) = *(int*)(upper + 0x5a) = *(int*)(anims + 0x3d + 0x1f) = 168;
+    *(int*)(anims + 0x70 + 0x1f) = 152;
+    lower[0x3f] = upper[0x3f] = anims[0x3d + 0x16] = anims[0x70 + 0x16] = 1;
+    g_character_tick = pf_clocks;
+    prone_tick(actor, NULL, NULL);
+    CHECK(lower[0x3f] && !upper[0x3f] && anims[0x3d + 0x16] && anims[0x70 + 0x16]);
+    g_character_tick = NULL;
+    *(void**)(actor + kAnimsOff) = NULL;
+}
+
+static void prone_test(void) {
+    unsigned char camera[0x660] = {0}, paths[0x150] = {0};
+    const int fps[] = {25, 30, 60, 144};
+    const int move[] = {PF_LEFT, PF_BACK, PF_RIGHT, PF_LEFT | PF_BACK};
+    int i, frame;
+    g_prone_enabled = 1;
+    g_prone_evaluate = pf_original;
+    g_prone_held = pf_held;
+    g_prone_best = pf_best;
+    image[0x47e6a0] = 1;
+    *(void**)(image + 0x4ac2e4) = *(void**)(image + 0x4ac2e8) = image;
+    pf_clock_test();
+    pf_start(5, PF_FIRE);
+    g_camera = camera;
+    *(void**)(camera + kCamPaths) = paths;
+    *(void**)(paths + kPathNow) = image;
+    paths[0x14d] = 1;
+    pf_frame(PF_HOLD, PF_FIRE);
+    paths[0x14d] = 0;
+    pf_frame(PF_RISE, PF_FIRE);
+    CHECK(!g_prone.player);
+    g_camera = NULL;
+    for (i = 0; i < sizeof fps / sizeof fps[0]; ++i) {
+        g_world_dt = 1.f / fps[i];
+        pf_start(7, PF_FIRE | PF_FORWARD);
+        for (frame = 0; frame < fps[i]; ++frame)
+            pf_frame(PF_HOLD, PF_FIRE | PF_FORWARD); // pause between shotgun shots
+        pf_frame(PF_HOLD, PF_FIRE);
+        pf_frame(PF_RISE, PF_FIRE | PF_FORWARD);
+        pf_start(8, PF_FIRE | PF_FORWARD);
+        pf_frame(PF_HOLD, PF_FIRE | PF_FORWARD);
+        pf_frame(PF_RISE, PF_FIRE | PF_FORWARD | move[i]);
+        pf_start(i & 1 ? 4 : 9, PF_FIRE);
+        gun_load_clip(arsenal, 1, 2);
+        pf_frame(PF_HOLD, PF_FIRE);
+        gun_load_clip(arsenal, i & 1, 0);
+        pf_frame(PF_HOLD, PF_FIRE);
+        gun_load_clip(arsenal, !(i & 1), 0);
+        pf_frame(PF_RISE, PF_FIRE);
+    }
+    pf_start(3, PF_FIRE);
+    pf_props[0x3f] = 1; // a high jump outlasts the dodge animation
+    pf_frame(PF_HOLD, PF_FIRE);
+    pf_props[0x3f] = 0;
+    pf_frame(PF_HOLD, PF_FIRE | PF_FORWARD);
+    pf_frame(PF_HOLD, PF_FIRE);
+    pf_frame(PF_RISE, 0);
+    pf_start(3, 0);
+    pf_dodge[5] = 0;
+    pf_frame(PF_NORMAL, 0);
+    CHECK(g_prone.phase == ProneSkip);
+    pf_frame(PF_NORMAL, PF_FIRE);
+    CHECK(g_prone.phase == ProneSkip);
+    pf_dodge[5] = 1;
+    pf_frame(PF_RISE, 0);
+    pf_frame(PF_NORMAL, PF_FIRE); // pressing after landing cannot resume the dive
+    for (i = 0; i < 3; ++i) {
+        pf_start(3, PF_FIRE);
+        pf_frame(PF_HOLD, PF_FIRE);
+        if (i == 1) {
+            flags[5] = pf_input[0x84] = 1;
+            *(int*)(pf_props + 0xc7) = 5;
+        }
+        pf_frame(PF_RISE, PF_FIRE | (i == 1 ? 0 : PF_RELOAD));
+        pf_input[0x84] = 0;
+        *(int*)(pf_props + 0xc7) = 3;
+        pf_dodge[5] = 1;
+        if (i == 2) *(float*)(actor + kHealthOff) = 0;
+        pf_frame(i == 0 ? PF_LOAD : i == 1 ? PF_SWITCH : PF_FINISH, PF_FIRE);
+        CHECK(*(int*)(pf_props + 0xc7) == 3);
+        *(float*)(actor + kHealthOff) = 100;
+        pf_frame(PF_NORMAL, PF_FIRE);
+    }
+    pf_start(3, PF_FIRE);
+    g_player = image; // another actor's landing
+    pf_frame(PF_RISE, PF_FIRE);
+    prone_reset();
+    g_world_dt = 0;
+    g_prone_enabled = 0;
+    if (!failed)
+        puts("prone fire input, magazines, animation clocks and get-up test ok");
+}
+
 static unsigned char room[512], skin[256], bullet[0x300], flying[0x300], system_object[96], vtable[96];
 static int consumed;
 static int notices, releases;
@@ -390,6 +575,7 @@ static void drop_test(void) {
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
     CHECK(!config_weapon_physics());
+    prone_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
         return 1;
     CHECK(WritePrivateProfileStringW(L"WeaponPhysics", L"Enabled", L"1", ini));

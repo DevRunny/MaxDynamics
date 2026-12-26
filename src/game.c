@@ -36,6 +36,10 @@
 #include "MinHook.h"
 
 static int g_weapon_enabled;
+static int g_prone_enabled;
+static void prone_reset(void);
+static int prone_repeat(int lower, int upper);
+static void prone_tick(void* actor, void* edx, void* time);
 static void guns_clear(void);
 static struct GunOwner* guns_actor(void* actor);
 static void guns_finish_actor(struct GunOwner* owner, void* actor);
@@ -981,6 +985,7 @@ static void rooms_sync(const void* room) {
             game_log("dive stop: level changed");
         dive_reset();
         knock_reset();
+        prone_reset();
         guns_clear();
         ragdoll_drop_all();
         memset(g_place, 0, sizeof g_place);
@@ -1793,6 +1798,7 @@ static void check_fall_view(void* view) {
 
 static void note_camera(void* camera, void* target) {
     float hp;
+    void* previous = g_player;
     if (!camera || !g_base || rd_ptr(camera, 0) != g_base + kCameraVtableRva)
         return;
     restore_fall_camera(camera);
@@ -1804,6 +1810,8 @@ static void note_camera(void* camera, void* target) {
         g_player = (unsigned char*)target - kCamActorDelta;
     else
         g_player = target;
+    if (previous != g_player)
+        prone_reset();
     glide();
 }
 
@@ -2104,6 +2112,7 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         unsigned char refresh = 1;
         if (actor == g_player) {
             float place[12];
+            prone_reset();
             g_jump_player = NULL;
             g_jump.actor = NULL;
             if (character_place(actor, place) && ragdoll_landing(actor, place + 9)) {
@@ -2124,11 +2133,17 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
             return;
         }
     }
-    if (g_jump_enabled && actor == g_player && !game_is_dead(actor)) {
-        g_player_frame = time;
-        g_character_tick(actor, edx, time);
-        g_player_frame = NULL;
-        jump_after_move(actor);
+    if ((g_jump_enabled || g_prone_enabled) && actor == g_player && !game_is_dead(actor)) {
+        if (g_jump_enabled)
+            g_player_frame = time;
+        if (g_prone_enabled)
+            prone_tick(actor, edx, time);
+        else
+            g_character_tick(actor, edx, time);
+        if (g_jump_enabled) {
+            g_player_frame = NULL;
+            jump_after_move(actor);
+        }
         return;
     }
     g_character_tick(actor, edx, time);
@@ -2153,6 +2168,7 @@ static void after_camera(const void* time) {
             game_log("dive stop: long frame %.3f", dt);
         dive_reset();
         knock_reset();
+        prone_reset();
         ragdoll_release_down();
         dt = 0.0f;
     }
@@ -2241,7 +2257,7 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
     if (config_log() && config_shoot_dodge())
         trace_dive_play(anims, lower, upper, any, a, b);
     if ((g_dive_enabled || g_knock_enabled || g_jump_start) && any && g_player && anims &&
-        rd_ptr(g_player, kAnimsOff) == anims) {
+        rd_ptr(g_player, kAnimsOff) == anims && !prone_repeat(a, b)) {
         if (g_jump_start && a >= 0) {
             g_jump_kind = jump_kind(a);
             g_jump_player = g_jump_kind != JumpNone ? g_player : NULL;
@@ -2284,6 +2300,7 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
 static void __fastcall die_detour(void* character, void* edx) {
     stats_enter(STAT_HOOKS);
     if (character == g_player) {
+        prone_reset();
         g_jump_player = NULL;
         g_jump.actor = NULL;
         if (dive_active())
@@ -2610,6 +2627,7 @@ static int shot_way(const void* projectile, float out[3]) {
 }
 
 #include "weapon_game.inl"
+#include "prone_game.inl"
 
 static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
     float from[3], to[3], way[3] = { 0, 0, 0 };
@@ -2728,9 +2746,13 @@ static void install_hooks(void) {
         game_log("jump height %s normal %.3f shoot dodge %.3f", height ? "on" : "off (missing hooks)",
             config_jump_height(0), config_jump_height(1));
     }
-    if (camera && die && (knock || config_high_fps_fix() || config_weapon_physics()))
+    if (camera && die && (knock || config_high_fps_fix() || config_weapon_physics() || config_prone_fire()))
         tick = install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
             (void*)character_tick_detour, (void**)&g_character_tick);
+    if (config_prone_fire()) {
+        g_prone_enabled = tick && view && prone_install();
+        game_log("prone fire %s", g_prone_enabled ? "on" : "off (missing game functions)");
+    }
     if (config_weapon_physics()) {
         g_weapon_enabled = tick && bullet && flight && view && add && g_set_place && g_refresh &&
             g_mesh && g_mesh_count && g_create_projectile && guns_install();
