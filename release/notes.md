@@ -1,7 +1,3 @@
-## MaxDynamics (formerly MaxRagdolls)
-
-**Settings file changed.** MaxDynamics reads only `MaxDynamics.ini`. It ignores `MaxRagdolls.ini` and does not migrate settings. To keep your settings, rename `MaxRagdolls.ini` to `MaxDynamics.ini` before the first launch. If the new file already exists, copy the values you want into it by hand. If `MaxDynamics.ini` is missing at launch, the mod creates it with the defaults.
-
 **Advanced Physics & Combat Overhaul for Max Payne (2001)**
 
 Requires the Steam version of Max Payne 1.05.
@@ -45,10 +41,6 @@ ProneFire=1
 - **JPEG fix** prevents `Failed to decode JPG image` on modern CPUs. Always on.
 - **High FPS jump fix** stabilizes jumps and shoot dodges above 60 FPS without a frame cap. Enabled by default.
 
-### Update
-
-Close the game and replace only the mod's `d3d8.dll`. Keep your `MaxDynamics.ini` and graphics wrapper backups. If you are switching from MaxRagdolls, follow the settings instructions above before starting the game.
-
 ### Install
 
 Install MaxDynamics last if you use other fixes. None are required.
@@ -58,7 +50,7 @@ Install MaxDynamics last if you use other fixes. None are required.
 3. If you have a graphics wrapper such as dgVoodoo or DXVK, rename its `d3d8.dll` to `d3d8.MaxDynamics-backup.dll`. Move any existing backup of the same name somewhere safe first.
 4. Download `MaxDynamics-*.zip` below and extract it into the game folder.
 
-MaxDynamics looks for `d3d8.MaxDynamics-backup.dll` first and uses `d3d8.MaxRagdolls-backup.dll` if the new backup is absent.
+On first launch, MaxDynamics creates `MaxDynamics.ini` next to `maxpayne.exe`. Restart the game after editing your settings.
 
 For support, set `Enabled=1` under `[Log]` in `MaxDynamics.ini`, restart, reproduce the problem and attach `MaxDynamics.log` to your report.
 

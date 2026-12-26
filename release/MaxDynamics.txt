@@ -1,6 +1,6 @@
 MaxDynamics {version}
 Advanced Physics & Combat Overhaul for Max Payne (2001)
-Formerly MaxRagdolls. Requires the Steam version of Max Payne 1.05.
+Requires the Steam version of Max Payne 1.05.
 
 Enable EnemyReactions to let wounded enemies stagger, cover a wound
 and return fire. An enemy who loses his balance can fall and get back up.
@@ -24,21 +24,7 @@ High FPS jump fix stabilizes jumps and shoot dodges above 60 FPS without
 limiting the frame rate. It is on by default.
 
 
-UPDATE
-
-Close the game and replace only the mod's d3d8.dll. Keep your
-MaxDynamics.ini and any graphics wrapper backups in place.
-
-Coming from MaxRagdolls? MaxDynamics reads only MaxDynamics.ini.
-It ignores MaxRagdolls.ini and does not migrate your settings.
-To keep them, rename MaxRagdolls.ini to MaxDynamics.ini before the first
-launch. If MaxDynamics.ini already exists, copy the values you want
-into it by hand. To start fresh, leave the old file alone.
-
-Missing settings use the defaults. The old MaxFPS setting is ignored.
-
-
-FIRST INSTALLATION
+INSTALLATION
 
 Install MaxDynamics last if you use other fixes. A graphics wrapper
 installed later may replace the mod's d3d8.dll. In that case, repeat
@@ -52,9 +38,10 @@ steps 3 and 4.
    backup of the same name somewhere safe first.
 4. Copy d3d8.dll from this archive into the game folder.
 
-Start the game. No other fix or mod is needed. MaxDynamics looks for
-d3d8.MaxDynamics-backup.dll first. If it is absent, the mod looks for
-d3d8.MaxRagdolls-backup.dll.
+Start the game. No other fix or mod is needed.
+
+To update MaxDynamics, replace only the mod's d3d8.dll. Keep
+MaxDynamics.ini and any graphics wrapper backups in place.
 
 
 SETTINGS
@@ -200,8 +187,7 @@ If a script gives no blast position, the character recoils backwards.
 UNINSTALL
 
 Close the game and delete the mod's d3d8.dll. To restore your graphics
-wrapper, rename d3d8.MaxDynamics-backup.dll back to d3d8.dll. If only
-d3d8.MaxRagdolls-backup.dll exists, restore that file instead. Keep
+wrapper, rename d3d8.MaxDynamics-backup.dll back to d3d8.dll. Keep
 MaxDynamics.ini if you plan to reinstall.
 
 
@@ -213,6 +199,6 @@ to that folder.
 
 Set Enabled=1 under [Log] in MaxDynamics.ini, restart the game and
 reproduce the problem. Attach MaxDynamics.log to your report with a
-description of what happened. MaxDynamics leaves MaxRagdolls.log alone.
+description of what happened.
 
 The licence texts are in MaxDynamics-licenses.txt.
