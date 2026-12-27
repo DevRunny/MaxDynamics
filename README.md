@@ -1,5 +1,7 @@
 # MaxDynamics
 
+[Русский](README.ru.md)
+
 MaxDynamics adds ragdoll physics to **Max Payne 1.05 (Steam, Windows)**.
 Bodies react to bullets, explosions and moving doors. The mod also fixes the JPEG loading
 error on modern CPUs and stabilizes jumps above 60 FPS.
