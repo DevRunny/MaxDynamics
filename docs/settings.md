@@ -5,9 +5,34 @@
 Edit `MaxDynamics.ini` next to `maxpayne.exe` and restart the game.
 For switches, `1` means on and `0` means off. Missing settings use their defaults.
 
+| Section | Key | Default | Range | Description |
+| --- | --- | --- | --- | --- |
+| `[Impulse]` | `All` | `2.5` | 0 to 5 | Force multiplier for all weapons. |
+| `[Impulse]` | weapon name | `1.0` | 0 to 5 | Force multiplier for one weapon. |
+| `[Body]` | `Weight` | `1.0` | 0.2 to 5 | Heavier bodies are harder to move. |
+| `[Body]` | `Gravity` | `1.0` | 0.2 to 3 | Higher values make bodies fall faster. |
+| `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the death animation after a blast. |
+| `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. |
+| `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Max can shoot guns out of enemies’ hands. |
+| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits and moving doors. |
+| `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Max rebounds off walls and furniture during a shoot dodge. |
+| `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Impacts travel through Max’s joints. Requires `Enabled=1`. |
+| `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Max can shoot from the ground after a shoot dodge. |
+| `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Max can knock enemies over with a roll, jump or shoot dodge. |
+| `[Knockdown]` | `GrenadeImpact` | `0` | 0 or 1 | A grenade can knock an enemy down on contact. Requires `Enabled=1`. |
+| `[Knockdown]` | `GrenadeBlastEnemies` | `0` | 0 or 1 | Hand grenades and M79 blasts knock down enemies. |
+| `[Knockdown]` | `GrenadeBlastPlayer` | `0` | 0 or 1 | Hand grenades and M79 blasts knock down Max. |
+| `[Knockdown]` | `ObjectBlastEnemies` | `0` | 0 or 1 | Exploding objects knock down enemies. |
+| `[Knockdown]` | `ObjectBlastPlayer` | `0` | 0 or 1 | Exploding objects knock down Max. |
+| `[PhysicsFixes]` | `HighFPSFix` | `1` | 0 or 1 | Corrects jump height above 60 FPS. |
+| `[PhysicsFixes]` | `WorkerThreads` | `-1` | -1, 0, 1 or 2 | Extra physics threads in crowded scenes. `-1` selects up to two. |
+| `[PhysicsFixes]` | `JumpHeight` | `1.0` | 0.25 to 2.0 | Height multiplier for normal jumps. |
+| `[PhysicsFixes]` | `ShootDodgeHeight` | `2.0` | 0.25 to 2.0 | Height multiplier for shoot dodges. |
+| `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxDynamics.log` in the game folder. |
+
 ## Enemy reactions and weapons
 
-Both features are off by default. You can enable either one on its own.
+You can enable enemy reactions and weapon physics separately.
 
 ```ini
 [EnemyReactions]
@@ -34,69 +59,55 @@ Hits to the same arm within 0.12 seconds count together.
 - Forearm — 8 points of damage.
 - Upper arm — 12 points of damage.
 
-## Prone fire and wall collisions
+## Prone fire
 
-All three switches in `[ShootDodge]` are off by default.
+With `ProneFire=1`, hold fire as Max lands. Release fire or press a movement
+key to stand up. Max gets up when the magazine is empty and before reloading
+or switching weapons. With paired guns, he can finish both magazines.
 
-| Setting | Effect |
-| --- | --- |
-| `ProneFire=1` | Max can shoot from the ground after a shoot dodge. Works even with `Enabled=0`. |
-| `Enabled=1` | Max rebounds off walls and furniture or slides along them during a slow-motion shoot dodge. |
-| `ActiveRagdoll=1` | The impact travels through Max’s joints. Requires `Enabled=1` in this section. |
+This enables prone fire with wall collisions off.
 
-Hold fire as Max lands to keep shooting from the ground. Release fire or
-press a movement key to stand up. Max gets up when the magazine is empty
-and before reloading or switching weapons. With paired guns, he can finish
-both magazines.
+```ini
+[ShootDodge]
+Enabled=0
+ProneFire=1
+```
 
-## Enemy knockdowns
+## Knockdowns and explosions
 
-All switches in `[Knockdown]` are off by default.
+With `Enabled=1` in `[Knockdown]`, Max can knock down several enemies in one
+move. Contact deals no extra damage. If a blast throws Max into enemies,
+he can knock them down even outside the blast radius.
 
-| Setting | Effect |
-| --- | --- |
-| `Enabled=1` | Max can knock enemies down with a roll, jump or shoot dodge. Contact deals no extra damage. |
-| `GrenadeImpact=1` | A direct hit from Max’s hand grenade can knock an enemy down before it explodes. Requires `Enabled=1`. |
+All four blast switches work independently, even with `Enabled=0`.
+This example lets hand grenades and M79 blasts knock down only enemies.
 
-If a blast throws Max into enemies, he can knock them down even outside
-the blast radius.
+```ini
+[Knockdown]
+GrenadeBlastEnemies=1
+GrenadeBlastPlayer=0
+```
 
-## Explosions
-
-Use `[Knockdown]` to choose who gets knocked down by each blast.
-All four switches work independently, even with `Enabled=0`.
-
-| Blast source | Knock down enemies | Knock down Max |
-| --- | --- | --- |
-| Hand grenades and M79 rounds | `GrenadeBlastEnemies=1` | `GrenadeBlastPlayer=1` |
-| Barrels and other explosive objects | `ObjectBlastEnemies=1` | `ObjectBlastPlayer=1` |
-
-After a blast, you regain control when Max stands. If the blast throws him
-off a ledge, each metre beyond the first 5 m costs 20% of his maximum
-health, up to 100% at 10 m. Invulnerability still works.
+You regain control when Max stands. If a blast throws him off a ledge,
+each metre beyond the first 5 m costs 20% of his maximum health, up to
+100% at 10 m. Invulnerability still works.
 
 ## Jumps and performance
 
-| Default in `[PhysicsFixes]` | Effect |
-| --- | --- |
-| `HighFPSFix=1` | Corrects jump height above 60 FPS without limiting the frame rate. |
-| `JumpHeight=1.0` | Keeps normal jumps at their original height, even in bullet time. |
-| `ShootDodgeHeight=2.0` | Doubles the height of shoot dodges in all directions. |
-| `WorkerThreads=-1` | The mod automatically selects up to two extra threads for physics in crowded scenes. |
+Shoot dodges default to double height. For the original height, set
+`ShootDodgeHeight=1.0` in `[PhysicsFixes]`. `JumpHeight` controls normal
+jumps, even in bullet time. Both settings work at any frame rate,
+even with `HighFPSFix=0`.
 
-Both height multipliers work at any frame rate, even with `HighFPSFix=0`.
-They accept values from `0.25` to `2.0`. Use `1.0` for the original height
-or `2.0` for double height.
+The mod can use extra threads for physics in crowded scenes.
 
-Set `WorkerThreads=0` to keep physics on the game thread.
-Use `1` or `2` to limit the number of extra threads.
+- `WorkerThreads=-1` — The mod automatically selects up to two extra threads.
+- `WorkerThreads=0` — Physics runs on the game thread only.
+- `WorkerThreads=1` or `WorkerThreads=2` — Limit the mod to one or two extra threads.
 
 ## Weapon force
 
-Under `[Impulse]`, `All` sets the force for every weapon. It defaults to `2.5`.
-Each weapon has its own multiplier, which defaults to `1.0`. Both accept
-values from `0` to `5`. The mod multiplies them and caps the result at `5`.
-
+The mod multiplies `All` by the weapon’s setting and caps the result at `5`.
 This example doubles the pump shotgun’s push.
 
 ```ini
@@ -113,16 +124,12 @@ To disable its push, set `PumpShotgun=0`.
 `PumpShotgun`, `Ingram`, `DualIngram`, `ColtCommando`, `Jackhammer`, `Molotov`,
 `Grenade`, `M79`, `Sniper`.
 
-## Weight, gravity and death animations
+## Death animations
 
-| Section | Default | Range | Effect |
-| --- | --- | --- | --- |
-| `[Body]` | `Weight=1.0` | 0.2–5 | Lighter bodies fly farther. |
-| `[Body]` | `Gravity=1.0` | 0.2–3 | Higher values make bodies fall faster. |
-| `[Explosion]` | `AnimationTime=0.2` | 0–3 s | Length of the death animation after a blast. |
-| `[Molotov]` | `AnimationTime=2.5` | 0–6 s | Length of the burning animation. A bullet or grenade can end it early. |
-
-Set `AnimationTime=0` to start ragdoll physics immediately.
+`AnimationTime` sets how many seconds the animation plays before ragdoll
+physics takes over. Set it separately in `[Explosion]` and `[Molotov]`.
+Use `0` for an immediate switch. A bullet or grenade can cut the burning
+animation short.
 
 ## Logging
 
