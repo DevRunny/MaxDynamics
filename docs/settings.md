@@ -1,5 +1,7 @@
 # MaxDynamics settings
 
+[Русская версия](settings.ru.md)
+
 MaxDynamics reads only `MaxDynamics.ini` next to `maxpayne.exe`. If it
 is missing, the mod creates it with the defaults on launch. Missing keys
 also use the defaults. Restart the game after editing the file.
