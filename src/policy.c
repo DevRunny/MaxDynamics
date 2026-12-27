@@ -599,6 +599,7 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
            fatal hit delivered here just before the engine takes health. */
         if (ragdoll_react(character, struck, known ? point : NULL, dir, push_speed(shot), damage, shot))
             return 1;
+        part = struck;
     }
     {
         struct hit* h = &g_hit[g_next_hit];
@@ -606,7 +607,8 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
         h->character = character;
         h->tick = GetTickCount();
         h->part = part;
-        h->weapon = weapon;
+        /* A shot during recovery can still kill after a weapon switch. */
+        h->weapon = react ? shot : weapon;
         memcpy(h->dir, dir, sizeof h->dir);
     }
     return react;

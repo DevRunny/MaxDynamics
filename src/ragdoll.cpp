@@ -445,7 +445,7 @@ struct Rise {
     float delay = 0, quiet = 0, nextLanding = 0, shownAt = -1;
     float fallingTime = 0, fallSpeed = 0, nextDrawDrop = 3;
     float blockedAt = -1;
-    int slides = 0;
+    int slides = 0, landingRing = 1;
 };
 
 #include "reaction_arms.h"
@@ -1700,7 +1700,8 @@ void down_pose(Doll& d, Mat44Arg placement, const Mat44* desired, bool write, Ma
     Rise& r = d.rise;
     float elapsed = d.age - g_ahead - kRiseAt - r.delay;
     Mat44 top = placement;
-    if (r.player && !r.landed && elapsed <= 0) {
+    if (!r.landed && elapsed <= 0 &&
+        (r.player || desired[kPelvis].GetTranslation().GetY() < r.feet.GetY() - 0.5f)) {
         // Move only the transient draw root. Recompute the local pose
         // against it so the bones stay at their Jolt world positions.
         // The controller and the get-up still use the real placement.
@@ -1919,7 +1920,7 @@ float floor_below(const Doll& d, Vec3Arg at, float depth) {
 }
 
 float drop_depth(const Doll& d) {
-    return d.down && d.character == game_player() ? RAG_PLAYER_DROP : kDrop;
+    return d.down ? RAG_LANDING_DROP : kDrop;
 }
 
 bool over_floor(const Doll& d, Vec3Arg at) {
@@ -1954,7 +1955,9 @@ bool lower_landing(Doll& d) {
     // surface when upside down. Start inside the physical hip capsule.
     BodyInterface& bi = g_world->GetBodyInterface();
     Vec3 center = hipsBody ? Vec3(hipsBody->GetCenterOfMassPosition()) : Vec3::sZero();
-    SphereShape hips(0.055f), standing(0.48f);
+    // Match the standing capsule used for horizontal travel in settle_knock.
+    bool player = d.rise.player;
+    SphereShape hips(0.055f), standing(player ? 0.48f : 0.32f);
     hips.SetEmbedded();
     standing.SetEmbedded();
     auto clear = [&](const SphereShape& shape, Vec3Arg a, Vec3Arg b) {
@@ -1981,12 +1984,13 @@ bool lower_landing(Doll& d) {
         float floor = to.GetY() + 0.12f - below;
         float drop = from.GetY() - floor;
         float reach = 6.0f + max(0.0f, drop - 3.2f) * 0.5f;
-        if (!(drop > 0.18f && drop <= RAG_PLAYER_DROP) || travel.LengthSq() > reach * reach) {
+        if (!(drop > 0.18f && drop <= RAG_LANDING_DROP) || travel.LengthSq() > reach * reach) {
             ++supportBlocked;
             return false;
         }
         to.SetY(floor);
-        Vec3 x(0.35f, 0, 0), z(0, 0, 0.35f);
+        float margin = player ? 0.35f : 0.30f;
+        Vec3 x(margin, 0, 0), z(0, 0, margin);
         for (Vec3 offset : { x, -x, z, -z }) {
             float depth = floor_below(d, to + offset + Vec3(0, 0.25f, 0), 0.4f);
             if (std::abs(depth - 0.25f) > 0.08f) {
@@ -1999,11 +2003,13 @@ bool lower_landing(Doll& d) {
         Vec3 edge(to.GetX(), center.GetY(), to.GetZ());
         if ((slide && !clear(hips, center, edge)) ||
             !clear(hips, slide ? edge : center, to + Vec3(0, 0.16f, 0)) ||
-            !clear(standing, to + Vec3(0, 0.515f, 0), to + Vec3(0, 1.435f, 0))) {
+            !clear(standing, to + Vec3(0, player ? 0.515f : 0.40f, 0), to + Vec3(0, player ? 1.435f : 1.48f, 0))) {
             ++pathBlocked;
             return false;
         }
         ++occupied;
+        if (!player && g_player_walk.known && (g_player_walk.feet - to).LengthSq() < 0.80f * 0.80f)
+            return false;
         for (const Man& man : g_man)
             if (man.top && man.top != d.skel.top && man.walk.known && (man.walk.feet - to).LengthSq() < 0.80f * 0.80f)
                 return false;
@@ -2039,7 +2045,7 @@ bool lower_landing(Doll& d) {
         // Only charge for the descent that Jolt took over from the game.
         // The controller may already have fallen under native jump gravity.
         // The stock level settings describe 5 m as safe and 10 m as lethal.
-        if (drop > 5.0f && d.rise.fallingTime >= 0.30f) {
+        if (player && drop > 5.0f && d.rise.fallingTime >= 0.30f) {
             float fraction = min(1.0f, (drop - 5.0f) / 5.0f);
             game_log("knock fall impact %p drop %.2f time %.2f speed %.2f fraction %.3f", d.character,
                 drop, d.rise.fallingTime, d.rise.fallSpeed, fraction);
@@ -2076,7 +2082,16 @@ bool lower_landing(Doll& d) {
                 }
             }
         }
-        for (int ring = slide ? 4 : 1; ring <= rings; ++ring) {
+        int first = slide ? 4 : 1, last = rings;
+        if (!player && !slide && height > 0.18f) {
+            // Always try directly under the hips. Spread the wider search
+            // over retries when several enemies fall into the same spot.
+            if (d.rise.landingRing <= rings)
+                first = d.rise.landingRing;
+            last = min(first + 1, rings);
+            d.rise.landingRing = last == rings ? 1 : last + 1;
+        }
+        for (int ring = first; ring <= last; ++ring) {
             float distance = ring * 0.17f;
             for (Vec3 dir : {forward, side, -side, -forward, (forward + side) * 0.7071f, (forward - side) * 0.7071f,
                              (side - forward) * 0.7071f, (-side - forward) * 0.7071f})
@@ -2088,7 +2103,8 @@ bool lower_landing(Doll& d) {
     if (search(false))
         return true;
     Rise& r = d.rise;
-    if (height > 2.0f && r.blockedAt < 0)
+    bool retry = height > 2.0f || (!player && (height > 0.18f || rejected || occupied));
+    if (retry && r.blockedAt < 0)
         r.blockedAt = d.age;
     float waiting = r.blockedAt < 0 ? 0 : d.age - r.blockedAt;
     if (waiting == 0 || d.age >= kRiseAt + r.delay)
@@ -2097,8 +2113,8 @@ bool lower_landing(Doll& d) {
     // A leg can catch on a door or rail and slow the body almost to
     // rest several metres above the road. Allow time to slide clear.
     // Keep a finite timeout for invalid geometry or a lost game room.
-    if (height > 2.0f && waiting < 2.2f) {
-        if (!rejected && !occupied && r.slides < 3 && waiting >= 0.25f + 0.55f * r.slides &&
+    if (retry && waiting < 2.2f) {
+        if (height > 2.0f && !rejected && !occupied && r.slides < 3 && waiting >= 0.25f + 0.55f * r.slides &&
             bi.GetLinearVelocity(d.body[kPelvis]).LengthSq() < 1.0f)
             search(true);
         r.nextLanding = d.age + 0.10f;
@@ -2112,8 +2128,8 @@ bool lower_landing(Doll& d) {
 // steps on level ground. NPCs only need one sweep as they land.
 void settle_knock(Doll& d, float seconds, bool landing) {
     Rise& r = d.rise;
-    r.landed = landing && !r.player;
-    if (r.player && landing && (d.age >= r.nextLanding || d.age >= kRiseAt + r.delay)) {
+    if (landing && (r.player || part_position(d, kPelvis).GetY() < r.feet.GetY()) &&
+        (d.age >= r.nextLanding || d.age >= kRiseAt + r.delay)) {
         if (lower_landing(d))
             return;
         // A failed attempt can precede the last bounce. Retry until
@@ -2121,8 +2137,9 @@ void settle_knock(Doll& d, float seconds, bool landing) {
         r.nextLanding = d.age + 0.05f;
     }
     // Do not walk the controller along the launch ledge between retries.
-    if (r.player && r.blockedAt >= 0)
+    if (r.blockedAt >= 0)
         return;
+    r.landed = landing && !r.player;
     Vec3 way = part_position(d, kPelvis) - r.pelvis;
     way.SetY(0);
     float travel = way.Length();
@@ -2451,7 +2468,7 @@ void add_level(Doll& d, Vec3Arg at) {
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
     bool first = !d.scanned;
     float under = first ? d.floor_y : at.GetY() - 0.3f;
-    float depth = first && !(d.down && d.character == game_player()) ? 0.6f : drop_depth(d);
+    float depth = first && !d.down ? 0.6f : drop_depth(d);
     float center[3] = { at.GetX(), under, at.GetZ() };
     if (first)
         d.ground = d.floor_y;
@@ -3542,7 +3559,7 @@ extern "C" int ragdoll_camera_clear(void* player, const float eye[3], float to[3
     Vec3 delta = Vec3(to[0], to[1], to[2]) - start;
     float length = delta.Length();
     if (!(length > 0.0001f && (length < 6.0f ||
-        (delta.GetY() < -3.2f && length < RAG_PLAYER_DROP + 3.0f))))
+        (delta.GetY() < -3.2f && length < RAG_LANDING_DROP + 3.0f))))
         return 0;
     SphereShape lens(0.10f);
     lens.SetEmbedded();
@@ -3761,6 +3778,7 @@ static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool 
     d.rise.nextDrawDrop = 3;
     d.rise.blockedAt = -1;
     d.rise.slides = 0;
+    d.rise.landingRing = 1;
     d.rise.nextLanding = 0;
     d.rise.shownAt = -1;
     d.rise.initialFeet = d.rise.feet;
@@ -4076,7 +4094,7 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         }
         Vec3 now = body_matrix(d.body[kPelvis]).GetTranslation();
         Vec3 moved = now - d.scan_at;
-        if (!d.down || !d.rise.player)
+        if (!d.down || (!d.rise.player && moved.GetY() > 0))
             moved.SetY(0.0f);
         if (!d.scanned || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) || (d.look && moved.Length() > 0.5f))
             add_level(d, now);
@@ -4361,8 +4379,10 @@ extern "C" void ragdoll_advance(float seconds) {
                 balance_result(d);
                 continue;
             }
-            if (d.down && d.rise.player && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
-                d.age < kRiseAt + d.rise.delay) {
+            if (d.down && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
+                d.age < kRiseAt + d.rise.delay &&
+                (d.rise.player || d.ground < d.rise.feet.GetY() - 0.18f ||
+                 part_position(d, kPelvis).GetY() < d.rise.feet.GetY())) {
                 // Stay fully simulated through the first bounce. Wait
                 // for both the hips and the trunk to slow near the floor.
                 Rise& r = d.rise;
@@ -4426,8 +4446,7 @@ extern "C" void ragdoll_advance(float seconds) {
             follow_reaction(d, seconds);
             continue;
         }
-        if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready &&
-            (d.rise.player || d.age < kRiseAt + d.rise.delay)) {
+        if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready) {
             bool landing = d.age >= kRiseAt - kLandingLead + d.rise.delay;
             if (d.rise.player || landing)
                 settle_knock(d, seconds, landing);

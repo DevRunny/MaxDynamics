@@ -105,6 +105,14 @@ void cover_wound(ReactionArms& a, const Doll& d, Mat44Arg chest, Vec3Arg right, 
     }
 }
 
+bool long_gun(int held) {
+    return held == 6 || held == 7 || held == 10 || held == 11 || held == 14 || held == 15;
+}
+
+bool one_handed(int held) {
+    return held == 3 || held == 5 || held == 8;
+}
+
 int arm_targets(ReactionArms& a, const Doll& d, float dt, int held, bool steady, Quat* target, Vec3& aim) {
     a.age += dt;
     for (auto& g : a.group)
@@ -118,8 +126,8 @@ int arm_targets(ReactionArms& a, const Doll& d, float dt, int held, bool steady,
     right = (right - up * up.Dot(right)).NormalizedOr(up.GetNormalizedPerpendicular());
     Vec3 forward = right.Cross(up);
     bool pair = weapon_single(held) != held;
-    bool single = held == 3 || held == 5 || held == 8;
-    bool longGun = held == 6 || held == 7 || held == 10 || held == 11 || held == 14 || held == 15;
+    bool single = one_handed(held);
+    bool longGun = long_gun(held);
     // A hit can arrive mid-stride with the gun lowered. Raise the arm
     // through the shoulder motors. The actual muzzle still has to follow
     // before firing. Turn both sides together to preserve a long gun's grip.

@@ -154,7 +154,7 @@ void reach_support(Doll& d, Quat* goal, int held) {
     }
     bool elbowFirst = s.normal.Dot(r.forward) > .46f;
     reach_arm(d, s.hand, body_matrix(d.body[kTorso]), wrist, s.normal, goal, smooth(s.reach), elbowFirst);
-    if (held == 6 || held == 7 || held == 10 || held == 11 || held == 14 || held == 15)
+    if (long_gun(held))
         r.firing = 0;
     else
         r.firing &= s.hand == kHandR ? 2 : 1;
@@ -172,6 +172,7 @@ void start_protection(Doll& d) {
 void end_protection(Doll& d) {
     if (!d.support.protecting)
         return;
+    d.reaction.firing = 0;
     for (int i = kUpArmR; i <= kHandL; ++i) {
         if (d.joint[i].hinge)
             static_cast<HingeConstraint*>(d.constraint[i])->SetMotorState(EMotorState::Off);
@@ -187,20 +188,46 @@ void end_protection(Doll& d) {
 // After the feet give way, control only the limbs for the short bracing
 // interval. The pelvis, spine and neck continue their free fall.
 void protect_fall(Doll& d) {
+    Reaction& r = d.reaction;
+    r.firing = 0;
     Mat44 chest = body_matrix(d.body[kTorso]);
     Vec3 up = Vec3::sAxisY();
     Vec3 head = reaction_at(d, kHead);
+    Vec3 hips = reaction_at(d, kPelvis);
     Vec3 travel = g_world->GetBodyInterface().GetLinearVelocity(d.body[kTorso]);
-    Vec3 direction = horizontal(head - reaction_at(d, kPelvis) + travel * .17f)
+    Vec3 direction = horizontal(head - hips + travel * .17f)
         .NormalizedOr(d.reaction.forward);
     Vec3 right = (reaction_at(d, kUpArmR) - reaction_at(d, kUpArmL)).NormalizedOr(d.reaction.right);
-    if (d.support.hand < 0)
-        d.support.hand = right.Dot(direction) > 0 ? kHandR : kHandL;
-    int lead = d.support.hand;
     float effort = smooth((kBraceTime - d.age) / .16f);
     Quat goal[RAGDOLL_PARTS];
+    int aiming = 0;
+    if (can_aim_falling(d, hips, (head - hips).NormalizedOr(Vec3::sZero()).GetY())) {
+        int held = game_weapon_id(d.character);
+        // Keep the gun on its last upright line as the chest tips. Use
+        // the same muzzle, grip and wound checks as a standing shot.
+        for (int i = kTorso; i <= kHandL; ++i)
+            goal[i] = r.rest[i];
+        r.firing = arm_targets(r.arms, d, kStep, held, true, goal, r.aim);
+        aiming = long_gun(held) && r.firing ? 3 : r.firing;
+        // Try to raise a lowered pistol even if the wrist is not lined
+        // up yet. The other arm can still cushion the fall.
+        if (one_handed(held) && !(r.arms.hand == kHandR && r.arms.weight > 0))
+            aiming = 1;
+    }
+    if (aiming == 1 || aiming == 2)
+        d.support.hand = aiming == 1 ? kHandL : kHandR;
+    else if (d.support.hand < 0)
+        d.support.hand = right.Dot(direction) > 0 ? kHandR : kHandL;
+    int lead = d.support.hand;
     goal[kTorso] = chest.GetQuaternion();
     for (int h : {kHandR, kHandL}) {
+        if (aiming & (h == kHandR ? 1 : 2)) {
+            for (int i = h - 2; i <= h; ++i) {
+                Quat local = goal[kBoneParent[i]].Conjugated() * goal[i];
+                muscle(d, i, local.Normalized(), 9.0f, 52.0f * effort * muscle_strength(d, i));
+            }
+            continue;
+        }
         Vec3 side = h == kHandR ? right : -right;
         Vec3 shoulder = chest * d.joint[h - 2].anchor;
         Vec3 point = head + side * .17f + direction * .09f - up * .08f;

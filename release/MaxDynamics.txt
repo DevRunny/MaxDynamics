@@ -13,8 +13,8 @@ opening a door can also push a living enemy.
 Enable ProneFire to keep shooting from the ground after a shoot dodge.
 Hold fire as Max lands and aim in any direction.
 
-Enable weapon physics to shoot a gun out of an enemy's hand and catch
-it in midair, or send it sliding across the floor with another shot.
+With weapon physics enabled, Max can shoot a gun out of an enemy's hand,
+catch it in midair or send it sliding across the floor with another shot.
 Disarmed enemies draw a spare or run to pick up a weapon.
 
 Max and his enemies can fall, collide with the scenery and get back up
@@ -88,10 +88,11 @@ of the head. Collision checks skip other characters' copies of the
 level geometry while retaining the same physics time step.
 
 He tries to cover the worst wound to his torso or pelvis. He can still
-fire a pistol in the other hand if he is steady.
-A long gun needs both hands back on the grip. Enable WeaponPhysics too
-to let shots break the grip. A hand wound takes effect immediately.
-Forearm and upper arm wounds depend on damage. A fall alone keeps the gun.
+fire a pistol with the other hand. If his knees give way, he can keep
+firing while he can still aim. A long gun needs both hands.
+
+Bosses flinch briefly when shot. Bullets cannot knock them down or
+interrupt their recovery after a blast.
 
 The mod estimates wound positions from the bullet path. A hand may not
 reach a high back wound. With paired guns, a blocked shot can still
@@ -104,6 +105,15 @@ or add the following section in MaxDynamics.ini and restart the game.
 Enabled=1
 
 Set Enabled=0 in this section to restore the game's weapon handling.
+
+Shoot an enemy's gun to knock it loose. Only the Beretta (single or
+dual), Desert Eagle and sniper rifle can disarm enemies. Bosses cannot
+be disarmed.
+
+With EnemyReactions also enabled, shots to the arm can disarm enemies.
+One hit to the hand holding the gun is enough. The damage threshold is
+8 for the forearm and 12 for the upper arm. Hits to the same arm within
+0.12 seconds count together. A fall alone cannot disarm an enemy.
 
 A shot that hits only the gun deals no damage. With paired Berettas or
 Ingrams, only the gun hit drops. Guns dropped on death also react to
@@ -180,9 +190,10 @@ GrenadeBlastPlayer=1
 ObjectBlastEnemies=1
 ObjectBlastPlayer=1
 
-Enemies get up after about 2 to 3.1 seconds of game time. Max's
-actions pause while he tumbles, settles and gets up. The camera follows
-his body. He can get up on a lower floor when there is room to land.
+On level ground, enemies get up after about 2 to 3.1 seconds of game time.
+Max and enemies who fall off a ledge get up on the lower floor if there
+is room to stand. Max's actions pause and the camera follows his body
+until he gets up.
 After a blast, a fall over 5 m can deal extra damage, up to 100% of Max's
 maximum health at 10 m. Invulnerability still works. A barrel that only
 ignites causes no knockdown.

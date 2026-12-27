@@ -37,9 +37,17 @@ extern "C" int ragdoll_reacting(void* actor) {
 
 extern "C" int ragdoll_reaction_aim(void* actor, float dir[3]) {
     int i = find(actor);
-    if (i < 0 || !g_doll[i].down || !g_doll[i].reaction.active || !valid_owner(g_doll[i]))
+    if (i < 0)
         return -1;
-    const Reaction& r = g_doll[i].reaction;
+    const Doll& d = g_doll[i];
+    const Reaction& r = d.reaction;
+    if (!d.down || (!r.active && !d.support.protecting) || !valid_owner(d))
+        return -1;
+    if (!r.active && r.firing) {
+        Vec3 hips = reaction_at(d, kPelvis);
+        if (!can_aim_falling(d, hips, (reaction_at(d, kHead) - hips).NormalizedOr(Vec3::sZero()).GetY()))
+            return 0;
+    }
     if (dir) {
         dir[0] = r.aim.GetX();
         dir[1] = r.aim.GetY();
@@ -72,10 +80,16 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
         destroy(g_doll[slot]);
         slot = -1;
     }
+    bool boss = game_boss(actor) != 0;
+    // A volley gets one flinch. Bullets cannot restart it or interrupt
+    // a boss getting up after a blast. Policy keeps the impulse for death.
+    if (boss && slot >= 0)
+        return 0;
     if (slot < 0) {
         GameSkeleton skel;
         float placement[12];
-        if (!game_skeleton(actor, &skel) || !game_placement(skel.top, placement) ||
+        if (!game_skeleton(actor, &skel) || (boss && boss_recovering(actor, skel)) ||
+            !game_placement(skel.top, placement) ||
             !(Vec3(at[0] - placement[9], 0, at[2] - placement[11]).LengthSq() < 0.8f * 0.8f))
             return 0;
         for (int i : skel.part)
@@ -84,6 +98,7 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
         if (!spawn_doll(actor, 0, true, true))
             return 0;
         slot = find(actor);
+        g_doll[slot].reaction.boss = boss;
         balance_start(g_doll[slot]);
     }
     Doll& d = g_doll[slot];
@@ -92,6 +107,10 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
     Vec3 way = Vec3(dir[0], dir[1], dir[2]).NormalizedOr(Vec3::sZero());
     Reaction& r = d.reaction;
     if (!r.active) {
+        if (d.support.protecting) {
+            r.firing = 0;
+            r.lastPart = part;
+        }
         if (d.rise.ready && speed > 0) {
             // A glancing hit while pushing up need not restart the whole
             // fall. Let policy retain its impulse in case this hit kills.
@@ -111,12 +130,18 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
     r.strength = speed;
     bool trunk = part == kTorso || part == kPelvis;
     bool leg = part >= kUpLegR;
-    r.recover = max(r.recover, trunk ? (damage >= 8.0f ? 0.90f : 0.65f) : 0.38f);
-    if (leg)
-        r.foot[part >= kUpLegL].flinch = 0.43f;
     Vec3 hit = point ? Vec3(point[0], point[1], point[2]) : Vec3::sReplicate(FLT_MAX);
-    arm_wound(r.arms, d, part, hit, way, damage, weapon);
-    injure_muscles(d, part, hit, damage);
+    if (boss) {
+        // Death can arrive before the first physics step. Preserve the
+        // actual impact and shorten only the survivor's recovery.
+        r.recover = 0.09f;
+    } else {
+        r.recover = max(r.recover, trunk ? (damage >= 8.0f ? 0.90f : 0.65f) : 0.38f);
+        if (leg)
+            r.foot[part >= kUpLegL].flinch = 0.43f;
+        arm_wound(r.arms, d, part, hit, way, damage, weapon);
+        injure_muscles(d, part, hit, damage);
+    }
     // A surviving opponent can absorb part of the momentum through their
     // feet. Bound the total speed in this direction, including other pellets.
     reaction_com(d);

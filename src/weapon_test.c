@@ -24,10 +24,10 @@ int test_down(void* who) {
 }
 
 int test_reacting(void* who) {
-    return who == actor && firing_mask >= 0;
+    return who == actor && !knocked_down && firing_mask >= 0;
 }
 int test_aim(void* who, float direction[3]) {
-    if (!test_reacting(who))
+    if (who != actor || firing_mask < 0)
         return -1;
     if (direction) {
         direction[0] = .10f;
@@ -36,7 +36,7 @@ int test_aim(void* who, float direction[3]) {
     return firing_mask;
 }
 int test_bone(void* who, const char* name, const float place[12], float m[12]) {
-    if (!test_reacting(who) || (_stricmp(name, "Gun") && _stricmp(name, "Hand-L")))
+    if (who != actor || firing_mask < 0 || (_stricmp(name, "Gun") && _stricmp(name, "Hand-L")))
         return 0;
     rooms_identity(m);
     m[9] = !_stricmp(name, "Gun") ? .25f : -.25f;
@@ -276,6 +276,7 @@ static void prone_test(void) {
 }
 
 static unsigned char room[512], skin[256], bullet[0x300], flying[0x300], system_object[96], vtable[96];
+static unsigned char round_type[0x80];
 static int consumed, stopped_shots;
 static int notices, releases;
 static char feedback[2][128];
@@ -343,6 +344,36 @@ static void __fastcall test_native_death(void* who, void* edx) {
     CHECK(who == actor);
     ++script_deaths;
     actor[kDeadOff] = 1;
+}
+
+static void boss_skin_test(void) {
+    static const char* const bosses[] = {
+        "Finito_Brother", "finito_brother2", "Muerte_Rico", "dawn_candy",
+        "Gognitti_Vinnie", "LUPINO_JACK", "frankie_the_bat", "boris_dime",
+        "henchman_01", "Henchman_02", "henchman_03", "BB"
+    };
+    static const char* const others[] = {
+        "C7_All_KillerSuit", "C7_All_AesirSecurity", "michelle_payne", "punchinello_don",
+        "horne_nicole", "henchman_04", "finito_brother20", "lupino_jack_custom", "bb2", "npc_bb", "", NULL
+    };
+    unsigned char db[0x80] = {0};
+    setup(0);
+    CHECK(!game_boss(NULL) && !game_boss(actor));
+    *(void**)(actor + kSkinOff) = db;
+    for (size_t i = 0; i < sizeof bosses / sizeof bosses[0]; ++i) {
+        *(const char**)(db + kSkinName) = bosses[i];
+        CHECK(game_boss(actor));
+    }
+    g_player = actor;
+    CHECK(!game_boss(actor));
+    g_player = NULL;
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; ++i) {
+        *(const char**)(db + kSkinName) = others[i];
+        CHECK(!game_boss(actor));
+    }
+    *(void**)(actor + kSkinOff) = NULL;
+    if (!failed)
+        puts("campaign boss skin recognition test ok");
 }
 
 static void scripted_bed_test(void) {
@@ -797,6 +828,7 @@ static void weapon_scene(int id) {
     *(void**)(room + kRoomLevel) = image;
     memcpy(room + kRoomBounds, bounds, sizeof bounds);
     *(void**)(actor + kSkinOff) = skin;
+    *(const char**)(skin + kSkinName) = "C7_All_KillerSuit";
     skin[kAutoAimTarget] = 1;
     *(void**)(actor + kRoomOff) = room;
     *(float*)(actor + kHealthOff) = 1.f;
@@ -804,6 +836,9 @@ static void weapon_scene(int id) {
     rooms_identity((float*)(actor + kPlaceOff));
     *(float*)(actor + kPlaceOff + 40) = kStands;
     *(void**)(bullet + kShotSystemOff) = system_object;
+    *(void**)(bullet + kShotTypeOff) = round_type;
+    *(const char**)(round_type + kTypeName) = "bullet_beretta";
+    round_type[kTypeHarmsOff] = 1;
     *(void**)system_object = vtable;
     *(void**)(vtable + 0x2c) = (void*)fake_create;
     gun_load_clip(arsenal, 0, 3);
@@ -846,6 +881,7 @@ static void drop_test(void) {
     strcpy_s((char*)message + kCreateName, 28, "enemy_beretta");
     gun_create(system_object, NULL, message, 123, room, m + 9, m + 9, m, NULL);
     CHECK(!g_gun_count && !gun_in_flight(flying));
+    *(const char**)(skin + kSkinName) = "lupino_jack";
     guns_death(actor);
     gun_create(system_object, NULL, message, 123, room, m + 9, m + 9, m, NULL);
     CHECK(g_gun_count == 1 && gun_in_flight(flying) && g_drop[0].ammo == 3 && !g_drop[0].recover);
@@ -853,11 +889,15 @@ static void drop_test(void) {
     gun_init(flying, NULL, 765, skin, room, m + 9, m + 9, m);
     CHECK(!g_gun_count && !weapon_pose(0, m));
     // A sniper can report the hit synchronously with no nested flight.
+    *(const char**)(skin + kSkinName) = "C7_All_KillerSuit";
     g_camera = camera;
     g_player = image;
     rooms_identity((float*)(camera + kCameraMatrix));
     *(void**)(camera + kViewRoom) = room;
     memset(&g_gun_ray, 0, sizeof g_gun_ray);
+    *(int*)(image + kWeaponOff) = 7;
+    CHECK(gun_hit(actor, g_player, "Gun") && game_weapon_id(actor) == 3 && !g_gun_count);
+    *(int*)(image + kWeaponOff) = 15;
     CHECK(gun_hit(actor, g_player, "Gun"));
     CHECK(g_gun_count == 1 && !game_weapon_id(actor) && g_drop[0].ammo == 3);
     g_camera = NULL;
@@ -874,6 +914,16 @@ static void drop_test(void) {
         rooms_identity(relative);
         relative[10] = 1.2f - kStands;
         gun_mount(actor, "gun", (float*)(actor + kPlaceOff), relative);
+        *(const char**)(round_type + kTypeName) = "bullet_shotgun_straight";
+        gun_ray_begin(bullet, NULL, 1, start, across);
+        gun_ray_end(bullet, start, end, 1);
+        CHECK(!g_gun_count && game_weapon_id(actor) == 3 && gun_clip(arsenal, 0) == 5);
+        *(const char**)(round_type + kTypeName) = "bullet_beretta";
+        *(const char**)(skin + kSkinName) = "bb";
+        gun_ray_begin(bullet, NULL, 1, start, across);
+        gun_ray_end(bullet, start, end, 1);
+        CHECK(!g_gun_count && game_weapon_id(actor) == 3 && gun_clip(arsenal, 0) == 5);
+        *(const char**)(skin + kSkinName) = "C7_All_KillerSuit";
         gun_ray_begin(bullet, NULL, 1, start, across);
         gun_ray_end(bullet, start, end, 1);
         CHECK(g_gun_count == 1 && !game_weapon_id(actor) && g_drop[0].ammo == 5);
@@ -932,6 +982,23 @@ static void enemy_scene(int id) {
     *(int*)pocket[weapon_single(id)] = 22;
 }
 
+static void enemy_landing_test(void) {
+    float from[] = {0, 7.5f, 0}, to[] = {0, 0, 2}, wrong[] = {0, 7, 0};
+    float* place = (float*)(actor + kPlaceOff);
+    enemy_scene(3);
+    g_knock_enabled = 1;
+    place[10] += from[1];
+    CHECK(!game_knock_shift(actor, from, to));
+    knocked_down = 1;
+    CHECK(!game_knock_shift(actor, wrong, to));
+    CHECK(game_knock_shift(actor, from, to));
+    CHECK(fabsf(place[10] - kStands) < .001f && place[11] == 2);
+    CHECK(!game_knock_shift(actor, to, from));
+    g_knock_enabled = knocked_down = 0;
+    if (!failed)
+        puts("enemy controller landing and stale placement test ok");
+}
+
 static int flight_calls, blast_calls, named_impact;
 static void __fastcall count_blast(void* shot, void* edx, void* message) {
     CHECK(shot == bullet);
@@ -971,6 +1038,7 @@ static void explosive_disarm_test(void) {
         gun_mount(actor, "Gun", (float*)(actor + kPlaceOff), relative);
         /* Identify the projectile, even after Max switches weapons. */
         *(int*)(image + kWeaponOff) = kind ? 3 : 14;
+        *(const char**)(db + kTypeName) = kind == 1 ? "bullet_m79" : kind == 2 ? "grenade" : "bullet_beretta";
         db[kTypeExplosionsOff] = kind == 1 || kind == 3;
         db[kTypeExplosionsOff + 1] = kind == 2;
         named_impact = kind == 3;
@@ -979,12 +1047,12 @@ static void explosive_disarm_test(void) {
         *(float*)(bullet + kShotWayOff) = 20;
         flight_calls = blast_calls = stopped_shots = 0;
         CHECK(flight_detour(bullet, NULL, NULL) == 17);
-        CHECK(!game_weapon_id(actor) && g_gun_count == 1 && !damages);
+        CHECK(game_weapon_id(actor) == (kind ? 3 : 0) && g_gun_count == !kind && !damages);
         CHECK(stopped_shots == !kind && blast_calls == db[kTypeExplosionsOff]);
         if (kind) {
-            CHECK(gun_contacted(bullet) && !gun_in_flight(bullet));
+            CHECK(!gun_contacted(bullet) && !gun_in_flight(bullet));
             CHECK(flight_detour(bullet, NULL, NULL) == 17);
-            CHECK(flight_calls == 2 && blast_calls == 1 && !stopped_shots && !damages && g_gun_count == 1);
+            CHECK(flight_calls == 2 && blast_calls == 1 && !stopped_shots && !damages && !g_gun_count);
             gun_init(bullet, NULL, 765, db, room, at, at, relative);
             CHECK(!gun_contacted(bullet));
         }
@@ -994,7 +1062,7 @@ static void explosive_disarm_test(void) {
     memset(bullet, 0, sizeof bullet);
     guns_clear();
     if (!failed)
-        puts("weapon disarm preserves grenade fuse and M79 impact, consumes ordinary bullets test ok");
+        puts("grenade and M79 keep their blast without disarming, even after a weapon switch");
 }
 
 static void hit_arm(const char* bone, float damage, int type) {
@@ -1006,6 +1074,54 @@ static void hit_arm(const char* bone, float damage, int type) {
     CHECK(bullet_detour(actor, NULL, damage, type, image, label) == (gun ? 0 : 17));
     CHECK(damages == calls + !gun);
     CHECK(*(float*)(actor + kHealthOff) == hp - (gun || invulnerable ? 0 : damage));
+}
+
+static void disarm_filter_test(void) {
+    static const char* const rounds[] = {
+        "bullet_beretta", "BULLET_BERETTADUAL", "bullet_deserteagle", "bullet_sniper",
+        "bullet_sniper2x", "bullet_sniper4x",
+        "bullet_shotgun_straight", "bullet_pumpshotgun", "bullet_pumpshotgun_group",
+        "bullet_sawedshotgun", "bullet_sawedshotgun_group", "bullet_jackhammer", "bullet_jackhammer_group",
+        "bullet_ingram", "bullet_ingram_noeffects", "bullet_mp5", "bullet_m79", "grenade",
+        "bullet_sniper_custom", "bullet_beretta_extra", NULL
+    };
+    for (int boss = 0; boss <= 1; ++boss) {
+        for (size_t i = 0; i < sizeof rounds / sizeof rounds[0]; ++i) {
+            int allowed = !boss && i < 6;
+            for (int hand = 0; hand <= 1; ++hand) {
+                enemy_scene(7);
+                *(const char**)(round_type + kTypeName) = rounds[i];
+                if (boss)
+                    *(const char**)(skin + kSkinName) = "gognitti_vinnie";
+                hit_arm(hand ? "Hand-R" : "Gun", 10, 0);
+                CHECK(g_gun_count == allowed && game_weapon_id(actor) == (allowed ? 0 : 7));
+                if (!allowed)
+                    CHECK(gun_clip(arsenal, 0) == 3);
+            }
+        }
+    }
+
+    // Shotgun damage must not prime a later pistol hit on the same arm.
+    enemy_scene(3);
+    *(const char**)(round_type + kTypeName) = "bullet_pumpshotgun";
+    hit_arm("LoArm-R", 5, 0);
+    *(const char**)(round_type + kTypeName) = "bullet_deserteagle";
+    hit_arm("LoArm-R", 4, 0);
+    CHECK(!g_gun_count && damages == 2 && game_weapon_id(actor) == 3);
+    hit_arm("LoArm-R", 4, 0);
+    CHECK(g_gun_count == 1 && !game_weapon_id(actor));
+
+    enemy_scene(3);
+    gun_ray_begin(bullet, NULL, 0, NULL, NULL);
+    CHECK(!gun_disarming_round(g_player));
+    memset(&g_gun_ray, 0, sizeof g_gun_ray);
+    for (int id = 0; id <= 15; ++id) {
+        *(int*)(image + kWeaponOff) = id;
+        CHECK(gun_disarming_round(g_player) == (id == 3 || id == 4 || id == 5 || id == 15));
+    }
+    guns_clear();
+    if (!failed)
+        puts("disarm filters for gun hits, arm wounds, pellets, bosses and synchronous shots ok");
 }
 
 static int playback;
@@ -1064,6 +1180,15 @@ static void hurt_animation_test(void) {
         play_pair(anims, 2, 45, 45, 15);
         age_physical_hits(.2f);
         play_pair(anims, 47, 47, 47, 15);
+        /* A second hit during a boss's grace period has no active rig. */
+        g_knock_enabled = 1;
+        *(const char**)(skin + kSkinName) = "lupino_jack";
+        remember_physical_hit(actor);
+        play_pair(anims, 47, 47, 47, 0);
+        age_physical_hits(.3f);
+        play_pair(anims, 47, 47, 47, 15);
+        *(const char**)(skin + kSkinName) = NULL;
+        g_knock_enabled = 0;
         firing_mask = 1;
         remember_physical_hit(actor);
         ++*(unsigned*)(actor + kIdOff); // address reused
@@ -1177,8 +1302,15 @@ static void __fastcall fire_tick(void* who, void* edx, void* time) {
         --*(int*)pocket[3];
     if (fire_mode == SwitchGun)
         *(int*)(actor + kWeaponOff) = 5;
+    if (knocked_down) {
+        // The native AI tried to move and gravity advanced during the shot.
+        float* place = (float*)(actor + kPlaceOff);
+        place[9] += .04f;
+        place[10] -= .03f;
+    }
 }
 static void fire_case(int enabled, int mask, int mode, int allowed, int right, int left) {
+    int run = knocked_down ? mask > 0 : mask != 0;
     enemy_scene(4);
     g_weapon_enabled = enabled;
     g_gun_create = fire_create;
@@ -1187,7 +1319,11 @@ static void fire_case(int enabled, int mask, int mode, int allowed, int right, i
     fired = ticks = 0;
     character_tick_detour(actor, NULL, NULL);
     CHECK(!g_gun_turn && !g_request && fired == allowed);
-    CHECK(ticks == (mask != 0) && (mask || actor[kUpdateEquipment]));
+    CHECK(ticks == run && (run || actor[kUpdateEquipment]));
+    if (knocked_down) {
+        float* place = (float*)(actor + kPlaceOff);
+        CHECK(!test_reacting(actor) && place[9] == 0 && place[10] == kStands);
+    }
     CHECK(gun_clip(arsenal, 0) == right && gun_clip(arsenal, 1) == left);
     CHECK(*(int*)pocket[3] == 22 - (mode == Reload));
 }
@@ -1207,6 +1343,20 @@ static void reaction_fire_test(void) {
     fire_case(1, 1, SwitchGun, 0, 3, 6);
     fire_case(1, 1, UnknownHand, 0, 3, 6);
     fire_case(1, 1, DoubleEvent, 0, 3, 6);
+    knocked_down = 1;
+    fire_case(1, -1, FireBoth, 0, 3, 7);
+    fire_case(1, 0, FireBoth, 0, 3, 7);
+    fire_case(1, 1, FireBoth, 1, 2, 7);
+    fire_case(0, 2, FireBoth, 2, 3, 6);
+    fire_case(1, 3, FireBoth, 3, 2, 6);
+    fire_case(1, 1, UnknownHand, 0, 3, 6);
+    enemy_scene(4);
+    *(float*)(actor + kHealthOff) = 0;
+    fired = ticks = 0;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(!ticks && !fired);
+    knocked_down = 0;
+    firing_mask = 1;
     enemy_scene(9);
     gun_load_clip(arsenal, 0, 0);
     CHECK(gun_pause_reaction(actor, &aiming) && !aiming);
@@ -1236,6 +1386,7 @@ int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
     CHECK(!config_weapon_physics());
     room_reload_test();
+    boss_skin_test();
     scripted_bed_test();
     door_game_test();
     scene_test();
@@ -1318,6 +1469,8 @@ int main(void) {
     config_load(ini);
     DeleteFileW(ini);
     CHECK(config_enemy_reactions());
+    disarm_filter_test();
+    enemy_landing_test();
     hurt_animation_test();
     injury_test();
     reaction_fire_test();

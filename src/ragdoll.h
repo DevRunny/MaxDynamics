@@ -14,7 +14,7 @@ int ragdoll_react(void* character, int part, const float* point, const float dir
     float speed, float damage, int weapon);
 int ragdoll_reacting(void* character);
 int ragdoll_reaction_count(void);
-/* -1 outside a live reaction, otherwise a permitted barrel mask (R=1,
+/* -1 outside a live reaction or its brief fall, otherwise a barrel mask (R=1,
    L=2). Optional output adds a small level-space deflection to a unit ray. */
 int ragdoll_reaction_aim(void* character, float direction[3]);
 struct ReactionState {

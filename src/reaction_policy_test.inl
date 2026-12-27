@@ -12,6 +12,7 @@ static void check_sniper_head(const wchar_t* path) {
     for (int i = 0; i < 3; ++i) {
         ragdoll_drop_all();
         Actor& a = g_actor[15];
+        g_boss = i == 1 ? &a : nullptr;
         float pos[64][3], world[64][12], home[12];
         stance_positions(kStances[0], pos);
         skeleton_world(pos, world);
@@ -79,6 +80,7 @@ static void check_sniper_head(const wchar_t* path) {
         check(early < 45 && angle < 65 && gap < .025f, "sniper shot does not snap or separate the neck");
         check(drop < .10f && lead < .15f, "sniper shot does not fold the head down or drive the hips ahead");
     }
+    g_boss = nullptr;
 }
 
 // Exercise the real path from the incoming projectile to the live rig and
@@ -203,6 +205,27 @@ static void check_reaction_policy(const wchar_t* path) {
             fabsf(first.vertical_speed - after.vertical_speed) < .001f,
             "neither death nor the end of the projectile path repeats a consumed bullet");
     }
+    // A boss can die during the interval between flinches. The shot
+    // still belongs to the gun fired before the player switched weapons.
+    ragdoll_drop_all();
+    Actor& boss = living(14);
+    g_boss = &boss;
+    check(ragdoll_react(&boss, kTorso, nullptr, incoming, 10, 5, 3), "initial boss flinch");
+    for (int j = 0; j < frames(.4f); ++j)
+        ragdoll_advance(1.0f / g_fps);
+    static int fatal;
+    g_weapon = 5;
+    policy_flight_begin(&fatal, chest, 1, 0, incoming);
+    g_weapon = 13;
+    check(policy_on_bullet(&boss, game_player(), 0, 5, 10, 0, "JBack") && !ragdoll_reacting(&boss),
+        "a hit in the boss cooldown does not start a second flinch");
+    boss.alive_dead = true;
+    policy_on_death(&boss);
+    policy_flight_end(chest, nullptr);
+    RagdollState killed{};
+    check(ragdoll_has(&boss) && ragdoll_state(&boss, &killed) && killed.max_speed > .1f,
+        "the lethal shot during the boss cooldown keeps its impulse");
+    g_boss = nullptr;
     check_sniper_head(path);
     ragdoll_drop_all();
     g_test_player = player;

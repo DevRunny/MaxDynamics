@@ -44,13 +44,20 @@ Enabled=1
 
 `[EnemyReactions]` lets wounded enemies stagger, brace against a wall,
 fall and get back up. They try to cover their worst wound and can still
-fire a pistol with the other hand. Rifles and shotguns need both hands.
+fire a pistol with the other hand. They can keep firing as their knees
+give way if they can still aim. Rifles and shotguns need both hands.
 Opening a door can push an enemy back without dealing damage.
 
-`[WeaponPhysics]` lets Max shoot a gun out of an enemy’s hand and catch it
-in midair. A hit on the gun alone deals no damage. Dropped guns keep the
-rounds left in the magazine. Enemies can draw a spare or pick up a loaded
-gun within 8 m in the same room.
+Bosses flinch briefly when shot. Bullets can’t knock them down or
+interrupt their recovery after a blast.
+
+With `[WeaponPhysics]` enabled, shoot an enemy’s gun to knock it loose.
+Only the Beretta (single or dual), Desert Eagle and sniper rifle can
+disarm enemies. Bosses can’t be disarmed.
+
+A hit on the gun alone deals no damage. Max can catch it in midair.
+Dropped guns keep the rounds left in the magazine. Enemies can draw
+a spare or pick up a loaded gun within 8 m in the same room.
 
 Enable both features to disarm an enemy with a shot to the arm.
 Hits to the same arm within 0.12 seconds count together.
@@ -78,6 +85,7 @@ ProneFire=1
 With `Enabled=1` in `[Knockdown]`, Max can knock down several enemies in one
 move. Contact deals no extra damage. If a blast throws Max into enemies,
 he can knock them down even outside the blast radius.
+Enemies who fall off a ledge get up on the lower floor if there’s room to stand.
 
 All four blast switches work independently, even with `Enabled=0`.
 This example lets hand grenades and M79 blasts knock down only enemies.

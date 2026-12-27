@@ -68,8 +68,31 @@ static void reaction_cost(int count, float dt) {
         count, g_fps, sim / n, pose / n, worst, ragdoll_reaction_count());
 }
 
+static bool check_falling_aim(float dt) {
+    Actor& a = g_actor[1];
+    bool fired = false;
+    for (int j = 0; j < frames(.65f); ++j) {
+        float aim[3]{};
+        int mask = ragdoll_reaction_aim(&a, aim);
+        if (j * dt >= .35f)
+            check(mask == -1, "a falling enemy loses the firing window within 350 ms");
+        if (mask > 0) {
+            float hips[12];
+            world_of(a, node_index(kBoneName[kPelvis]), hips);
+            check(mask == 1 && isfinite(aim[0]) && isfinite(aim[1]) && isfinite(aim[2]),
+                "a falling pistol user can aim with the gun hand");
+            check(hips[10] > kFloor + .20f, "a grounded enemy cannot keep firing");
+            fired = true;
+        }
+        reaction_frame(1, dt);
+    }
+    check(ragdoll_downed(&a), "the firing window expires while the enemy is still down");
+    return fired;
+}
+
 static void check_combat_balance(float dt) {
     Actor& a = g_actor[1];
+    int fallingShots = 0;
     auto joint = [&](int part) {
         float m[12];
         world_of(a, node_index(kBoneName[part]), m);
@@ -166,6 +189,8 @@ static void check_combat_balance(float dt) {
                     if (part >= kUpLegR) {
                         minFlex = fminf(minFlex, flex);
                         legFalls += !!ragdoll_downed(&a);
+                        if (ragdoll_downed(&a))
+                            fallingShots += check_falling_aim(dt);
                     }
                 }
             }
@@ -183,6 +208,52 @@ static void check_combat_balance(float dt) {
         check(crouchFalls <= 6 && sprintFalls <= 6, "crouching and running do not automatically trigger a fall");
         check(fired >= 78, "wounded enemies have a sustained firing opportunity");
     }
+    printf("leg hits with a firing opportunity after loss of balance %d\n", fallingShots);
+    check(fallingShots > 0, "an armed enemy who loses footing after a leg hit can still fire briefly");
+}
+
+static void check_boss_reactions(float dt) {
+    Actor& a = g_actor[1];
+    g_boss = &a;
+    const float dir[] = {0, 0, -1}, blast[] = {0, kFloor, 1};
+    const int interval = frames(.08f);
+    ragdoll_drop_all();
+    upright(a);
+    check(ragdoll_react(&a, kTorso, nullptr, dir, 87.5f, 9, 15) && ragdoll_reacting(&a),
+        "a boss reacts to a strong rifle hit");
+    for (int j = 0; j < frames(1.0f); ++j) {
+        if (j && j % interval == 0 && j * dt < .60f)
+            ragdoll_react(&a, kTorso, nullptr, dir, 15, 5, 8);
+        reaction_frame(1, dt);
+        check(!ragdoll_downed(&a), "automatic fire cannot knock a boss down");
+        if ((j + 1) * dt >= .35f)
+            check(!ragdoll_reacting(&a), "a burst cannot prolong or immediately restart a boss reaction");
+    }
+
+    auto recovery = [&](bool shoot) {
+        ragdoll_drop_all();
+        upright(a);
+        check(ragdoll_react(&a, kLoLegL, nullptr, dir, 21.25f, 9, 3), "boss hit before a blast");
+        reaction_frame(1, dt);
+        check(ragdoll_reacting(&a) && ragdoll_blast_knock(&a, blast, 1) && ragdoll_downed(&a),
+            "an explosion can knock down a reacting boss");
+        int j = 0;
+        for (; ragdoll_downed(&a) && j < frames(4.0f); ++j) {
+            if (shoot && j * dt >= 1.8f && j % interval == 0)
+                ragdoll_react(&a, kTorso, nullptr, dir, 28.75f, 10, 10);
+            reaction_frame(1, dt);
+        }
+        check(j * dt > 1.9f && !ragdoll_downed(&a) && !ragdoll_has(&a) && !a.alive_dead,
+            "the boss recovers from the blast");
+        return j;
+    };
+    int normal = recovery(false), underFire = recovery(true);
+    printf("boss recovery at %.0f FPS without shots %.3f s under fire %.3f s\n", g_fps, normal * dt, underFire * dt);
+    // Both runs share the world's fractional 60 Hz step. At 144 FPS
+    // they can start on different sides of the same physics tick.
+    check(abs(normal - underFire) <= ceilf(g_fps / 60.0f), "shots cannot delay a boss getting back up");
+    ragdoll_drop_all();
+    g_boss = nullptr;
 }
 
 #include "step_test.inl"
@@ -199,6 +270,7 @@ static void check_reactions(const wchar_t* path) {
     const float dt = 1.0f / g_fps;
     check_combat_balance(dt);
     check_step_injuries(dt);
+    check_boss_reactions(dt);
     Actor& a = g_actor[1];
     ReactionState s{};
     RagdollState body{};

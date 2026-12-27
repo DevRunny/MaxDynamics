@@ -46,7 +46,7 @@ static void guns_finish_actor(struct GunOwner* owner, void* actor);
 static void guns_death(void* actor);
 static void guns_frame(float dt);
 static int gun_hit(void* actor, void* shooter, const char* bone);
-static void gun_arm_wound(void* actor, const char* bone, float damage);
+static void gun_arm_wound(void* actor, void* shooter, const char* bone, float damage);
 static int gun_pause_reaction(void* actor, struct GunOwner** ready);
 static void gun_reaction_tick(struct GunOwner* owner, void* edx, void* time);
 static void gun_mount(void* actor, const char* bone, const float place[12], const float relative[12]);
@@ -213,6 +213,7 @@ enum {
     kCreateCount = 0x4C,
     kShotOwnerOff = 0x1FD,
     kShotTypeOff = 0x1F1, /* projectile: the database entry it was made from */
+    kTypeName = 0x04,     /* projectile type's first engine string, without .txt */
     kTypeExplosionsOff = 0x66, /* consecutive CollisionExplosion and DelayedExplosion bytes */
     kTypeHarmsOff = 0x74, /* and in that entry: DamagesCharacter */
     kShotWayOff = 0x20E,  /* projectile: velocity, in its room */
@@ -654,6 +655,32 @@ int game_is_dead(const void* character) {
     return health_of(character, &hp) && (hp <= 0.0f || marked_dead(character));
 }
 
+/* The Finito brothers share a health class with ordinary enemies. Use
+   the full campaign skin names and recheck them when actors are reused. */
+int game_boss(void* character) {
+    static const char* const names[] = {
+        "finito_brother", "finito_brother2", "muerte_rico", "dawn_candy",
+        "gognitti_vinnie", "lupino_jack", "frankie_the_bat", "boris_dime",
+        "henchman_01", "henchman_02", "henchman_03", "bb"
+    };
+    const char* name;
+    if (!character || character == g_player)
+        return 0;
+    name = (const char*)rd_ptr(rd_ptr(character, kSkinOff), kSkinName);
+    if (!name)
+        return 0;
+    __try {
+        /* Skip string comparisons for the common C1_ through C7_ skins. */
+        int initial = (unsigned char)name[0] | 0x20;
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+            if (names[i][0] == initial && !_stricmp(name, names[i]))
+                return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
 /* Michelle has AutoAimTarget set. The prologue kills her in a staging
    room, teleports her onto the bed and asks for michelle_dead.kf2 again.
    The nightmare bedrooms also use this custom pose. Read the current
@@ -1032,19 +1059,20 @@ int game_level_triangles(void* character, const float* body, int points, const f
     float* out, int max_triangles) {
     static void* stack[8192];
     struct Gather g;
-    int top = 0, separateDoors;
+    int top = 0, separateDoors, living;
     unsigned char* child;
     memset(&g, 0, sizeof g);
     g.character = character;
     /* A moving leaf must not leave a second, frozen copy in a doll's
        private mesh. Short-lived dive and weapon queries still need it. */
-    separateDoors = character && (ragdoll_has(character) || ragdoll_downed(character) ||
-        ragdoll_reacting(character));
+    /* A bullet reaction can turn into a fall using the very same mesh. */
+    living = character && (ragdoll_downed(character) || ragdoll_reacting(character));
+    separateDoors = living || (character && ragdoll_has(character));
     g.body = body;
     g.points = points;
     g.center = center;
     g.reach = reach;
-    g.depth = character == g_player && ragdoll_downed(character) ? RAG_PLAYER_DROP : 13.0f;
+    g.depth = living ? RAG_LANDING_DROP : 13.0f;
     g.out = out;
     g.max = max_triangles;
     if (!g_scene || !g_mesh || !g_mesh_count)
@@ -2115,7 +2143,7 @@ int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     at[2] += to[2] - from[2];
     if (to[1] != from[1]) {
         float drop = from[1] - to[1];
-        if (actor != g_player || !ragdoll_downed(actor) || !(drop > 0.18f && drop <= RAG_PLAYER_DROP) ||
+        if (!ragdoll_downed(actor) || !(drop > 0.18f && drop <= RAG_LANDING_DROP) ||
             fabsf(at[1] - from[1] - 0.975f) > 0.06f)
             return 0;
         at[1] -= drop;
@@ -2281,13 +2309,32 @@ static void jump_after_move(const unsigned char* actor) {
     }
 }
 
+/* CharacterTick owns firing and ammunition, but also advances the AI's
+   movement. Keep the controller at the start of the fall until Jolt finds
+   a landing. Leave room changes, scripted moves and death alone. */
+static int falling_fire_tick(void* actor, struct GunOwner* aiming, void* edx, void* time) {
+    unsigned char *room, *after;
+    float start[12], place[12];
+    if (!g_set_place || !g_refresh || !read_place(actor, &room, start) || !room_holds(room, start + 9))
+        return 0;
+    gun_reaction_tick(aiming, edx, time);
+    if (g_set_place && g_refresh && ragdoll_downed(actor) && !game_is_dead(actor) &&
+        read_place(actor, &after, place) && room == after) {
+        float x = place[9] - start[9], y = place[10] - start[10], z = place[11] - start[11];
+        float drift = x*x + y*y + z*z;
+        if (drift > 1.e-10f && drift <= .50f * .50f)
+            set_place(actor, room, start + 9, place);
+    }
+    return 1;
+}
+
 /* Suspend only the affected character's actions. Damage, death, the camera
    clock and equipment remain live. No persistent input flag to clear. */
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
     float radius, at[3];
     struct GunOwner *runner = NULL, *aiming = NULL;
     int down = g_knock_enabled && ragdoll_downed(actor);
-    int pause = !down && g_knock_enabled && actor != g_player && config_enemy_reactions() &&
+    int pause = g_knock_enabled && actor != g_player && config_enemy_reactions() &&
         gun_pause_reaction(actor, &aiming);
     if (g_weapon_enabled && actor != g_player && !pause && !aiming)
         runner = guns_actor(actor);
@@ -2296,6 +2343,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         // while actions are suspended. It queries both hand mounts through
         // bone_asked and clears the flag itself, including on the last frame.
         unsigned char refresh = 1;
+        if (down && aiming && falling_fire_tick(actor, aiming, edx, time))
+            return;
         if (actor == g_player) {
             float place[12];
             prone_reset();
@@ -2316,10 +2365,10 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         }
         if (wr((unsigned char*)actor + kUpdateEquipment, &refresh, 1)) {
             tick_accessories(actor, time);
-            if (pause && knock_tracking() && game_knock_target(actor, at, &radius))
+            if (!down && pause && knock_tracking() && game_knock_target(actor, at, &radius))
                 knock_candidate(actor, at, radius);
-            return;
         }
+        return;
     }
     if ((g_jump_enabled || g_prone_enabled) && actor == g_player && !game_is_dead(actor)) {
         if (g_jump_enabled)
@@ -2350,7 +2399,10 @@ static void remember_physical_hit(void* actor) {
     struct PhysicalHit* slot = g_physical_hit;
     unsigned number;
     void *anims, *skeleton;
-    if (!actor || actor == g_player || (!ragdoll_reacting(actor) && !ragdoll_downed(actor)) ||
+    /* A boss between flinches still needs to consume the native hurt
+       choice or automatic fire can lock him in the game's pain clip. */
+    if (!actor || actor == g_player || (!ragdoll_reacting(actor) && !ragdoll_downed(actor) &&
+        !(game_reactions_ready() && game_boss(actor))) ||
         !(anims = rd_ptr(actor, kAnimsOff)) || !(skeleton = skeleton_of(actor)) ||
         !rd((unsigned char*)actor + kIdOff, &number, 4))
         return;
@@ -2733,7 +2785,7 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
        the weapon this way. Death has its own one-shot drop and magazine. */
     if (held && health_of(character, &after) && after > 0 && after < hp && !marked_dead(character) &&
         held == game_weapon_id(character))
-        gun_arm_wound(character, name, damage);
+        gun_arm_wound(character, shooter, name, damage);
     return result;
 }
 

@@ -11,18 +11,20 @@ struct ObservedPose {
 } g_seen[kMaxMen];
 
 // A successful catch returns control to the game long before a wounded
-// limb has recovered. Keep only the residual effort limits between hits.
+// limb has recovered. Bosses use the same short history to get a turn
+// to fight back, even under sustained fire.
 // The addresses below are identity checks only. Never dereference them.
 struct RecentInjury {
     void *actor, *top, *root;
     MuscleInjury injury;
     float age;
+    bool boss;
 } g_recent[kMaxMen];
 int g_recentCount = 0;
 
 void save_injury(const Doll& d) {
     const MuscleInjury& injury = d.reaction.injury;
-    if (*std::max_element(std::begin(injury.loss), std::end(injury.loss)) <= 0.0f)
+    if (!d.reaction.boss && *std::max_element(std::begin(injury.loss), std::end(injury.loss)) <= 0.0f)
         return;
     int index = g_recentCount;
     if (index < kMaxMen)
@@ -33,7 +35,16 @@ void save_injury(const Doll& d) {
             if (g_recent[i].age > g_recent[index].age)
                 index = i;
     }
-    g_recent[index] = { d.character, d.skel.top, d.skel.node[0], injury, 0 };
+    g_recent[index] = { d.character, d.skel.top, d.skel.node[0], injury, 0, d.reaction.boss };
+}
+
+bool boss_recovering(void* actor, const GameSkeleton& skel) {
+    for (int i = 0; i < g_recentCount; ++i) {
+        const RecentInjury& hit = g_recent[i];
+        if (hit.actor == actor && hit.boss && hit.top == skel.top && hit.root == skel.node[0])
+            return true;
+    }
+    return false;
 }
 
 void restore_injury(Doll& d) {
@@ -58,7 +69,7 @@ void forget_reactions() {
 
 void age_observations(float dt) {
     for (int i = g_recentCount - 1; i >= 0; --i)
-        if ((g_recent[i].age += dt) >= MuscleInjury::limit / MuscleInjury::recovery)
+        if ((g_recent[i].age += dt) >= (g_recent[i].boss ? 0.65f : MuscleInjury::limit / MuscleInjury::recovery))
             g_recent[i] = g_recent[--g_recentCount];
     for (auto& h : g_seen) {
         if (!h.actor)
@@ -318,6 +329,7 @@ void brace_limb(Doll& d, int part, float angle, float torque) {
 
 void drop_balance(Doll& d) {
     stop_muscles(d);
+    d.reaction.firing = 0;
     if (!d.down)
         return;
     save_injury(d);
@@ -478,6 +490,14 @@ void choose_step(Doll& d, Vec3Arg capture) {
     r.lastStep = d.age;
 }
 
+// A buckling knee need not cost the shooter his aim. Stop when the
+// torso turns over, he hits the ground or he goes over a ledge.
+bool can_aim_falling(const Doll& d, Vec3Arg hips, float upright) {
+    int part = d.reaction.lastPart;
+    return (part >= kUpLegR || part == kTorso || part == kPelvis) &&
+        upright > 0.40f && hips.GetY() > d.floor_y + 0.30f && d.ground >= d.floor_y - 0.18f;
+}
+
 void balance_step(Doll& d) {
     Reaction& r = d.reaction;
     r.injury.heal(kStep);
@@ -588,7 +608,8 @@ void balance_step(Doll& d) {
     bool stable = r.contacts && r.unsupported < 0.03f && horizontal(r.velocity).Length() < 1.10f &&
                   horizontal(capture - hips).Length() < 0.30f && hips.GetY() > d.floor_y + r.height * 0.8f;
     int held = game_weapon_id(d.character);
-    r.firing = arm_targets(r.arms, d, kStep, held, d.down && stable, goal, r.aim);
+    bool aiming = d.down && (stable || can_aim_falling(d, hips, upright));
+    r.firing = arm_targets(r.arms, d, kStep, held, aiming, goal, r.aim);
     // Let the damaged arm sag under its own weight. The aim check above
     // still compares the actual muzzle with the intended line of fire.
     // Protective reaches and the palm covering a wound take priority.
@@ -603,8 +624,6 @@ void balance_step(Doll& d) {
         }
     }
     reach_support(d, goal, held);
-    if (!d.down || !stable)
-        r.firing = 0;
     Quat pelvis = g_world->GetBodyInterface().GetRotation(d.body[kPelvis]).SLERP(goal[kPelvis], 0.15f);
     for (int i = 1; i < RAGDOLL_PARTS; ++i) {
         bool arm = i >= kUpArmR && i <= kHandL;
@@ -690,7 +709,10 @@ void balance_result(Doll& d) {
         d.over = d.last;
     if (r.contacts)
         r.stanceHeight = max(r.stanceHeight, min(elevation, r.height));
-    if (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > 0.30f) {
+    // Blast and contact knockdowns enter drop_balance directly. Only
+    // suppress loss of balance from a surviving boss's bullet reaction.
+    bool flinch = d.down && r.boss;
+    if (!flinch && (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > 0.30f)) {
         game_log("reaction balance lost %p t %.3f height %.3f stance %.3f up %.3f unsupported %.3f",
             d.character, d.age, elevation, r.stanceHeight, vertical, r.unsupported);
         drop_balance(d);
@@ -701,8 +723,8 @@ void balance_result(Doll& d) {
     bool quiet = r.contacts && r.moving < 0 && vertical > 0.86f && horizontal(r.velocity).Length() < 0.58f;
     r.quiet = quiet ? r.quiet + kStep : 0;
     r.recover = max(0.0f, r.recover - kStep);
-    if (r.recover <= 0 && (r.blend > 0 || r.quiet >= 0.05f || r.sinceHit > 1.15f))
-        r.blend = min(1.0f, r.blend + kStep / 0.16f);
+    if (r.recover <= 0 && (flinch || r.blend > 0 || r.quiet >= 0.05f || r.sinceHit > 1.15f))
+        r.blend = min(1.0f, r.blend + kStep / (flinch ? 0.12f : 0.16f));
     if (r.blend >= 1.0f) {
         save_injury(d);
         destroy(d);

@@ -2,22 +2,23 @@
 
 Requires the Steam version of Max Payne 1.05.
 
-### Changes in 1.6.0
+### Changes in 1.6.1
 
-- Closed doors block bodies. A moving door can push a body along the floor.
-- Enemies can change their step near a ledge or stair, lean on a counter or brace against a wall. They can put out an arm to break a fall and use the other arm to shield their head.
-- An injured arm can sag. An enemy with a wounded knee puts more weight on the other leg. Strength returns over the next few seconds.
-- Michelle stays in her scripted pose on the bed in the prologue.
-- Knocking a gun loose no longer removes a live grenade or M79 round.
+- Enemies who fall off a ledge get up where they land if there’s room to stand. The get-up animation used to pull them back up to the ledge.
+- Bosses flinch briefly when shot. Bullets can’t knock them down or interrupt their recovery after a blast.
+- Wounded enemies can keep firing as their knees give way if they still have a grip on the gun and can aim.
+- Only the Beretta (single or dual), Desert Eagle and sniper rifle can disarm enemies. Bosses can’t be disarmed.
 
-Enable enemy reactions for the new balance and fall behavior and for doors to push living enemies. This setting is off by default. Edit `MaxDynamics.ini` and restart the game.
+To enable physical hit reactions, edit `MaxDynamics.ini` and restart the game. This setting is off by default.
 
 ```ini
 [EnemyReactions]
 Enabled=1
 ```
 
-Enable `[WeaponPhysics]` separately if you want to shoot a gun out of an enemy's hand.
+To disarm enemies, set `Enabled=1` under `[WeaponPhysics]` and shoot their gun. With both settings on, hits to the arm can also knock the gun loose.
+
+Explosions can still knock bosses down if you enable `GrenadeBlastEnemies` or `ObjectBlastEnemies` under `[Knockdown]`.
 
 ### Install
 

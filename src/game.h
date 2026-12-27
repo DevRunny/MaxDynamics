@@ -7,9 +7,8 @@
    floats: the X, Y and Z axes, then the translation. world = parent * local. */
 
 #define RAG_MAX_NODES 128
-/* Keep the street in the player's collision mesh when a blast sends
-   him over a rooftop or fire escape. */
-#define RAG_PLAYER_DROP 64.0f
+/* Keep the street in reach when a character goes over a roof or fire escape. */
+#define RAG_LANDING_DROP 64.0f
 
 /* All positions are in one system for the whole level, whatever room a thing
    is in. */
@@ -29,6 +28,8 @@ void game_log(const char* fmt, ...);
 
 int game_skeleton(void* character, struct GameSkeleton* out);
 int game_is_dead(const void* character);
+/* Named campaign opponents, excluding the player even with a custom skin. */
+int game_boss(void* character);
 /* The same engine objects, and the character is still dead. */
 int game_skeleton_alive(void* character, const struct GameSkeleton* skel);
 int game_skeleton_matches(void* character, const struct GameSkeleton* skel);
@@ -55,7 +56,7 @@ int game_level_triangles(void* character, const float* body, int points, const f
    draws only those who stand in a room that is in sight. `ground` is the height
    of the floor under him. */
 void game_follow(void* character, const float at[3], float ground);
-/* Only a verified lower landing can move the player into another room. */
+/* Only a verified lower landing can move a living character into another room. */
 int game_knock_shift(void* character, const float from[3], const float to[3]);
 void game_fall_damage(void* character, float fraction);
 /* Living auto-aim target with a valid controller in the current level. */

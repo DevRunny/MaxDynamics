@@ -71,7 +71,7 @@ struct GunDrop {
 struct GunRay {
     void *shot, *time;
     float from[3], dir[3];
-    int touched, body;
+    int inFlight, touched, body;
 };
 static struct GunRay g_gun_ray;
 static void* g_gun_system;
@@ -480,7 +480,7 @@ static int gun_pause_reaction(void* actor, struct GunOwner** ready) {
     *ready = NULL;
     if (mask < 0)
         return 0;
-    if (!(o = gun_record(actor)) || !mask || !g_gun_fire_ready || o->draw > 0)
+    if (game_is_dead(actor) || !(o = gun_record(actor)) || !o->id || !mask || !g_gun_fire_ready || o->draw > 0)
         return 1;
     if (o->id != weapon_single(o->id)) {
         if (mask != 3 && o->clip[mask == 2] <= 0)
@@ -659,10 +659,12 @@ static void __fastcall gun_create(void* system, void* edx, void* message, unsign
             q.owner = o;
             q.id = o->id;
             g_request = &q;
-        } else if (!o->death && !_strnicmp(name, "bullet_", 7) && (g_weapon_enabled || gun_reacting(o->actor))) {
+        } else if (!o->death && !_strnicmp(name, "bullet_", 7)) {
             // A real shot, not the sound or casing. Pellets share one charge.
+            // A falling shooter can still aim after the balance motors stop.
+            int mask = config_enemy_reactions() ? ragdoll_reaction_aim(o->actor, q.deviation) : -1;
             int pair = o->id != weapon_single(o->id), side = 0, certain = !pair;
-            if (pair && from) {
+            if (pair && from && (g_weapon_enabled || mask >= 0)) {
                 float frame[12], point[3], right, left;
                 if (room_frame(room, frame) && rd(from, point, sizeof point)) {
                     rooms_point(frame, point, point);
@@ -673,11 +675,11 @@ static void __fastcall gun_create(void* system, void* edx, void* message, unsign
                     certain = certain && fminf(right, left) < .85f && fabsf(left - right) > .04f;
                 }
             }
-            if (gun_reacting(o->actor)) {
+            if (mask >= 0) {
                 unsigned number;
-                int mask = ragdoll_reaction_aim(o->actor, q.deviation), bit = 1 << side;
+                int bit = 1 << side;
                 struct GunTurn* t = g_gun_turn && g_gun_turn->owner == o ? g_gun_turn : NULL;
-                if (mask >= 0 && gun_number(o->actor, &number) && number == owner &&
+                if (gun_number(o->actor, &number) && number == owner &&
                     game_weapon_id(o->actor) == o->id && gun_arsenal(o->actor) == o->arsenal) {
                     if (t && !certain)
                         t->uncertain = 1;
@@ -785,6 +787,28 @@ static int gun_explosive(void* shot) {
     return flags[0] || flags[1];
 }
 
+/* During flight the projectile identifies the weapon even after a switch.
+   Only a synchronous hit outside a flight uses the shooter's current gun. */
+static int gun_disarming_round(void* shooter) {
+    const char* name;
+    if (!g_gun_ray.inFlight) {
+        int id = weapon_single(game_weapon_id(shooter));
+        return id == 3 || id == 5 || id == 15;
+    }
+    if (!g_gun_ray.shot || gun_explosive(g_gun_ray.shot) != 0)
+        return 0;
+    name = (const char*)rd_ptr(rd_ptr(g_gun_ray.shot, kShotTypeOff), kTypeName);
+    if (!name)
+        return 0;
+    __try {
+        return !_stricmp(name, "bullet_beretta") || !_stricmp(name, "bullet_berettadual") ||
+               !_stricmp(name, "bullet_deserteagle") || !_stricmp(name, "bullet_sniper") ||
+               !_stricmp(name, "bullet_sniper2x") || !_stricmp(name, "bullet_sniper4x");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 static int gun_contacted(void* shot) {
     if (g_gun_count)
         for (int i = 0; i < WEAPON_SLOTS; ++i)
@@ -851,10 +875,6 @@ static int gun_release(void* actor, int side) {
         return 0;
     }
     g_drop[q.created - 1].recover = !replacement;
-    /* A live grenade can cross the same grip and the newly detached
-       weapon on consecutive ticks. Its native flight still runs. */
-    if (g_gun_ray.shot && gun_explosive(g_gun_ray.shot) > 0)
-        g_gun_contacts[q.created - 1] = g_gun_ray.shot;
     game_log("weapon disarm owner %u side %d remaining id %d", o->number, q.side, replacement);
     o = gun_record(actor);
     if (o && !replacement && !o->id) {
@@ -873,6 +893,10 @@ static int gun_release(void* actor, int side) {
 
 static int gun_detach(void* actor, int side, const char* reason) {
     int ok = 0;
+    // This covers both CharacterHit and a shot crossing the barrel.
+    // The game's separate weapon drop on death is unaffected.
+    if (game_boss(actor))
+        return 0;
     __try {
         ok = gun_release(actor, side);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -895,17 +919,17 @@ static int gun_arm_bone(const char* bone) {
     return -1;
 }
 
-static void gun_arm_wound(void* actor, const char* bone, float damage) {
+static void gun_arm_wound(void* actor, void* shooter, const char* bone, float damage) {
     int part = gun_arm_bone(bone), side = part >= kUpArmL;
     struct GunOwner* o;
     if (part < 0 || !g_weapon_enabled || !config_enemy_reactions() || !(damage > 0) ||
-        (g_gun_ray.shot && g_gun_ray.touched) || !(o = gun_record(actor)) ||
+        (g_gun_ray.shot && g_gun_ray.touched) || !gun_disarming_round(shooter) || game_boss(actor) ||
+        !(o = gun_record(actor)) ||
         o->id < 3 || o->id == 12 || o->id == 13 || o->draw > 0 ||
         (side && o->id == weapon_single(o->id)))
         return;
-    /* A direct hand wound opens the grip. Within one short window,
-       pellets landing on this same arm add up. A shoulder needs more
-       damage than a forearm. The body's launch multipliers don't count. */
+    /* A direct hand wound opens the grip. Only eligible shots to the
+       same arm add up. A shoulder needs more damage than a forearm. */
     if (part != kHandR && part != kHandL) {
         if (o->gripWindow[side] <= 0) {
             o->gripLoss[side] = 0;
@@ -957,6 +981,10 @@ static int gun_hit(void* actor, void* shooter, const char* bone) {
     if ((g_gun_ray.shot && g_gun_ray.touched) || shooter == actor || !gun_enemy(actor) ||
         (!native && (!g_player || shooter != g_player)) || !(o = gun_record(actor)) || !g_drop_type[o->id])
         return 0;
+    // A hit on the weapon alone still deals no damage. Pass all body
+    // hits from other weapons through to the normal damage handler.
+    if (!gun_disarming_round(shooter))
+        return native;
     if (!g_gun_ray.shot) {
         float target[3], length;
         int k;
@@ -992,6 +1020,7 @@ static int gun_hit(void* actor, void* shooter, const char* bone) {
 }
 
 static void gun_ray_begin(void* projectile, void* time, int valid, const float from[3], const float dir[3]) {
+    g_gun_ray.inFlight = 1;
     g_gun_ray.shot = valid ? projectile : NULL;
     g_gun_ray.time = time;
     g_gun_ray.touched = 0;
@@ -1014,7 +1043,7 @@ static void gun_ray_end(void* projectile, const float from[3], const float to[3]
     if (range < .00001f)
         return;
     memcpy(end, to, 12);
-    if (by_player && !g_gun_ray.body) {
+    if (by_player && !g_gun_ray.body && gun_disarming_round(NULL)) {
         for (i = 0; i < 3; ++i)
             dir[i] = (to[i] - from[i]) / range;
         // A bullet can cross the muzzle without ever hitting a character.

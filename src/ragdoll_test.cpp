@@ -131,6 +131,7 @@ bool g_quiet;    /* the mod's own log is left out */
 /* What the fake game tells the push rules. */
 char g_player_object;
 void* g_test_player = &g_player_object;
+void* g_boss;
 int g_weapon;
 float g_eye[3], g_dir[3] = { 0, 0, -1 };
 int g_blood, g_sprays, g_boneOnly;
@@ -641,6 +642,10 @@ int game_cached_world(void* node, float m[12]) {
 
 void* game_player(void) {
     return g_test_player;
+}
+
+int game_boss(void* actor) {
+    return actor && actor == g_boss;
 }
 
 int game_weapon_id(const void*) {
@@ -3175,6 +3180,79 @@ void thrown_player(const wchar_t* path) {
     g_level_on = level;
 }
 
+void enemy_lower_landing(const wchar_t* path) {
+    bool level = g_level_on;
+    const int fallHits = g_fallHits;
+    g_level_on = g_platform = true;
+    write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\n[Knockdown]\r\nEnabled=1\r\nGrenadeBlastEnemies=1\r\n");
+    config_load(path);
+    Actor& enemy = g_actor[1];
+    enum Cause { Push, Bullet, Blast };
+    struct Drop { float height; Cause cause; bool retry; };
+    for (Drop scene : {Drop{1.55f, Push, true}, Drop{4, Bullet, false}, Drop{7.5f, Blast, true}, Drop{18, Blast, false}}) {
+        ragdoll_drop_all();
+        knock_reset();
+        g_platformHeight = scene.height;
+        g_holdLanding = scene.retry;
+        g_heldLanding = false;
+        make_actor(enemy);
+        enemy.alive_dead = false;
+        enemy.target = true;
+        placement_at(3.14f, 0, kFloor + scene.height, 2.45f, enemy.top);
+        const float center[] = {0, kFloor + scene.height + 0.1f, 1};
+        const float shove[] = {0, 0, 1};
+        check(scene.cause == Blast ? ragdoll_blast_knock(&enemy, center, 2.5f) :
+              scene.cause == Bullet ? ragdoll_react(&enemy, kTorso, nullptr, shove, 87.5f, 9, 15) :
+              ragdoll_knock(&enemy, shove, 7, 0),
+            "a living enemy is knocked off the platform");
+
+        float low = scene.height, highAfterLanding = 0, maxRootGap = 0;
+        int blocked = 0, airborneDraws = 0;
+        for (int i = 0; i < frames(8.0f); ++i) {
+            ragdoll_advance(1.0f / g_fps);
+            float home[12], pelvis[12];
+            memcpy(home, enemy.top, sizeof home);
+            draw(1, home);
+            world_of(enemy, 1, pelvis);
+            if (home[10] - pelvis[10] > 1.0f) {
+                ++airborneDraws;
+                maxRootGap = fmaxf(maxRootGap, dist(enemy.top + 9, pelvis + 9));
+            }
+            // Restore the controller after sampling the temporary draw root.
+            memcpy(enemy.top, home, sizeof home);
+            float height = pelvis[10] - kFloor;
+            low = fminf(low, height);
+            if (low < 0.5f)
+                highAfterLanding = fmaxf(highAfterLanding, height);
+            if (g_holdLanding && g_heldLanding) {
+                check(ragdoll_downed(&enemy) && fabsf(home[10] - kFloor - scene.height) < 0.05f,
+                    "a rejected landing keeps the enemy in physics and the controller on the ledge");
+                if (++blocked >= frames(0.35f))
+                    g_holdLanding = false;
+            }
+            if (!ragdoll_downed(&enemy) && !ragdoll_reacting(&enemy))
+                break;
+        }
+        printf("  enemy drop %.2f cause %d low %.3f rise %.3f feet %.3f z %.3f root gap %.3f blocked %d\n",
+            scene.height, scene.cause, low, highAfterLanding, enemy.top[10] - kFloor, enemy.top[11], maxRootGap, blocked);
+        if (scene.retry)
+            check(blocked >= frames(0.35f), "enemy retries a temporarily unavailable landing");
+        check((scene.height <= 2 || airborneDraws > 0) && maxRootGap < 0.6f,
+            "the enemy model root follows the hips during a fall");
+        check(low < 0.5f && highAfterLanding > 0.75f && highAfterLanding < 1.5f,
+            "the visible enemy reaches the lower floor and rises without climbing back to the ledge");
+        check(fabsf(enemy.top[10] - kFloor) < 0.05f && enemy.top[11] > 3.0f,
+            "the enemy controller stays on the lower floor beyond the platform edge");
+        check(!ragdoll_downed(&enemy) && !ragdoll_has(&enemy) && !enemy.alive_dead && g_fallHits == fallHits,
+            "the enemy resumes combat without player fall damage");
+    }
+    ragdoll_drop_all();
+    knock_reset();
+    g_holdLanding = g_heldLanding = g_platform = false;
+    g_platformHeight = 1.55f;
+    g_level_on = level;
+}
+
 void high_blast(const wchar_t* path) {
     bool level = g_level_on;
     g_level_on = g_platform = true;
@@ -4301,6 +4379,7 @@ int main(int argc, char** argv) {
     settings();
     crowd();
     thrown_player(base);
+    enemy_lower_landing(base);
     high_blast(base);
     DeleteFileW(base);
 
