@@ -29,8 +29,10 @@ These options are off by default. Edit the file and restart the game.
 | `[ShootDodge]` | `ProneFire=1` | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
 | `[Knockdown]` | `Enabled=1` | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |
 
-See [all settings](docs/settings.md) for blast reactions, wall collisions,
-jump height, weapon force and gravity.
+The full guide covers blast reactions, wall collisions, jump height,
+weapon force and gravity.
+
+[All settings](docs/settings.md) · [Все настройки](docs/settings.ru.md)
 
 ## Known issues
 
