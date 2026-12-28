@@ -56,8 +56,12 @@ Only the Beretta (single or dual), Desert Eagle and sniper rifle can
 disarm enemies. Bosses can’t be disarmed.
 
 A hit on the gun alone deals no damage. Max can catch it in midair.
-Dropped guns keep the rounds left in the magazine. Enemies can draw
-a spare or pick up a loaded gun within 8 m in the same room.
+Dropped guns keep the rounds left in the magazine.
+
+Enemies who lose their gun or run out of ammo draw a spare or look
+for a loaded gun within 8 m in the same room. If they can’t find one,
+they charge Max with a randomly chosen lead pipe or baseball bat.
+Enemies with unlimited ammo keep it.
 
 Enable both features to disarm an enemy with a shot to the arm.
 Hits to the same arm within 0.12 seconds count together.

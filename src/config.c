@@ -31,7 +31,7 @@ static const char kDefaults[] =
     "ShootDodgeHeight=2.0\r\n"
     "\r\n"
     "[WeaponPhysics]\r\n"
-    "; 1 enables physical weapon drops, disarming, magazine tracking and enemy pickups.\r\n"
+    "; 1 enables weapon drops, disarming, ammo tracking, enemy pickups and melee attacks.\r\n"
     "Enabled=0\r\n"
     "\r\n"
     "[EnemyReactions]\r\n"

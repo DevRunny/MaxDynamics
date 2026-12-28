@@ -2,23 +2,22 @@
 
 Requires the Steam version of Max Payne 1.05.
 
-### Changes in 1.6.1
+### Changes in 1.7.0
 
-- Enemies who fall off a ledge get up where they land if there’s room to stand. The get-up animation used to pull them back up to the ledge.
-- Bosses flinch briefly when shot. Bullets can’t knock them down or interrupt their recovery after a blast.
-- Wounded enemies can keep firing as their knees give way if they still have a grip on the gun and can aim.
-- Only the Beretta (single or dual), Desert Eagle and sniper rifle can disarm enemies. Bosses can’t be disarmed.
+Enemies can now charge Max with a lead pipe or a baseball bat after losing their gun or running out of ammo.
 
-To enable physical hit reactions, edit `MaxDynamics.ini` and restart the game. This setting is off by default.
+They first try to draw a spare or pick up a loaded gun within 8 metres in the same room. If neither is available, they use the pipe or bat they already have. Enemies without one get either weapon at random.
+
+Enemies still reload if they have ammo left. Those with unlimited ammo keep it.
+
+To enable this feature, edit `MaxDynamics.ini` and restart the game. Weapon physics is off by default.
 
 ```ini
-[EnemyReactions]
+[WeaponPhysics]
 Enabled=1
 ```
 
-To disarm enemies, set `Enabled=1` under `[WeaponPhysics]` and shoot their gun. With both settings on, hits to the arm can also knock the gun loose.
-
-Explosions can still knock bosses down if you enable `GrenadeBlastEnemies` or `ObjectBlastEnemies` under `[Knockdown]`.
+Shoot an enemy’s gun with a Beretta, Desert Eagle or sniper rifle to knock it loose. Shots to the arm can also disarm enemies if you enable `[EnemyReactions]`. Bosses keep their weapons.
 
 ### Install
 

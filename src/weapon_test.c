@@ -64,8 +64,11 @@ static void __fastcall test_give(void* p, void* edx, int id, int value) {
 static void __fastcall test_equip(void* a, void* edx) {
     int id = game_weapon_id(a);
     int* reserve = (int*)pocket[weapon_single(id)];
-    int count = *reserve < 18 ? *reserve : 18;
-    *reserve -= count;
+    int capacity = id == 1 || id == 2 ? 1 : 18;
+    int infinite = pocket[weapon_single(id)][0x0c];
+    int count = infinite || *reserve >= capacity ? capacity : *reserve;
+    if (!infinite)
+        *reserve -= count;
     gun_load_clip(arsenal, 0, count);
     gun_load_clip(arsenal, 1, 0);
 }
@@ -86,7 +89,7 @@ static void setup(int id) {
     *(unsigned char**)(arsenal + kHandObjects) = hands;
     *(unsigned char**)(arsenal + 0x10) = pocket[0];
     for (i = 0; i < 16; ++i)
-        *(int*)(pocket[i] + 8) = 162;
+        *(int*)(pocket[i] + 8) = i == 1 || i == 2 ? 1 : 162;
     flags[id] = 1;
     *(int*)(actor + kWeaponOff) = id;
 }
@@ -782,7 +785,7 @@ static void shotgun_idle_test(float from[3], float way[3]) {
     gun_load_clip(arsenal, 0, 2);
     gun_ray_begin(bullet, NULL, 1, from, way);
     CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor) && g_drop[0].ammo == 2);
-    // The enemy can stay unarmed after the dropped item leaves the world.
+    // Test the idle pose while the enemy is still unarmed.
     gun_forget(0);
     lower[kChoiceStarts] = lower[kChoiceSpeaks] = upper[kChoiceStarts] = 1;
     *(int*)(upper + kChoiceNumber) = 47;
@@ -934,6 +937,7 @@ static void drop_test(void) {
         unsigned char state[64] = {0};
         int next = -1;
         flags[3] = flags[5] = 1;
+        *(int*)pocket[5] = 6;
         CHECK(gun_equip(actor, 3));
         gun_load_clip(arsenal, 0, 4);
         gun_ray_begin(bullet, NULL, 1, line, way);
@@ -980,6 +984,200 @@ static void enemy_scene(int id) {
     if (weapon_single(id) != id)
         gun_load_clip(arsenal, 1, 7);
     *(int*)pocket[weapon_single(id)] = 22;
+}
+
+enum { kFallbackFrames = 210 }; // 3.5 seconds at 60 fps
+static unsigned char ai_message[64];
+static unsigned ai_target;
+static int ai_pending, ai_sent, wrong_target;
+
+static void* __fastcall parse_actor_command(const char* text, void* names, const char* owner) {
+    CHECK(names == actor + 0x1a4 && !ai_pending);
+    CHECK(!strcmp(text, "this->C_SetStateMachine( MeleeCombat );"));
+    ai_target = *(unsigned*)(actor + kIdOff + 4) + (wrong_target == 2);
+    *(unsigned**)(ai_message + 8) = wrong_target == 3 ? NULL : &ai_target;
+    *(unsigned*)(ai_message + 12) = *(unsigned*)(actor + kIdOff) + (wrong_target == 1);
+    ai_pending = 1;
+    return ai_message;
+}
+
+static void __fastcall send_actor_command(void* message, const unsigned* sender, void* locals, void* context) {
+    CHECK(message == ai_message && ai_pending && !wrong_target);
+    CHECK(sender && !memcmp(sender, actor + kIdOff, 2 * sizeof *sender));
+    CHECK(game_weapon_id(actor) == 1 || game_weapon_id(actor) == 2);
+    ++ai_sent;
+}
+
+static void __fastcall free_actor_command(void* message, void* edx) {
+    CHECK(message == ai_message && ai_pending);
+    ai_pending = 0;
+}
+
+static void fallback_frames(int count, int melee) {
+    for (int i = 0; i < count; ++i) {
+        guns_actor(actor);
+        guns_frame(1.f / 60.f);
+    }
+    CHECK(ai_sent == melee && !ai_pending);
+}
+
+static void fallback_scene(int id) {
+    enemy_scene(id);
+    ai_sent = wrong_target = 0;
+    *(unsigned*)(actor + kIdOff + 4) = 29;
+    *(void**)(actor + kAnimsOff) = image + 100;
+    *(void**)(image + kRoomOff) = room;
+    *(float*)(image + kHealthOff) = 100;
+    rooms_identity((float*)(image + kPlaceOff));
+    *(float*)(image + kPlaceOff + 40) = kStands;
+    *(float*)(image + kPlaceOff + 44) = -5;
+    if (!id) {
+        gun_load_clip(arsenal, 0, 0);
+        *(int*)pocket[0] = 0;
+    }
+    // Observe the loaded weapon before the last shot.
+    fallback_frames(1, 0);
+    CHECK(game_weapon_id(actor) == id);
+}
+
+static void expect_melee(void) {
+    int id;
+    fallback_frames(kFallbackFrames, 1);
+    id = game_weapon_id(actor);
+    CHECK((id == 1 || id == 2) && flags[id] && pocket[id][0x0c] == 1);
+    CHECK(gun_clip(arsenal, 0) == 1);
+    fallback_frames(60, 1);
+    CHECK(game_weapon_id(actor) == id);
+}
+
+static void melee_fallback_test(void) {
+    float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
+    ParseActorMessageFn parse = g_parse_actor;
+    DispatchMessageFn send = g_send_pickup;
+    ThisFn release = g_free_pickup;
+    g_parse_actor = parse_actor_command;
+    g_send_pickup = send_actor_command;
+    g_free_pickup = free_actor_command;
+
+    fallback_scene(7);
+    flags[10] = 1; // an empty spare cannot help
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor) && g_gun_count == 1);
+    gun_forget(0);
+    expect_melee();
+
+    fallback_scene(3);
+    *(int*)pocket[3] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    expect_melee();
+
+    // The AI may holster a spent weapon itself. A scripted holster with
+    // rounds left must not trigger the same transition.
+    for (int spent = 0; spent < 2; ++spent) {
+        fallback_scene(7);
+        *(int*)pocket[7] = 0;
+        if (spent)
+            gun_load_clip(arsenal, 0, 0);
+        fallback_frames(1, 0);
+        CHECK(gun_equip(actor, 0));
+        if (spent)
+            expect_melee();
+        else
+            fallback_frames(kFallbackFrames, 0);
+    }
+
+    // A resupply during the search cancels the pending change.
+    fallback_scene(7);
+    *(int*)pocket[7] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(48, 0);
+    CHECK(gun_lookup(123)->lostWeapon == 7);
+    *(int*)pocket[7] = 4;
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 7 && !gun_lookup(123)->lostWeapon);
+
+    // A loaded gun of the same type can refill the current weapon.
+    fallback_scene(7);
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && g_gun_count == 1);
+    g_drop[0].actor = image + 0x1000;
+    g_drop[0].number = *(unsigned*)(flying + kShotOwnerOff) = 124;
+    g_drop[0].recover = 0;
+    flags[7] = 1;
+    CHECK(gun_equip(actor, 7));
+    fallback_frames(1, 0);
+    *(int*)pocket[7] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    for (int i = 0; i < 300 && g_gun_count; ++i) {
+        guns_actor(actor);
+        ragdoll_advance(1.f / 60);
+        CHECK(gun_in_flight(flying));
+        guns_frame(1.f / 60);
+    }
+    CHECK(!g_gun_count && game_weapon_id(actor) == 7 && gun_clip(arsenal, 0) == 3);
+    CHECK(!gun_lookup(123)->lostWeapon);
+    fallback_frames(kFallbackFrames, 0);
+
+    fallback_scene(0);
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(!game_weapon_id(actor) && !flags[1] && !flags[2]);
+
+    // Wrong number, wrong type, or a broadcast instead of a single NPC.
+    for (int bad = 1; bad <= 3; ++bad) {
+        fallback_scene(3);
+        wrong_target = bad;
+        *(int*)pocket[3] = 0;
+        gun_load_clip(arsenal, 0, 0);
+        fallback_frames(kFallbackFrames, 0);
+        CHECK(game_weapon_id(actor) == 3 && !flags[1] && !flags[2]);
+    }
+
+    fallback_scene(3);
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 3 && *(int*)pocket[3] == 22);
+
+    fallback_scene(3);
+    *(int*)pocket[3] = 0;
+    pocket[3][0x0c] = 1;
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 3 && !flags[1] && !flags[2]);
+
+    fallback_scene(4);
+    *(int*)pocket[3] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 4 && gun_clip(arsenal, 1) == 7);
+    gun_load_clip(arsenal, 1, 0);
+    expect_melee();
+
+    fallback_scene(3);
+    flags[5] = 1;
+    *(int*)pocket[5] = 6;
+    *(int*)pocket[3] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 5 && gun_clip(arsenal, 0) == 6 && !flags[1] && !flags[2]);
+
+    fallback_scene(3);
+    *(int*)pocket[3] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    firing_mask = 0;
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 3);
+    firing_mask = -1;
+    knocked_down = 1;
+    fallback_frames(kFallbackFrames, 0);
+    CHECK(game_weapon_id(actor) == 3);
+    knocked_down = 0;
+    expect_melee();
+    guns_clear();
+    g_parse_actor = parse;
+    g_send_pickup = send;
+    g_free_pickup = release;
+    if (!failed)
+        puts("melee fallback after disarm or empty guns and spare weapon priority ok");
 }
 
 static void enemy_landing_test(void) {
@@ -1434,6 +1632,7 @@ int main(void) {
         }
     setup(10);
     flags[5] = 1;
+    *(int*)pocket[5] = 6;
     owner.id = 10;
     CHECK(gun_switch(&owner, 0, &next) && next == 5 && !flags[10] && flags[5]);
     setup(10);
@@ -1470,6 +1669,7 @@ int main(void) {
     DeleteFileW(ini);
     CHECK(config_enemy_reactions());
     disarm_filter_test();
+    melee_fallback_test();
     enemy_landing_test();
     hurt_animation_test();
     injury_test();

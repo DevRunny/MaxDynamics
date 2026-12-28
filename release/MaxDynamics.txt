@@ -15,7 +15,8 @@ Hold fire as Max lands and aim in any direction.
 
 With weapon physics enabled, Max can shoot a gun out of an enemy's hand,
 catch it in midair or send it sliding across the floor with another shot.
-Disarmed enemies draw a spare or run to pick up a weapon.
+Disarmed enemies can draw a spare, pick up a gun or attack with a
+lead pipe or baseball bat.
 
 Max and his enemies can fall, collide with the scenery and get back up
 after a blast. Shots at bodies on the ground move the part hit and can
@@ -122,6 +123,10 @@ shots. Weapons placed by level designers keep their original behaviour.
 Max can catch a gun in flight. Its owner can catch it on the rebound.
 Even wounded enemies can run for their gun or take another enemy's
 loaded gun from the ground within eight metres in the same room.
+
+Enemies who lose their gun or run out of ammo first try a spare or
+a nearby gun. If neither is available, they charge Max with a randomly
+chosen lead pipe or baseball bat. Enemies with unlimited ammo keep it.
 
 Each gun keeps the rounds left in its magazine. Max takes what fits.
 With full ammunition he can still pick up a missing gun or a second
