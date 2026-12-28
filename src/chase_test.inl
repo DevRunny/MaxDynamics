@@ -497,6 +497,93 @@ static void chase_standstill(int fps, int stowed) {
     }
 }
 
+static void chase_toggle_weapons(int enabled) {
+    CHECK(config_menu_set(MENU_WEAPONS, (float)enabled));
+    game_menu_changed(MENU_WEAPONS);
+    CHECK(config_weapon_physics() == enabled && g_weapon_enabled == enabled);
+}
+
+static void chase_toggle_test(void) {
+    const float dt = 1.f / 60;
+    float *pos = (float*)(actor + kPlaceOff), *player = (float*)(image + kPlaceOff), pose[12];
+    int before = consumed;
+    int wasReady = g_ready.weapons;
+    g_ready.weapons = 1;
+    guns_clear();
+    g_weapon_enabled = 0;
+    chase_toggle_weapons(0);
+    CHECK(!guns_running());
+    chase_toggle_weapons(1);
+    chase_start(kBat, 60);
+    player[11] = 10;
+    for (int i = 0; i < 120 && gun_lookup(123)->motion != kGunRoll; ++i)
+        chase_frame(dt);
+    CHECK(gun_lookup(123)->motion == kGunRoll);
+    chase_toggle_weapons(0);
+    CHECK(guns_running() && gun_in_flight(flying));
+    for (int i = 0; i < 180 && guns_running(); ++i) {
+        float z = pos[11];
+        chase_frame(dt);
+        CHECK(fabsf(pos[11] - z) < dt * 4.65f + .001f);
+    }
+    CHECK(!guns_running() && rangedSent == 1 && consumed == before + 1);
+    CHECK(game_weapon_id(actor) == 3 && gun_clip(arsenal, 0) == 3 && !gun_release(actor, 0));
+    chase_toggle_weapons(1);
+    CHECK(guns_running() && gun_release(actor, 0) && g_gun_count == 1);
+
+    // A ground item outlives the controller. No new chase, and Max can
+    // still collect exactly one gun with its original three rounds.
+    before = consumed;
+    chase_start(kPipe, 60);
+    chase_toggle_weapons(0);
+    player[11] = 10;
+    for (int i = 0; i < 60; ++i)
+        chase_frame(dt);
+    CHECK(!g_gun_finishing && guns_running() && !g_drop[0].runner && weapon_pose(0, pose));
+    CHECK(consumed == before && !rangedSent && game_weapon_id(actor) == kPipe);
+    *(void**)(image + kArsenal) = arsenal;
+    player[9] = pose[9];
+    player[11] = pose[11];
+    chase_frame(dt); // Discontinuous movement resets the pickup sweep.
+    chase_frame(dt);
+    CHECK(!guns_running() && consumed == before + 1 && flags[3] && *(int*)pocket[3] == 25);
+    *(void**)(image + kArsenal) = NULL;
+    chase_toggle_weapons(1);
+
+    // The enemy already picked up the real item. Either finish the draw
+    // or drop that same magazine if the owner dies before the next tick.
+    for (int death = 0; death <= 1; ++death) {
+        chase_start(kPipe, 60);
+        struct GunOwner* o = gun_lookup(123);
+        CHECK(weapon_pose(0, pose));
+        player[9] = pos[9] = pose[9];
+        player[11] = pos[11] = pose[11];
+        for (int i = 0; i < 20 && g_gun_count; ++i)
+            chase_frame(dt);
+        CHECK(o->stowedId == 3 && o->stowedRounds == 3 && !g_gun_count);
+        before = consumed;
+        chase_toggle_weapons(0);
+        CHECK(guns_running() && !config_hold_weapon_on_death());
+        if (death) {
+            guns_death(actor);
+            CHECK(!o->stowedId && g_gun_count == 1 && gun_in_flight(flying) && g_drop[0].ammo == 3);
+            // Reuse of the same pool address ends the old association.
+            gun_init(flying, NULL, 765, skin, room, pose + 9, pose + 9, pose);
+            CHECK(!g_gun_count && !weapon_pose(0, pose));
+        } else {
+            for (int i = 0; i < 120 && guns_running(); ++i)
+                chase_frame(dt);
+            CHECK(!guns_running() && !o->stowedId && !o->pursuit && rangedSent == 1);
+            CHECK(game_weapon_id(actor) == 3 && gun_clip(arsenal, 0) == 3 && *(int*)pocket[3] == 22);
+        }
+        CHECK(consumed == before);
+        chase_toggle_weapons(1);
+    }
+    g_ready.weapons = wasReady;
+    if (!failed)
+        puts("weapon toggle across a roll, ground pickup, stowed draw, death and projectile reuse ok");
+}
+
 static void chase_test(void) {
     ParseActorMessageFn parse = g_parse_actor;
     ParseMessageFn notices = g_parse_pickup;
@@ -530,6 +617,7 @@ static void chase_test(void) {
     chase_stow_death(1);
     chase_candidates();
     chase_interruptions();
+    chase_toggle_test();
     guns_clear();
     g_play = play;
     g_weapon_choice = choose;

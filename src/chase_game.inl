@@ -144,7 +144,8 @@ static void chase_tick(struct GunOwner* o, const float player[3], float dt) {
             chase_stop(o);
             o->stationary += dt;
             if (o->stationary >= .45f && (o->retry -= dt) <= 0) {
-                int ok = o->stowedId && gap >= kChaseDrawDistance ? chase_arm(o, NULL) : gun_melee(o);
+                int ok = o->stowedId && (!g_weapon_enabled || gap >= kChaseDrawDistance)
+                             ? chase_arm(o, NULL) : gun_melee(o);
                 if (!ok)
                     o->retry = .35f;
             }
@@ -165,7 +166,7 @@ static void chase_tick(struct GunOwner* o, const float player[3], float dt) {
         }
         if (o->stowedId) {
             chase_stop(o);
-            if (gap >= kChaseDrawDistance) {
+            if (!g_weapon_enabled || gap >= kChaseDrawDistance) {
                 o->stationary = 0;
                 if ((o->retry -= dt) <= 0 && !o->busy && o->draw <= 0 && !chase_arm(o, NULL))
                     o->retry = .35f;
@@ -173,10 +174,13 @@ static void chase_tick(struct GunOwner* o, const float player[3], float dt) {
                 chase_resume(o, feet, gap, dt);
             return;
         }
-        if (g_gun_count)
+        // Let an existing roll finish. A melee fighter without a spare
+        // already has a native combat state and needs no new destination.
+        if (g_gun_count && (g_weapon_enabled || o->chaseSerial))
             slot = chase_target(o, feet, player, dt, &touching);
         if (slot < 0) {
-            chase_resume(o, feet, gap, dt);
+            if (g_weapon_enabled)
+                chase_resume(o, feet, gap, dt);
             chase_stop(o);
             return;
         }
@@ -302,7 +306,8 @@ static int chase_pickup(int slot, struct GunOwner* o, const float pose[12], cons
         gun_distance(feet, pose + 9) > 1.1f || rd_ptr(o->actor, kRoomOff) != rd_ptr(d->shot, kShotRoomOff) ||
         !weapon_grounded(slot) || !weapon_accessible(slot, feet) || weapon_reach(slot, 0, o->start, feet) > 1)
         return 0;
-    if (o->busy || o->draw > 0 || hypotf(player[0] - feet[0], player[2] - feet[2]) < kChaseDrawDistance) {
+    if (o->busy || o->draw > 0 ||
+        (g_weapon_enabled && hypotf(player[0] - feet[0], player[2] - feet[2]) < kChaseDrawDistance)) {
         ok = chase_stow(o, d);
         chase_stop(o);
         o->retry = 0;
@@ -327,6 +332,7 @@ static void chase_drop(struct GunOwner* o) {
     q.owner = &item;
     q.id = o->stowedId;
     q.disarm = 1;
+    q.carried = 1;
     if (!gun_create_item(&q))
         return;
     o->stowedId = o->stowedRounds = 0;

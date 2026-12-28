@@ -81,14 +81,18 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
         slot = -1;
     }
     bool boss = game_boss(actor) != 0;
-    // A volley gets one flinch. Bullets cannot restart it or interrupt
-    // a boss getting up after a blast. Policy keeps the impulse for death.
-    if (boss && slot >= 0)
-        return 0;
+    bool flinch = boss && !config_boss_falls();
+    if (boss && slot >= 0) {
+        const Doll& d = g_doll[slot];
+        // A blast can take over a bullet fall. Keep recovery from blasts
+        // and contact protected even when bullets can topple a boss.
+        if (flinch || (!d.reaction.active && (!d.reaction.bulletFall || d.rise.blast)))
+            return 0;
+    }
     if (slot < 0) {
         GameSkeleton skel;
         float placement[12];
-        if (!game_skeleton(actor, &skel) || (boss && boss_recovering(actor, skel)) ||
+        if (!game_skeleton(actor, &skel) || (flinch && boss_recovering(actor, skel)) ||
             !game_placement(skel.top, placement) ||
             !(Vec3(at[0] - placement[9], 0, at[2] - placement[11]).LengthSq() < 0.8f * 0.8f))
             return 0;
@@ -98,7 +102,7 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
         if (!spawn_doll(actor, 0, true, true))
             return 0;
         slot = find(actor);
-        g_doll[slot].reaction.boss = boss;
+        g_doll[slot].reaction.bossFlinch = flinch;
         balance_start(g_doll[slot]);
     }
     Doll& d = g_doll[slot];
@@ -131,7 +135,10 @@ extern "C" int ragdoll_react(void* actor, int part, const float* point, const fl
     bool trunk = part == kTorso || part == kPelvis;
     bool leg = part >= kUpLegR;
     Vec3 hit = point ? Vec3(point[0], point[1], point[2]) : Vec3::sReplicate(FLT_MAX);
-    if (boss) {
+    // Sample the option on a hit so a pause menu change cannot cancel
+    // a fall, and the next bullet can override an earlier short flinch.
+    r.bossFlinch = flinch;
+    if (flinch) {
         // Death can arrive before the first physics step. Preserve the
         // actual impact and shorten only the survivor's recovery.
         r.recover = 0.09f;

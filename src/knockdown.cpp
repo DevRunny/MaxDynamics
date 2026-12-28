@@ -39,7 +39,7 @@ struct GrenadeHit {
     Vec3 at, vector; // impact direction or explosion centre
     int part;
     float strength, remaining;
-    bool blast, player, hasCenter;
+    bool blast, player, hasCenter, weaponBlast, boss;
     const void* waitFor;
 };
 
@@ -122,6 +122,19 @@ extern "C" void knock_reset(void) {
     t = {};
 }
 
+extern "C" void knock_apply_settings(void) {
+    if (!config_knockdown())
+        finish();
+    // Pending contacts have no physical body yet. Keep unrelated blasts.
+    for (int i = t.grenadeCount - 1; i >= 0; --i) {
+        const auto& hit = t.grenades[i];
+        bool enabled = !hit.blast ? config_grenade_impact() :
+            hit.weaponBlast ? config_grenade_blast(hit.player) : config_object_blast(hit.player);
+        if (!enabled || (hit.boss && !config_boss_blast()))
+            t.grenades[i] = t.grenades[--t.grenadeCount];
+    }
+}
+
 extern "C" void knock_animation(void* player, int lower) {
     if (!config_knockdown() || !player || lower < 0)
         return;
@@ -150,7 +163,7 @@ extern "C" void knock_animation(void* player, int lower) {
 }
 
 extern "C" int knock_tracking(void) {
-    return (t.move != None && t.handledCount < kCandidates) || ragdoll_player_thrown();
+    return config_knockdown() && ((t.move != None && t.handledCount < kCandidates) || ragdoll_player_thrown());
 }
 
 extern "C" void knock_candidate(void* character, const float at[3], float radius) {
@@ -170,12 +183,17 @@ extern "C" void knock_candidate(void* character, const float at[3], float radius
 // model's next draw so a lethal hit goes straight to the death rig and
 // a survivor starts on the correct floor with current room geometry.
 static void queue_grenade(void* actor, int part, Vec3Arg vector, float strength, bool blast, const void* waitFor,
-    bool hasCenter = true) {
+    bool hasCenter = true, bool weaponBlast = false) {
     float at[3], radius;
     GameSkeleton skel;
     bool player = actor == game_player();
     if (!actor || !(strength > 0) || !game_knock_target(actor, at, &radius) ||
         (!blast && ragdoll_downed(actor)) || !game_skeleton(actor, &skel))
+        return;
+    // A disabled blast must not replace a pending direct grenade hit.
+    // Cache this classification so menu changes never touch a stale actor.
+    bool boss = blast && !player && game_boss(actor);
+    if (boss && !config_boss_blast())
         return;
     int i = 0;
     while (i < t.grenadeCount && t.grenades[i].actor != actor)
@@ -189,14 +207,16 @@ static void queue_grenade(void* actor, int part, Vec3Arg vector, float strength,
     if (i == t.grenadeCount)
         ++t.grenadeCount;
     t.grenades[i] = { actor, skel.top, point(at), vector, part, strength, waitFor ? 0.30f : 0.15f,
-        blast, player, hasCenter, waitFor };
+        blast, player, hasCenter, weaponBlast, boss, waitFor };
     game_log("knock grenade %s %p%s part %d scale %.2f", blast ? "blast" : "contact",
         actor, player ? " (player)" : "", part, strength);
 }
 
-extern "C" void knock_blast(void* actor, const float center[3], float strength, const void* waitFor) {
-    if (config_any_blast(actor == game_player()))
-        queue_grenade(actor, -1, center ? point(center) : Vec3::sZero(), strength, true, waitFor, center != nullptr);
+extern "C" void knock_blast(void* actor, const float center[3], float strength, const void* waitFor, int weaponBlast) {
+    bool player = actor == game_player();
+    if (weaponBlast ? config_grenade_blast(player) : config_object_blast(player))
+        queue_grenade(actor, -1, center ? point(center) : Vec3::sZero(), strength, true, waitFor,
+                      center != nullptr, weaponBlast != 0);
 }
 
 // The outer wave can be several rendered frames after the inner one.

@@ -212,6 +212,93 @@ static void check_combat_balance(float dt) {
     check(fallingShots > 0, "an armed enemy who loses footing after a leg hit can still fire briefly");
 }
 
+static void check_boss_blasts(const wchar_t* path) {
+    enum Scene { Disabled, Allowed, WrongSource, MasterOff, Paused, DirectHit, Fatal };
+    void* previous = g_test_player;
+    g_test_player = &g_actor[0];
+    Actor& boss = g_actor[1];
+    g_boss = &boss;
+    const float start[] = {0, kFloor + 1, 3}, center[] = {0, kFloor + .06f, 0}, dir[] = {0, 0, -1};
+    static int projectile;
+    for (int weapon : {13, 14, 0}) {
+        for (Scene scene : {Disabled, Allowed, WrongSource, MasterOff, Paused, DirectHit, Fatal}) {
+            if ((scene == DirectHit || scene == Fatal) && weapon != 13)
+                continue;
+            ragdoll_drop_all();
+            knock_reset();
+            bool master = scene != MasterOff, matching = scene != WrongSource;
+            bool enabled = scene == Allowed || scene == WrongSource || scene == MasterOff || scene == Paused;
+            bool reacting = scene == Disabled || scene == Paused || scene == Fatal;
+            bool grenades = (weapon != 0) == matching;
+            char settings[320];
+            sprintf_s(settings, "[Knockdown]\r\nMasterEnabled=%d\r\nEnabled=%d\r\nGrenadeImpact=%d\r\n"
+                "GrenadeBlastEnemies=%d\r\nObjectBlastEnemies=%d\r\nGrenadeBlastPlayer=1\r\nObjectBlastPlayer=1\r\n"
+                "[Bosses]\r\nBlastKnockdowns=%d\r\nBulletKnockdowns=1\r\n[EnemyReactions]\r\nEnabled=%d\r\n",
+                master, scene == DirectHit, scene == DirectHit, grenades, !grenades, enabled, reacting);
+            write_ini(path, settings);
+            config_load(path);
+            check(config_boss_blast() == (master && enabled), "boss blasts follow the knockdown master");
+            upright(g_actor[0], 0, 2);
+            upright(boss, 0, -2);
+            upright(g_actor[2], 2, 0);
+            knock_frame(game_player(), g_actor[0].top + 9, 1.f / g_fps);
+            if (reacting)
+                check(ragdoll_react(&boss, kTorso, nullptr, dir, 9, 5, 3), "boss reacting before blast");
+            if (weapon) {
+                g_weapon = weapon;
+                policy_flight_begin(&projectile, start, 1, 0, dir);
+                g_weapon = 3;
+                if (scene == DirectHit)
+                    policy_on_bullet(&boss, game_player(), 0, 80, 1, 0, "Torso");
+            }
+            for (float radius : {5.f, 10.f}) {
+                if (!weapon && radius == 5.f)
+                    continue;
+                if (weapon)
+                    check(policy_before_explosion(BLAST_EXPLOSION, &projectile) == weapon, "use the weapon at launch");
+                for (int i = 0; i < 3; ++i)
+                    if (!g_actor[i].alive_dead)
+                        policy_on_bullet(&g_actor[i], weapon ? game_player() : &g_barrel, 0, 80, 8, 4, "");
+                if (scene == Fatal && radius == 5.f) {
+                    policy_on_death(&boss);
+                    boss.alive_dead = true;
+                }
+                if (weapon)
+                    policy_after_explosion(BLAST_EXPLOSION, weapon, center, radius);
+            }
+            if (weapon)
+                policy_flight_end(start, center);
+            if (scene == Paused) {
+                // Re-enable before drawing to catch a stale queued fall.
+                for (int on : {0, 1}) {
+                    check(config_menu_set(MENU_BOSS_BLAST, (float)on), "change boss blasts before draw");
+                    knock_apply_settings();
+                }
+            }
+            for (int i = 0; i < 3; ++i)
+                knock_draw(g_actor[i].top, g_actor[i].top);
+            check(!!ragdoll_downed(game_player()) == master && !!ragdoll_downed(&g_actor[2]) == (master && matching),
+                "the player and regular enemies still follow their own blast switches");
+            check(!!ragdoll_downed(&boss) == (scene == Allowed || scene == DirectHit),
+                "boss blasts require the matching source and leave direct grenade contact independent");
+            if (scene == Disabled)
+                check(!ragdoll_blast_knock(&boss, center, 1), "a disabled boss blast cannot bypass the queue");
+            if (scene == Disabled || scene == Paused)
+                check(ragdoll_reacting(&boss), "a suppressed blast leaves the boss's bullet reaction active");
+            if (scene == Fatal) {
+                RagdollState state{};
+                check(ragdoll_state(&boss, &state) && state.built && state.max_speed > 3.f &&
+                    !ragdoll_reacting(&boss), "a lethal blast still throws the boss's body");
+            }
+        }
+    }
+    ragdoll_drop_all();
+    knock_reset();
+    g_boss = nullptr;
+    g_test_player = previous;
+    printf("boss blast switches checked for grenade, M79 and scripted explosion at %.0f FPS\n", g_fps);
+}
+
 static void check_boss_reactions(float dt) {
     Actor& a = g_actor[1];
     g_boss = &a;
@@ -252,6 +339,35 @@ static void check_boss_reactions(float dt) {
     // Both runs share the world's fractional 60 Hz step. At 144 FPS
     // they can start on different sides of the same physics tick.
     check(abs(normal - underFire) <= ceilf(g_fps / 60.0f), "shots cannot delay a boss getting back up");
+
+    // Enable physical hits both during a flinch and in the cooldown after it.
+    for (bool cooldown : {false, true}) {
+        ragdoll_drop_all();
+        upright(a);
+        check(!config_boss_falls() && ragdoll_react(&a, kTorso, nullptr, dir, 9, 5, 3),
+            "boss bullet falls start disabled");
+        for (int j = 0; j < frames(cooldown ? .40f : .05f); ++j)
+            reaction_frame(1, dt);
+        check(ragdoll_reacting(&a) == !cooldown && config_menu_set(MENU_BOSS_FALLS, 1),
+            "enable boss falls while paused");
+        ReactionState state{};
+        check(ragdoll_react(&a, kTorso, nullptr, dir, 87.5f, 9, 15) &&
+            ragdoll_reaction_state(&a, &state) && state.wound == kTorso,
+            "the next bullet gives a boss the ordinary wound response");
+        for (int j = 0; ragdoll_reacting(&a) && j < frames(2.f); ++j)
+            reaction_frame(1, dt);
+        check(ragdoll_downed(&a) && ragdoll_react(&a, kTorso, nullptr, dir, 9, 5, 3),
+            "a rifle can topple a boss and further hits reach the falling body");
+        if (cooldown)
+            check(ragdoll_blast_knock(&a, blast, 1) && !ragdoll_react(&a, kTorso, nullptr, dir, 28.75f, 10, 10),
+                "a blast taking over the bullet fall restores protected recovery");
+        check(config_menu_set(MENU_BOSS_FALLS, 0) && ragdoll_downed(&a) &&
+            !ragdoll_react(&a, kTorso, nullptr, dir, 87.5f, 9, 15),
+            "disabling boss falls protects recovery without cancelling the fall");
+        for (int j = 0; ragdoll_downed(&a) && j < frames(5.f); ++j)
+            reaction_frame(1, dt);
+        check(!ragdoll_has(&a) && !a.alive_dead, "the boss finishes getting up after the option is disabled");
+    }
     ragdoll_drop_all();
     g_boss = nullptr;
 }
@@ -342,7 +458,9 @@ static void check_reactions(const wchar_t* path) {
     int saved = g_weapon;
     bool level = g_level_on, quiet = g_quiet;
     g_level_on = g_quiet = true;
-    write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\n[Knockdown]\r\nEnabled=1\r\nGrenadeBlastEnemies=1\r\n");
+    check_boss_blasts(path);
+    write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\n[Knockdown]\r\nEnabled=1\r\nGrenadeBlastEnemies=1\r\n"
+        "[Bosses]\r\nBlastKnockdowns=1\r\n");
     config_load(path);
     g_weapon = 3;
     const float dir[] = {0, 0, -1}, forward[] = {0, 0, 1};

@@ -18,13 +18,13 @@ struct RecentInjury {
     void *actor, *top, *root;
     MuscleInjury injury;
     float age;
-    bool boss;
+    bool bossFlinch;
 } g_recent[kMaxMen];
 int g_recentCount = 0;
 
 void save_injury(const Doll& d) {
     const MuscleInjury& injury = d.reaction.injury;
-    if (!d.reaction.boss && *std::max_element(std::begin(injury.loss), std::end(injury.loss)) <= 0.0f)
+    if (!d.reaction.bossFlinch && *std::max_element(std::begin(injury.loss), std::end(injury.loss)) <= 0.0f)
         return;
     int index = g_recentCount;
     if (index < kMaxMen)
@@ -35,13 +35,13 @@ void save_injury(const Doll& d) {
             if (g_recent[i].age > g_recent[index].age)
                 index = i;
     }
-    g_recent[index] = { d.character, d.skel.top, d.skel.node[0], injury, 0, d.reaction.boss };
+    g_recent[index] = { d.character, d.skel.top, d.skel.node[0], injury, 0, d.reaction.bossFlinch };
 }
 
 bool boss_recovering(void* actor, const GameSkeleton& skel) {
     for (int i = 0; i < g_recentCount; ++i) {
         const RecentInjury& hit = g_recent[i];
-        if (hit.actor == actor && hit.boss && hit.top == skel.top && hit.root == skel.node[0])
+        if (hit.actor == actor && hit.bossFlinch && hit.top == skel.top && hit.root == skel.node[0])
             return true;
     }
     return false;
@@ -52,7 +52,7 @@ void restore_injury(Doll& d) {
         const RecentInjury& old = g_recent[i];
         if (old.actor != d.character)
             continue;
-        if (old.top == d.skel.top && old.root == d.skel.node[0]) {
+        if (!d.reaction.bossFlinch && old.top == d.skel.top && old.root == d.skel.node[0]) {
             d.reaction.injury = old.injury;
             d.reaction.injury.heal(old.age);
         }
@@ -69,7 +69,7 @@ void forget_reactions() {
 
 void age_observations(float dt) {
     for (int i = g_recentCount - 1; i >= 0; --i)
-        if ((g_recent[i].age += dt) >= (g_recent[i].boss ? 0.65f : MuscleInjury::limit / MuscleInjury::recovery))
+        if ((g_recent[i].age += dt) >= (g_recent[i].bossFlinch ? 0.65f : MuscleInjury::limit / MuscleInjury::recovery))
             g_recent[i] = g_recent[--g_recentCount];
     for (auto& h : g_seen) {
         if (!h.actor)
@@ -784,11 +784,12 @@ void balance_result(Doll& d) {
         r.stanceHeight = max(r.stanceHeight, min(elevation, r.height));
     // Blast and contact knockdowns enter drop_balance directly. Only
     // suppress loss of balance from a surviving boss's bullet reaction.
-    bool flinch = d.down && r.boss;
+    bool flinch = d.down && r.bossFlinch;
     float unsupportedLimit = r.fatalMotion ? .10f : .30f;
     if (!flinch && (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > unsupportedLimit)) {
         game_log("reaction balance lost %p t %.3f height %.3f stance %.3f up %.3f unsupported %.3f",
             d.character, d.age, elevation, r.stanceHeight, vertical, r.unsupported);
+        r.bulletFall = d.down;
         drop_balance(d);
         return;
     }

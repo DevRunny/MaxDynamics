@@ -136,7 +136,9 @@ static void __fastcall prone_evaluate(void* controller, void* edx) {
     unsigned number;
     int clip, weapon, right, left, fire, moves, target, reload, landed;
     float angle = 0;
-    if (!g_prone_enabled || !g_player || rd_ptr(evaluator, 5) != (unsigned char*)g_player + kActorProperties)
+    /* A queued reload or weapon switch belongs to the current get-up. */
+    if ((!g_prone_enabled && g_prone.phase != ProneExit && g_prone.phase != ProneRise) ||
+        !g_player || rd_ptr(evaluator, 5) != (unsigned char*)g_player + kActorProperties)
         goto ordinary;
     props = (unsigned char*)g_player + kActorProperties;
     if (!rd(dodge + kStateActive, &active, 1) || !active ||
@@ -179,6 +181,8 @@ static void __fastcall prone_evaluate(void* controller, void* edx) {
     }
     if (g_prone.phase == ProneRise)
         prone_reset();
+    if (!g_prone_enabled && g_prone.phase != ProneExit)
+        goto ordinary;
     if (g_prone.phase == ProneSkip)
         goto ordinary;
     if (!((weapon >= 3 && weapon <= 11) || weapon == 14) ||

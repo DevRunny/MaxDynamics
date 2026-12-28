@@ -48,6 +48,14 @@ static void check_grip(const wchar_t* path) {
     }
 
     for (int pair : {4, 9}) {
+        death(pair);
+        check(drop(0) && drop(1), "both pistols are still held when the menu opens");
+        check(config_menu_set(MENU_HOLD, 0) && !config_hold_weapon_on_death(), "turn off death grip");
+        weapon_release_grips();
+        check(!weapon_gripped(0) && !weapon_gripped(1) && weapon_pose(0, out) && weapon_pose(1, out),
+            "disabling the grip frees both hands and preserves both items");
+        check(config_menu_set(MENU_HOLD, 1) && !weapon_grip(0, &a, pair, 0),
+            "turning grip back on cannot retrieve a released pistol");
         for (int wound : {-1, int(kHandR), int(kHandL)}) {
             death(pair, wound);
             check(drop(0) == (wound != kHandR) && drop(1) == (wound != kHandL),

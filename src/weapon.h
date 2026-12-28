@@ -9,11 +9,14 @@ extern "C" {
    There is no scan of level items by model, position or weapon type. */
 enum { WEAPON_SLOTS = 48 };
 int weapon_spawn(int slot, int id, const float pose[12], const float velocity[3], void* fallen_owner);
+/* A scavenged gun can still be on an enemy's belt when physics is disabled. */
+int weapon_return_carried(int slot, int id, const float pose[12], const float velocity[3]);
 /* Only the death drop can request a grip, once, on its original hand.
    The same dynamic body supplies the pickup path before and after release. */
 int weapon_grip(int slot, void* owner, int held, int side);
 int weapon_gripped(int slot);
 void weapon_release(int slot);
+void weapon_release_grips(void);
 void weapon_forget_owner(void* owner);
 void weapon_grip_step(void);
 void weapon_remove(int slot);

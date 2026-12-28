@@ -1819,9 +1819,15 @@ static void disarm_filter_test(void) {
         "bullet_ingram", "bullet_ingram_noeffects", "bullet_mp5", "bullet_sniper_custom", "bullet_beretta_extra",
         "bullet_m79", "grenade", "enemy_m79", "bullet_m79_alt", "molotov", NULL
     };
-    for (int boss = 0; boss <= 1; ++boss) {
+    // Test the two boss options independently. Knockdowns must not
+    // change which projectiles can disarm a boss.
+    enum { Ordinary, ProtectedBoss, FallsOnly, DisarmOnly, Both };
+    for (int mode = Ordinary; mode <= Both; ++mode) {
+        int boss = mode != Ordinary, disarm = mode == DisarmOnly || mode == Both;
+        CHECK(config_menu_set(MENU_BOSS_DISARM, (float)disarm));
+        CHECK(config_menu_set(MENU_BOSS_FALLS, (float)(mode == FallsOnly || mode == Both)));
         for (size_t i = 0; i < sizeof rounds / sizeof rounds[0]; ++i) {
-            int allowed = !boss && i < 6;
+            int allowed = (!boss || disarm) && i < 6;
             for (int hand = 0; hand <= 1; ++hand) {
                 enemy_scene(7);
                 *(const char**)(round_type + kTypeName) = rounds[i];
@@ -1835,6 +1841,7 @@ static void disarm_filter_test(void) {
             }
         }
     }
+    CHECK(config_menu_set(MENU_BOSS_DISARM, 0) && config_menu_set(MENU_BOSS_FALLS, 0));
 
     // Shotgun damage must not prime a later pistol hit on the same arm.
     enemy_scene(3);
@@ -1858,6 +1865,8 @@ static void disarm_filter_test(void) {
     if (!failed)
         puts("disarm filters for gun hits, arm wounds, pellets, bosses and synchronous shots ok");
 }
+
+#include "boss_disarm_test.inl"
 
 static int playback;
 static void __fastcall capture_play(void* anims, void* edx, void* lower, void* upper, int keep, int turn) {
@@ -2082,7 +2091,10 @@ static void reaction_fire_test(void) {
     fire_case(1, -1, FireBoth, 0, 3, 7);
     fire_case(1, 0, FireBoth, 0, 3, 7);
     fire_case(1, 1, FireBoth, 1, 2, 7);
+    // The existing fall still protects one arm as both features turn off.
+    CHECK(config_menu_set(MENU_ENEMIES, 0) && config_menu_set(MENU_WEAPONS, 0));
     fire_case(0, 2, FireBoth, 2, 3, 6);
+    CHECK(config_menu_set(MENU_WEAPONS, 1) && config_menu_set(MENU_ENEMIES, 1));
     fire_case(1, 3, FireBoth, 3, 2, 6);
     fire_case(1, 1, UnknownHand, 0, 3, 6);
     enemy_scene(4);
@@ -2116,6 +2128,7 @@ static void reaction_fire_test(void) {
 }
 
 #include "door_game_test.inl"
+#include "menu_live_test.inl"
 
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
@@ -2203,10 +2216,10 @@ int main(void) {
     explosive_disarm_test();
     CHECK(WritePrivateProfileStringW(L"EnemyReactions", L"Enabled", L"1", ini));
     config_load(ini);
-    DeleteFileW(ini);
     CHECK(config_enemy_reactions());
     death_drop_test();
     disarm_filter_test();
+    boss_disarm_test();
     melee_fallback_test();
     melee_guard_test();
     chase_ammo_test();
@@ -2215,6 +2228,9 @@ int main(void) {
     hurt_animation_test();
     injury_test();
     reaction_fire_test();
+    CHECK(DeleteFileW(ini));
+    menu_live_test(ini);
+    DeleteFileW(ini);
     if (!failed)
         puts("weapon inventory and recovery test ok");
     return failed;

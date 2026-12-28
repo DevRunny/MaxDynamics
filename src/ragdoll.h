@@ -6,6 +6,9 @@ extern "C" {
 #endif
 
 void ragdoll_drop_all(void);
+/* Call on the game thread between updates after a worker or gravity change.
+   A level that has not needed physics yet keeps its lazy initialization. */
+void ragdoll_apply_settings(void);
 int ragdoll_has(void* character);
 /* Bullet reactions use the level frame. A successful call consumes the
    impulse, including when the game reports death during this same shot. */
@@ -15,6 +18,7 @@ void ragdoll_near_flight(const float from[3], const float to[3], unsigned owner)
 void ragdoll_near_hit(void* character);
 void ragdoll_near_draw(void* top);
 void ragdoll_near_restore(const void* top);
+void ragdoll_near_stop(void);
 void ragdoll_near_reset(void);
 float ragdoll_near_state(void* actor, float* side);
 int ragdoll_react(void* character, int part, const float* point, const float dir[3],
@@ -46,6 +50,8 @@ void ragdoll_camera_done(void);
 int ragdoll_camera_clear(void* player, const float eye[3], float to[3]);
 int ragdoll_landing(void* player, const float controller[3]);
 int ragdoll_downed(void* character);
+/* Keep updating current falls and reactions after their triggers are off. */
+int ragdoll_has_falls(void);
 void ragdoll_release_down(void);
 /* Observe the player's own recovery before any physics overrides. */
 void ragdoll_rise_animation(void* player, int lower);
@@ -115,6 +121,14 @@ struct RagdollState {
     int support_hand, support_touch, protecting;
 };
 int ragdoll_state(void* character, struct RagdollState* out);
+
+struct RagdollWorldState {
+    const void* world;
+    int workers;
+    unsigned bodies, active;
+    float gravity_y;
+};
+int ragdoll_world_state(struct RagdollWorldState* out);
 
 #ifdef __cplusplus
 }

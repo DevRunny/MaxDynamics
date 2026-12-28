@@ -33,7 +33,7 @@ if errorlevel 1 exit /b 1
 :mod
 if exist build\mod rmdir /s /q build\mod
 mkdir build\mod
-cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c /Fo:build\mod\
+cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c src\menu_script.c src\menu_settings.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp src\dive.cpp src\knockdown.cpp /Fo:build\mod\
 if errorlevel 1 exit /b 1
@@ -43,11 +43,17 @@ rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
 link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% /Gy %INCLUDES% src\weapon_test.c build\mod\config.obj build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\stats.obj build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj build\jolt.lib /Fo:build\weapon_test.obj /Fe:build\weapon_test.exe /link /OPT:REF user32.lib version.lib
+for %%T in (menu_config menu_script menu_controls) do (
+    cl %CLFLAGS% %INCLUDES% src\%%T_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+    build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+)
+cl %CLFLAGS% /Gy %INCLUDES% src\weapon_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\stats.obj build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj build\jolt.lib /Fo:build\weapon_test.obj /Fe:build\weapon_test.exe /link /OPT:REF user32.lib version.lib
 if errorlevel 1 exit /b 1
 build\weapon_test.exe
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\config.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
+cl %CLFLAGS% %INCLUDES% src\ragdoll_test.cpp build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\config.obj build\mod\menu_settings.obj build\mod\stats.obj build\jolt.lib /Fo:build\ragdoll_test.obj /Fe:build\ragdoll_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
 rem Start the weapon scenarios in independent worlds. Jolt reuses body IDs
 rem and the previous scene's fractional time step affects the next drop.
@@ -55,6 +61,8 @@ for %%F in (25 30 60 144) do (
     build\ragdoll_test.exe %%F weapons
     if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F blast-profile
+    if errorlevel 1 exit /b 1
+    build\ragdoll_test.exe %%F live-settings
     if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F mixed-profile
     if errorlevel 1 exit /b 1

@@ -331,6 +331,13 @@ extern "C" void ragdoll_near_restore(const void* top) {
     near_pose_restore(top);
 }
 
+// A settings change keeps the observed skeletons used by bullet reactions.
+// On a save load those pointers can already be stale, so reset only forgets.
+extern "C" void ragdoll_near_stop(void) {
+    near_pose_restore(nullptr);
+    forget_misses();
+}
+
 extern "C" void ragdoll_near_reset(void) {
     forget_misses();
     for (auto& h : g_seen)

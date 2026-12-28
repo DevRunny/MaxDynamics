@@ -1,21 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <float.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "config.h"
 
-enum { kWeapons = 16 };
-static const float kMost = 5.0f;
-
-/* By the game's weapon numbers; 0 has no line of its own. */
-static const wchar_t* const kName[kWeapons] = {
-    NULL, L"LeadPipe", L"BaseballBat", L"Beretta", L"DualBeretta", L"DesertEagle", L"SawedOff",
-    L"PumpShotgun", L"Ingram", L"DualIngram", L"ColtCommando", L"Jackhammer", L"Molotov", L"Grenade", L"M79",
-    L"Sniper"
-};
-
 static const char kDefaults[] =
-    "; MaxDynamics settings. Restart the game to apply changes.\r\n"
+    "; MaxDynamics settings. Changes in Options > MaxDynamics apply immediately.\r\n"
+    "; Restart the game after editing this file by hand.\r\n"
     "\r\n"
     "[Log]\r\n"
     "; 1 writes MaxDynamics.log to the game folder, 0 turns it off.\r\n"
@@ -44,6 +37,15 @@ static const char kDefaults[] =
     "; A dying enemy may finish a step or brace against a wall.\r\n"
     "FatalReactions=1\r\n"
     "\r\n"
+    "[Bosses]\r\n"
+    "; Bullets can knock bosses down. Requires EnemyReactions.\r\n"
+    "BulletKnockdowns=0\r\n"
+    "; Apply the enemy blast settings in [Knockdown] to bosses too.\r\n"
+    "BlastKnockdowns=1\r\n"
+    "; Allow disarming bosses. Arm hits also require EnemyReactions.\r\n"
+    "; Requires WeaponPhysics for both weapon and arm hits.\r\n"
+    "Disarm=0\r\n"
+    "\r\n"
     "[ShootDodge]\r\n"
     "; 1 makes Max brace and bounce slightly off walls and furniture in slow motion.\r\n"
     "Enabled=0\r\n"
@@ -54,6 +56,8 @@ static const char kDefaults[] =
     "ProneFire=0\r\n"
     "\r\n"
     "[Knockdown]\r\n"
+    "; 0 turns off all six knockdown settings below. Their values stay saved.\r\n"
+    "MasterEnabled=1\r\n"
     "; 1 lets Max knock enemies down by jumping, diving, rolling or being thrown into them by a blast.\r\n"
     "; Contact deals no extra damage.\r\n"
     "Enabled=0\r\n"
@@ -68,6 +72,8 @@ static const char kDefaults[] =
     "ObjectBlastPlayer=0\r\n"
     "\r\n"
     "[Impulse]\r\n"
+    "; 0 turns off extra pushes from weapons and explosions. The multipliers stay saved.\r\n"
+    "Enabled=1\r\n"
     "; How hard weapons throw bodies. 0 is no push. All multiplies every weapon below,\r\n"
     "; and 5.0 is the most a weapon can reach that way.\r\n"
     "All=2.5\r\n"
@@ -105,168 +111,344 @@ static const char kDefaults[] =
     "; 0 switches to the ragdoll at once, 6.0 is the maximum. A bullet or a grenade ends it sooner.\r\n"
     "AnimationTime=2.5\r\n";
 
-static int g_log;
-static float g_all = 2.5f;
-static float g_push[kWeapons] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
-
-static float g_weight = 1.0f;
-static float g_gravity = 1.0f;
-static float g_blast_time = 0.2f;
-static float g_burn_time = 2.5f;
-static int g_high_fps_fix = 1;
-static int g_workers = -1;
-static float g_jump_height = 1.0f;
-static float g_shoot_dodge_height = 2.0f;
-static int g_weapon_physics;
-static int g_enemy_reactions;
-static int g_near_misses, g_fatal_reactions, g_hold_weapon;
-static int g_shoot_dodge;
-static int g_active_ragdoll;
-static int g_prone_fire;
-static int g_knockdown;
-static int g_grenade_impact;
-static int g_blast_enemies, g_blast_player;
-static int g_object_enemies, g_object_player;
+static wchar_t g_ini_path[MAX_PATH];
+static float g_values[MENU_END - MENU_FIRST];
+static int g_loaded;
 
 static float clamped(float value, float low, float high) {
     return value < low ? low : value > high ? high : value;
 }
 
-static float bounded(float value) {
-    return clamped(value, 0.0f, kMost);
+/* Preserve the game's INI rules, including the original Log exception.
+   The slider step is for user input only. Never round a custom multiplier. */
+static float setting_value(int id, const MenuSettingInfo* setting, float value) {
+    if (!setting->ticks)
+        return (id == MENU_LOG ? value != 0 : value == 1) ? 1.f : 0.f;
+    value = clamped(value, setting->low, setting->high);
+    return id == MENU_WORKERS ? (float)(int)value : value;
 }
 
-/* A number from the file, `usual` when there is none. A comma serves as the
-   decimal point too. */
-static float number(const wchar_t* path, const wchar_t* section, const wchar_t* key, float usual) {
+/* Keep comments, spacing and unknown lines byte for byte. UTF-16LE has
+   a BOM. For ANSI and UTF-8 widen bytes individually, never changing the
+   code page. Leave room for one new heading and line. */
+enum { kEditRoom = 96 };
+static wchar_t* read_text(HANDLE source, int* wide) {
+    DWORD high, bytes, size = GetFileSize(source, &high);
+    if (size == INVALID_FILE_SIZE || high || size > INT_MAX / sizeof(wchar_t) - kEditRoom)
+        return NULL;
+    wchar_t* text = malloc((size + kEditRoom) * sizeof(wchar_t));
+    if (!text || !ReadFile(source, text, size, &bytes, NULL) || bytes != size)
+        goto invalid;
+    *wide = size >= 2 && text[0] == 0xfeff;
+    if (*wide) {
+        if (size % 2)
+            goto invalid;
+        size /= 2;
+    } else {
+        for (DWORD i = size; i > 0; --i)
+            text[i - 1] = ((unsigned char*)text)[i - 1];
+    }
+    text[size] = 0;
+    if (wcslen(text) == size)
+        return text;
+invalid:
+    free(text);
+    return NULL;
+}
+
+static wchar_t* find_setting(wchar_t* text, const wchar_t* section, const wchar_t* key,
+                             wchar_t** insert, wchar_t** after) {
+    *insert = NULL;
+    size_t ks = wcslen(key), ss = wcslen(section);
+    for (wchar_t* p = text; *p;) {
+        wchar_t* stop = p + wcscspn(p, L"\r\n");
+        wchar_t* line = p + wcsspn(p, L" \t");
+        p = stop + (*stop == L'\r');
+        p += *p == L'\n';
+        if (*line == L'[') {
+            if (*insert)
+                break;
+            line++;
+            line += wcsspn(line, L" \t");
+            if (!_wcsnicmp(line, section, ss)) {
+                line += ss;
+                if (line[wcsspn(line, L" \t")] == L']')
+                    *insert = p;
+            }
+        } else if (*insert && !_wcsnicmp(line, key, ks)) {
+            wchar_t* first = line + ks;
+            first += wcsspn(first, L" \t");
+            if (*first != L'=')
+                continue;
+            first++;
+            first += wcsspn(first, L" \t");
+            wchar_t* last = first + wcscspn(first, L";#\r\n");
+            while (last > first && (last[-1] == L' ' || last[-1] == L'\t'))
+                --last;
+            if (last - first >= 2 && (*first == L'"' || *first == L'\'') && last[-1] == *first) {
+                ++first;
+                --last;
+            }
+            *after = last;
+            return first;
+        }
+    }
+    return NULL;
+}
+
+/* GetPrivateProfileStringW skips the first heading of UTF-8 files with
+   a BOM. Use the same value boundaries as the menu editor in that case. */
+struct IniReader {
+    const wchar_t* path;
+    wchar_t* utf8;
+};
+
+static wchar_t* read_utf8(const wchar_t* path) {
+    HANDLE source = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (source == INVALID_HANDLE_VALUE)
+        return NULL;
+    char bom[3];
+    DWORD bytes;
+    int wide;
+    wchar_t* text = NULL;
+    if (ReadFile(source, bom, 3, &bytes, NULL) && bytes == 3 && !memcmp(bom, "\xef\xbb\xbf", 3) &&
+        SetFilePointer(source, 0, NULL, FILE_BEGIN) == 0)
+        text = read_text(source, &wide);
+    CloseHandle(source);
+    return text;
+}
+
+/* A number from the file, usual when there is none. Accept a decimal comma. */
+static float number(const struct IniReader* ini, const wchar_t* section, const wchar_t* key, float usual) {
     wchar_t text[64];
-    wchar_t* end;
+    wchar_t *end, *start = text;
     wchar_t* comma;
     double value;
-    GetPrivateProfileStringW(section, key, L"", text, 64, path);
+    if (ini->utf8) {
+        wchar_t* insert;
+        wchar_t* first = find_setting(ini->utf8 + 3, section, key, &insert, &end);
+        if (!first)
+            return usual;
+        size_t count = end - first < 63 ? (size_t)(end - first) : 63;
+        wmemcpy(text, first, count);
+        text[count] = 0;
+    } else
+        GetPrivateProfileStringW(section, key, L"", text, 64, ini->path);
     comma = wcschr(text, L',');
     if (comma)
         *comma = L'.';
-    value = wcstod(text, &end);
-    if (end == text || value != value)
+    if (*start == L'"' || *start == L'\'')
+        ++start;
+    value = wcstod(start, &end);
+    if (end == start || value != value)
         return usual;
     return value < -1.0e6 ? -1.0e6f : value > 1.0e6 ? 1.0e6f : (float)value;
 }
 
 void config_load(const wchar_t* path) {
+    struct IniReader ini = { path, NULL };
     DWORD wrote;
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     int i;
+    DWORD length = GetFullPathNameW(path, MAX_PATH, g_ini_path, NULL);
+    if (!length || length >= MAX_PATH)
+        g_ini_path[0] = 0;
     if (file != INVALID_HANDLE_VALUE) {
         WriteFile(file, kDefaults, (DWORD)strlen(kDefaults), &wrote, NULL);
         CloseHandle(file);
+    } else
+        ini.utf8 = read_utf8(path);
+    for (i = MENU_FIRST; i < MENU_END; ++i) {
+        const MenuSettingInfo* setting = menu_setting(i);
+        float value = number(&ini, setting->section, setting->key, setting->usual);
+        g_values[i - MENU_FIRST] = setting_value(i, setting, value);
     }
-    g_log = number(path, L"Log", L"Enabled", 0.0f) != 0.0f;
-    g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 0.0f) == 1.0f;
-    g_enemy_reactions = number(path, L"EnemyReactions", L"Enabled", 0.0f) == 1.0f;
-    g_near_misses = g_enemy_reactions && number(path, L"EnemyReactions", L"NearMissReactions", 1) == 1;
-    g_fatal_reactions = g_enemy_reactions && number(path, L"EnemyReactions", L"FatalReactions", 1) == 1;
-    g_hold_weapon = g_enemy_reactions && g_weapon_physics && number(path, L"WeaponPhysics", L"HoldWeaponOnDeath", 1) == 1;
-    g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
-    g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
-    g_prone_fire = number(path, L"ShootDodge", L"ProneFire", 0.0f) == 1.0f;
-    g_knockdown = number(path, L"Knockdown", L"Enabled", 0.0f) == 1.0f;
-    g_grenade_impact = g_knockdown && number(path, L"Knockdown", L"GrenadeImpact", 0.0f) == 1.0f;
-    g_blast_enemies = number(path, L"Knockdown", L"GrenadeBlastEnemies", 0.0f) == 1.0f;
-    g_blast_player = number(path, L"Knockdown", L"GrenadeBlastPlayer", 0.0f) == 1.0f;
-    g_object_enemies = number(path, L"Knockdown", L"ObjectBlastEnemies", 0.0f) == 1.0f;
-    g_object_player = number(path, L"Knockdown", L"ObjectBlastPlayer", 0.0f) == 1.0f;
-    g_high_fps_fix = number(path, L"PhysicsFixes", L"HighFPSFix", 1.0f) == 1.0f;
-    g_workers = (int)clamped(number(path, L"PhysicsFixes", L"WorkerThreads", -1.0f), -1.0f, 2.0f);
-    g_jump_height = clamped(number(path, L"PhysicsFixes", L"JumpHeight", 1.0f), 0.25f, 2.0f);
-    g_shoot_dodge_height = clamped(number(path, L"PhysicsFixes", L"ShootDodgeHeight", 2.0f), 0.25f, 2.0f);
-    g_all = bounded(number(path, L"Impulse", L"All", 2.5f));
-    for (i = 1; i < kWeapons; i++)
-        g_push[i] = bounded(number(path, L"Impulse", kName[i], 1.0f));
-    g_weight = clamped(number(path, L"Body", L"Weight", 1.0f), 0.2f, 5.0f);
-    g_gravity = clamped(number(path, L"Body", L"Gravity", 1.0f), 0.2f, 3.0f);
-    g_blast_time = clamped(number(path, L"Explosion", L"AnimationTime", 0.2f), 0.0f, 3.0f);
-    g_burn_time = clamped(number(path, L"Molotov", L"AnimationTime", 2.5f), 0.0f, 6.0f);
+    g_loaded = 1;
+    free(ini.utf8);
 }
 
-int config_high_fps_fix(void) {
-    return g_high_fps_fix;
+/* The Windows profile writer can reformat unrelated lines. Change just
+   the first matching value or insert one line after the section heading. */
+static int edit_setting(wchar_t* text, const wchar_t* section, const wchar_t* key, const wchar_t* value) {
+    wchar_t entry[kEditRoom], *insert, *last;
+    wchar_t* end = text + wcslen(text);
+    wchar_t* first = find_setting(text, section, key, &insert, &last);
+    if (first) {
+        size_t count = wcslen(value);
+        wmemmove(first + count, last, end - last + 1);
+        wmemcpy(first, value, count);
+        return 1;
+    }
+    const wchar_t* eol = wcspbrk(text, L"\r\n");
+    const wchar_t* newline = !eol || (*eol == L'\r' && eol[1] == L'\n') ? L"\r\n" :
+        *eol == L'\r' ? L"\r" : L"\n";
+    wchar_t* at = insert ? insert : end;
+    int terminated = at == text || at[-1] == L'\n' || at[-1] == L'\r';
+    const wchar_t* before = terminated ? L"" : newline;
+    const wchar_t* after = terminated ? newline : L"";
+    int count = insert
+        ? swprintf_s(entry, kEditRoom, L"%ls%ls=%ls%ls", before, key, value, after)
+        : swprintf_s(entry, kEditRoom, L"%ls[%ls]%ls%ls=%ls%ls", before, section, newline, key, value, after);
+    if (count < 0)
+        return 0;
+    wmemmove(at + count, at, end - at + 1);
+    wmemcpy(at, entry, count);
+    return 1;
 }
 
-int config_workers(void) {
-    return g_workers;
+/* Finish writing a sibling before replacing the original in one rename.
+   Keep the source locked against writers while preparing the replacement. */
+static int save_setting(const wchar_t* section, const wchar_t* key, const wchar_t* value) {
+    wchar_t temp[MAX_PATH], *text = NULL;
+    const wchar_t* name = wcsrchr(g_ini_path, L'\\');
+    HANDLE source, output;
+    DWORD size, bytes;
+    int wide, ok = 0;
+    if (!name || _snwprintf_s(temp, MAX_PATH, _TRUNCATE, L"%.*ls~md-%08lx-%08lx.tmp",
+            (int)(name + 1 - g_ini_path), g_ini_path, GetCurrentProcessId(), GetTickCount()) < 0)
+        return 0;
+    source = CreateFileW(g_ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (source == INVALID_HANDLE_VALUE)
+        return 0;
+    text = read_text(source, &wide);
+    if (!text)
+        goto done;
+    int prefix = wide ? 1 : !wcsncmp(text, L"\xef\xbb\xbf", 3) ? 3 : 0;
+    if (!edit_setting(text + prefix, section, key, value))
+        goto done;
+    size = (DWORD)wcslen(text);
+    if (wide)
+        size *= 2;
+    else
+        for (DWORD i = 0; i < size; ++i)
+            ((unsigned char*)text)[i] = (unsigned char)text[i];
+    output = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (output == INVALID_HANDLE_VALUE)
+        goto done;
+    ok = WriteFile(output, text, size, &bytes, NULL) && bytes == size && FlushFileBuffers(output);
+    CloseHandle(output);
+    CloseHandle(source);
+    source = INVALID_HANDLE_VALUE;
+    if (!ok || !MoveFileExW(temp, g_ini_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp);
+        ok = 0;
+    }
+done:
+    if (source != INVALID_HANDLE_VALUE)
+        CloseHandle(source);
+    free(text);
+    return ok;
 }
+
+float config_menu_get(int id) {
+    if (id < MENU_FIRST || id >= MENU_END)
+        return 0;
+    return g_loaded ? g_values[id - MENU_FIRST] : menu_setting(id)->usual;
+}
+
+int config_menu_set(int id, float value) {
+    const MenuSettingInfo* setting = menu_setting(id);
+    wchar_t text[32];
+    if (!setting || !g_loaded || !_finite(value))
+        return 0;
+    value = setting_value(id, setting, value);
+    if (value == g_values[id - MENU_FIRST])
+        return 1;
+    /* Use the shortest precision that round-trips the chosen float. */
+    for (int digits = 1; digits <= 9; ++digits) {
+        swprintf_s(text, 32, L"%.*g", digits, (double)value);
+        if (wcstof(text, NULL) == value)
+            break;
+    }
+    if (!save_setting(setting->section, setting->key, text))
+        return 0;
+    g_values[id - MENU_FIRST] = value;
+    return 1;
+}
+
+int config_menu_near(void) { return (int)config_menu_get(MENU_NEAR_ID); }
+float config_menu_impulse(void) { return config_menu_get(MENU_IMPULSE_ID); }
+int config_menu_set_near(int enabled) { return config_menu_set(MENU_NEAR_ID, enabled ? 1.f : 0.f); }
+int config_menu_set_impulse(float value) { return config_menu_set(MENU_IMPULSE_ID, value); }
+
+int config_log(void) { return (int)config_menu_get(MENU_LOG); }
+int config_high_fps_fix(void) { return (int)config_menu_get(MENU_FPS); }
+int config_workers(void) { return (int)config_menu_get(MENU_WORKERS); }
 
 float config_jump_height(int shoot_dodge) {
-    return shoot_dodge ? g_shoot_dodge_height : g_jump_height;
+    return config_menu_get(shoot_dodge ? MENU_DODGE_HEIGHT : MENU_JUMP);
 }
 
-int config_shoot_dodge(void) {
-    return g_shoot_dodge;
+int config_switch_available(int id) {
+    switch (id) {
+    case MENU_ACTIVE:
+        return config_shoot_dodge();
+    case MENU_NEAR_ID:
+    case MENU_FATAL:
+    case MENU_BOSS_FALLS:
+        return config_enemy_reactions();
+    case MENU_BOSS_DISARM:
+        return config_weapon_physics();
+    case MENU_BOSS_BLAST:
+        return config_any_blast(0);
+    case MENU_HOLD:
+        return config_enemy_reactions() && config_weapon_physics();
+    case MENU_GRENADE_HIT:
+        return config_knockdown();
+    case MENU_KNOCK:
+    case MENU_BLAST_ENEMIES:
+    case MENU_BLAST_PLAYER:
+    case MENU_OBJECT_ENEMIES:
+    case MENU_OBJECT_PLAYER:
+        return config_menu_get(MENU_KNOCK_MASTER) == 1;
+    default:
+        return 1;
+    }
 }
 
-int config_active_ragdoll(void) {
-    return g_active_ragdoll;
+static int switch_on(int id) {
+    return config_menu_get(id) == 1 && config_switch_available(id);
 }
 
-int config_prone_fire(void) {
-    return g_prone_fire;
-}
+int config_shoot_dodge(void) { return (int)config_menu_get(MENU_DODGE); }
+int config_active_ragdoll(void) { return switch_on(MENU_ACTIVE); }
+int config_prone_fire(void) { return (int)config_menu_get(MENU_PRONE); }
 
-int config_knockdown(void) {
-    return g_knockdown;
-}
-
-int config_grenade_impact(void) {
-    return g_grenade_impact;
-}
+int config_knockdown(void) { return switch_on(MENU_KNOCK); }
+int config_grenade_impact(void) { return switch_on(MENU_GRENADE_HIT); }
 
 int config_grenade_blast(int player) {
-    return player ? g_blast_player : g_blast_enemies;
+    return switch_on(player ? MENU_BLAST_PLAYER : MENU_BLAST_ENEMIES);
 }
 
 int config_object_blast(int player) {
-    return player ? g_object_player : g_object_enemies;
+    return switch_on(player ? MENU_OBJECT_PLAYER : MENU_OBJECT_ENEMIES);
 }
 
 int config_any_blast(int player) {
     return config_grenade_blast(player) || config_object_blast(player);
 }
 
-float config_weight(void) {
-    return g_weight;
-}
+float config_weight(void) { return config_menu_get(MENU_WEIGHT); }
+float config_gravity(void) { return config_menu_get(MENU_GRAVITY); }
+float config_blast_time(void) { return config_menu_get(MENU_EXPLOSION_TIME); }
+float config_burn_time(void) { return config_menu_get(MENU_MOLOTOV_TIME); }
 
-float config_gravity(void) {
-    return g_gravity;
-}
+int config_weapon_physics(void) { return (int)config_menu_get(MENU_WEAPONS); }
+int config_enemy_reactions(void) { return (int)config_menu_get(MENU_ENEMIES); }
+int config_boss_falls(void) { return switch_on(MENU_BOSS_FALLS); }
+int config_boss_blast(void) { return switch_on(MENU_BOSS_BLAST); }
+int config_boss_disarm(void) { return switch_on(MENU_BOSS_DISARM); }
+int config_near_miss_reactions(void) { return switch_on(MENU_NEAR_ID); }
+int config_fatal_reactions(void) { return switch_on(MENU_FATAL); }
+int config_hold_weapon_on_death(void) { return switch_on(MENU_HOLD); }
 
-float config_blast_time(void) {
-    return g_blast_time;
-}
-
-float config_burn_time(void) {
-    return g_burn_time;
-}
-
-int config_weapon_physics(void) {
-    return g_weapon_physics;
-}
-
-int config_enemy_reactions(void) {
-    return g_enemy_reactions;
-}
-
-int config_near_miss_reactions(void) { return g_near_misses; }
-int config_fatal_reactions(void) { return g_fatal_reactions; }
-int config_hold_weapon_on_death(void) { return g_hold_weapon; }
-
-int config_log(void) {
-    return g_log;
-}
-
+/* The fifteen per-weapon menu entries follow the game's weapon IDs. */
 float config_push(int weapon) {
-    if (weapon < 0 || weapon >= kWeapons)
-        weapon = 0;
-    return bounded(g_all * g_push[weapon]);
+    if (!config_menu_get(MENU_IMPULSE_ENABLED))
+        return 0.f;
+    float force = config_menu_impulse();
+    if (weapon > 0 && weapon <= MENU_SNIPER - MENU_IMPULSE_ID)
+        force *= config_menu_get(MENU_IMPULSE_ID + weapon);
+    return clamped(force, 0.f, 5.f);
 }

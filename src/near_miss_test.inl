@@ -132,6 +132,27 @@ static void check_near_misses(const wchar_t* path) {
     config_load(path);
     round(.18f, 0);
     check(advance(peak) == 0 && !coverScans, "the near miss opt-out skips all cover queries");
+
+    // Resume with an already observed opponent. Toggle off while one
+    // flinch is drawn and a second pass is waiting for its cover check.
+    check(config_menu_set_near(1) && config_near_miss_reactions(), "enable near misses after starting disabled");
+    round(.18f, 0);
+    check(advance(peak) > 0, "the first shot after enabling can trigger a flinch");
+    original = a;
+    ragdoll_near_draw(a.top);
+    check(memcmp(a.node, original.node, sizeof a.node) != 0, "the flinch is still drawn when the menu opens");
+    round(.05f, 0);
+    check(config_menu_set_near(0) && !config_near_miss_reactions(), "disable near misses mid-burst");
+    ragdoll_near_stop();
+    check(!memcmp(a.node, original.node, sizeof a.node) && !ragdoll_near_state(&a, nullptr),
+          "disabling restores the animated bones immediately");
+    round(.05f, 0);
+    check(config_menu_set_near(1) && config_enemy_reactions(), "resume without reloading the level");
+    int scans = coverScans;
+    ragdoll_near_draw(a.top);
+    check(coverScans == scans, "old shots do not run a cover check after enabling");
+    round(-.18f, 0);
+    check(advance(peak) > 0 && side < -.8f, "a fresh shot uses the retained pose and its own direction");
     ragdoll_drop_all();
     g_boss = nullptr;
     g_level_on = level;

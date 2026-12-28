@@ -545,7 +545,7 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
         }
         game_log("knock object blast %p damage %.1f origin %s", character, damage, known ? "placed" : "unknown");
         knock_blast(character, known ? at : NULL,
-            force(0) * (known ? 1.0f : 0.4f + 0.6f * fminf(1.0f, damage / 45.0f)), NULL);
+            force(0) * (known ? 1.0f : 0.4f + 0.6f * fminf(1.0f, damage / 45.0f)), NULL, 0);
         return 0;
     }
 
@@ -771,7 +771,7 @@ void policy_after_explosion(int kind, int weapon, const float center[3], float o
                 weapon == 14 ? "M79" : "grenade", outer, g_blast_count);
         for (i = 0; i < g_blast_count; ++i)
             if (!game_is_dead(g_blast_targets[i]))
-                knock_blast(g_blast_targets[i], center, times, paired ? g_blast_projectile : NULL);
+                knock_blast(g_blast_targets[i], center, times, paired ? g_blast_projectile : NULL, g_weapon_blast);
     }
     g_blast_count = 0;
     g_blast_projectile = NULL;

@@ -53,6 +53,7 @@ struct Sample {
 struct Dive {
     void* player = nullptr;
     void* top = nullptr;
+    bool useRig = false;
     bool sampled = false, scanned = false, slow = false, struck = false, ending = false;
     float time = 0, unseen = 0, scanAge = 0, brace = 0;
     float sinceHit = 0, incoming = 0, speed = 0, releaseTime = 0;
@@ -354,7 +355,7 @@ void strike(const Hit& hit, float speed) {
     d.speed = kRestitution * d.incoming;
     // The impact lever and the rig must refer to the same (last drawn)
     // pose, even when the controller has advanced by a full frame.
-    if (config_active_ragdoll()) {
+    if (d.useRig) {
         Vec3 contact = d.poseOrigin + hit.arm - hit.normal * d.body[hit.probe].radius;
         float launch = std::min(kDrivenRestitution * d.incoming, kDrivenMaxSpeed);
         if (d.poseReady && active::start(animation, hit.part, contact, d.normal, launch, kDrivenDrag)) {
@@ -771,7 +772,7 @@ Mat44 swing_about(QuatArg delta, float limit, float weight, Mat44Arg frame, Vec3
 }
 
 void drive_pose(const GameSkeleton& s) {
-    if (!config_active_ragdoll() || (d.struck && !active::running()))
+    if (!d.useRig || (d.struck && !active::running()))
         return;
     d.poseReady = capture_pose(s);
     if (!active::running())
@@ -952,7 +953,7 @@ extern "C" int dive_active(void) {
 }
 
 extern "C" void dive_animation(void* player, int lower, int upper) {
-    if (!config_shoot_dodge() || !player)
+    if (!player)
         return;
     if (jump_kind(lower) != JumpShootDodge && jump_kind(upper) != JumpShootDodge) {
         if (lower >= 0 && player == d.player && !d.ending) {
@@ -961,7 +962,7 @@ extern "C" void dive_animation(void* player, int lower, int upper) {
         }
         return;
     }
-    if (player == d.player && !d.ending)
+    if (!config_shoot_dodge() || (player == d.player && !d.ending))
         return; // the other track or a change of direction, still one dive
     GameSkeleton skel;
     if (game_is_dead(player) || !game_skeleton(player, &skel)) {
@@ -970,6 +971,7 @@ extern "C" void dive_animation(void* player, int lower, int upper) {
     }
     dive_reset();
     d.player = player;
+    d.useRig = config_active_ragdoll();
     d.top = skel.top;
     game_log("dive start %d/%d player %p top %p", lower, upper, player, skel.top);
 }
@@ -1094,7 +1096,7 @@ extern "C" void dive_draw(void* top, const float placement[12]) {
         tuck(skel);
         if (++d.poses == 1)
             game_log("dive brace: t %.3f bones %d", d.time, overlay.count);
-    } else if (track && config_active_ragdoll())
+    } else if (track && d.useRig)
         d.poseReady = capture_pose(skel);
     if (track)
         check_pose(skel);

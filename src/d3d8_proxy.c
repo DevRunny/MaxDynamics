@@ -207,6 +207,8 @@ static DevicePresentFn g_real_present;
 
 static HRESULT WINAPI p_DevicePresent(void* device, const void* src, const void* dst, HWND wnd, const void* dirty) {
     HRESULT hr;
+    if (!config_log())
+        return g_real_present(device, src, dst, wnd, dirty);
     stats_enter(STAT_PRESENT);
     hr = g_real_present(device, src, dst, wnd, dirty);
     stats_leave();
@@ -240,7 +242,7 @@ static HRESULT WINAPI p_CreateDevice(D3D8Proxy* self, UINT adapter, DWORD devtyp
     HRESULT hr = ((Fn)real_vt(self)[15])(self->real, adapter, devtype, window, flags, present, device);
     if (hr >= 0)
         boot_once();
-    if (hr >= 0 && device && *device && config_log())
+    if (hr >= 0 && device && *device)
         hook_present(*device);
     return hr;
 }

@@ -6,12 +6,13 @@ extern "C" {
 #endif
 
 void knock_reset(void);
+void knock_apply_settings(void);
 void knock_animation(void* player, int lower);
 int knock_tracking(void);
 void knock_candidate(void* character, const float at[3], float radius);
 /* Confirmed direct contact, independent of the player's current move. */
 void knock_grenade(void* character, int part, const float direction[3], float strength);
-void knock_blast(void* character, const float center[3], float strength, const void* wait_for);
+void knock_blast(void* character, const float center[3], float strength, const void* wait_for, int weapon_blast);
 void knock_blast_finish(const void* grenade);
 void knock_frame(void* player, const float at[3], float seconds);
 void knock_draw(void* top, const float placement[12]);

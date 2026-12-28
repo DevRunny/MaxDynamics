@@ -1,54 +1,29 @@
-**Advanced Physics & Combat Overhaul for Max Payne (2001)**
+**MaxDynamics 1.9.0 for Max Payne 1.05 (Steam, Windows)**
 
-Requires the Steam version of Max Payne 1.05.
+Pause the game and open **Options > MaxDynamics**. All 44 settings are now built into the game's own menu. Changes take effect without a restart and save automatically to `MaxDynamics.ini`.
 
-### Changes in 1.8.0
+### What's new
 
-**Near misses and fatal hits**
+- **Enemies** and **Shoot dodge** show which options work together. For example, turn on **Wall impacts** to unlock **Active ragdoll**. **Prone fire** works on its own.
+- **Bosses** has separate switches for bullet knockdowns, blast knockdowns and disarming. By default, bullets cannot knock bosses down or disarm them. Bosses follow the blast settings for enemies.
+- **Knockdowns** lets you turn off all six options at once. Max can now knock an enemy down and bounce off a wall in the same dive.
+- **Impulse** controls hit force for all weapons or for each of the 15 weapons separately. Open **More weapons** for the rest of the list.
+- **Bodies** controls weight, gravity and death animation timing. **General** includes jump height, the high FPS fix, physics threads and logging.
 
-- Enemies duck or turn away when a bullet passes close to their head or shoulders or hits a surface near their face. They stay low under sustained fire. Bosses flinch only at the start of a burst. Accuracy and rate of fire stay the same.
-- After a fatal hit to the torso or pelvis, an enemy can finish a step or brace against a wall as his knees give way. A fatal headshot or heavy impact makes him go limp immediately.
-- A dying enemy can hold on to his gun briefly. An injured arm lets go sooner. Paired guns can drop separately. The right hand controls when a two-handed weapon drops. Max can pick up a gun while it's still in the enemy's hand.
+When a required option is off, dependent switches show **Off**. Turn it back on to restore your saved choices. Turning off **Impulse** or **Knockdowns** also keeps your individual settings.
 
-**Disarming enemies and fighting at close range**
+The menu is in English. You can still edit `MaxDynamics.ini` while the game is closed. Manual edits take effect on the next launch.
 
-- Disarm an enemy within 3 metres of Max and he draws a pipe or bat. If he still has a second pistol, he keeps shooting.
-- Farther away, an enemy can draw a spare, catch his gun on the rebound or look for a loaded gun within 8 metres in the same room. He can roll towards it if the path is clear. If Max closes to 3 metres during the search, the enemy switches to melee.
-- Enemies with a pipe or bat can pick up a gun along the way. They keep fighting up close and switch to the gun when Max is at least 6 metres away.
-- Enemies swing only when Max is within reach and no ally is in the way.
+[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.9.0/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.9.0/docs/settings.ru.md)
 
-### Settings
+### Update
 
-To try all the changes, set `Enabled=1` in both sections of `MaxDynamics.ini` and restart the game. Both sections are off by default.
+Close the game and replace only `d3d8.dll`. Keep your existing `MaxDynamics.ini`.
 
-```ini
-[EnemyReactions]
-Enabled=1
-NearMissReactions=1
-FatalReactions=1
+### First install
 
-[WeaponPhysics]
-Enabled=1
-HoldWeaponOnDeath=1
-```
+1. Close the game. Install any other fixes first.
+2. Open the folder that contains `maxpayne.exe`. If dgVoodoo or DXVK provides `d3d8.dll`, rename it to `d3d8.MaxDynamics-backup.dll`. Move any existing backup of that name somewhere safe first.
+3. Copy `d3d8.dll` from **MaxDynamics-1.9.0.zip** into the game folder. MaxDynamics creates `MaxDynamics.ini` on first launch.
 
-The three new settings default to `1` even if your INI doesn't list them. Set any of them to `0` to turn that feature off. `HoldWeaponOnDeath` requires both sections to be enabled.
-
-[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.8.0/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.8.0/docs/settings.ru.md)
-
-### Install
-
-To update, replace only `d3d8.dll`. Keep your existing `MaxDynamics.ini`.
-
-Install MaxDynamics last if you use other fixes. None are required.
-
-1. Close the game.
-2. Open the game folder, the one with `maxpayne.exe`.
-3. If you have a graphics wrapper such as dgVoodoo or DXVK, rename its `d3d8.dll` to `d3d8.MaxDynamics-backup.dll`. Move any existing backup of the same name somewhere safe first.
-4. Download `MaxDynamics-*.zip` below and extract it into the game folder.
-
-On first launch, MaxDynamics creates `MaxDynamics.ini` next to `maxpayne.exe`. Restart the game after editing your settings.
-
-For support, set `Enabled=1` under `[Log]` in `MaxDynamics.ini`, restart, reproduce the problem and attach `MaxDynamics.log` to your report.
-
-The archive includes settings and uninstall instructions in `MaxDynamics.txt` and licences in `MaxDynamics-licenses.txt`. The separate `.sha256` file holds the archive checksum.
+To report a problem, turn on **General > Logging**, reproduce the issue and attach `MaxDynamics.log` to your [report](https://github.com/DevRunny/MaxDynamics/issues).

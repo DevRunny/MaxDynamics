@@ -37,6 +37,8 @@
 
 static int g_weapon_enabled;
 static int g_prone_enabled;
+static int guns_running(void);
+static void guns_settings_changed(int enabled);
 static void prone_reset(void);
 static int prone_repeat(int lower, int upper);
 static void prone_tick(void* actor, void* edx, void* time);
@@ -285,7 +287,8 @@ static DieFn g_die;
 static AddToFn g_add_to;
 static ThisFn g_remove;
 static int g_dive_enabled;
-static int g_near_enabled;
+static int g_near_enabled; /* All required hooks were installed at startup. */
+static int g_near_active;
 typedef void (__fastcall *CharacterTickFn)(void* character, void* edx, void* time);
 static CharacterTickFn g_character_tick;
 typedef void (__fastcall *JumpFn)(void* actor, void* edx, void* message);
@@ -305,6 +308,11 @@ static struct {
 typedef void (__fastcall *AccessoriesTickFn)(void* items, void* edx, void* time, void* placed);
 static AccessoriesTickFn g_accessories_tick;
 static int g_knock_enabled;
+/* Which facilities exist is fixed at boot. Which ones are used is not. */
+static struct {
+    int weapons, prone, jump, knock, dive;
+} g_ready;
+static int g_finishing_knock;
 /* Log the input to the dive detector even when no dive is recognized. */
 static struct {
     DWORD tick;
@@ -1728,6 +1736,19 @@ static void man_drawn(const void* top, const float place[12]) {
     ragdoll_man((void*)top, place + 9, knees, pelvis + 9, head + 9);
 }
 
+/* A shot or draw can precede the camera update after leaving the menu.
+   Apply each change once on the game thread while the models are live. */
+static int near_misses_active(void) {
+    int active = g_near_enabled && config_near_miss_reactions();
+    if (active != g_near_active) {
+        g_near_active = active;
+        if (!active)
+            ragdoll_near_stop();
+        game_log("near misses %d", active);
+    }
+    return active;
+}
+
 static void model_added(void* object, void* container) {
     float m[12];
     if (!g_view || (unsigned char*)container != rd_ptr(g_view, kViewScene) || !is_model(object)
@@ -1738,10 +1759,10 @@ static void model_added(void* object, void* container) {
         return;
     if (g_scene != container)
         geometry_reset(container);
-    if (g_weapon_enabled) weapon_collect_level();
+    if (guns_running()) weapon_collect_level();
     rooms_compose(g_draw, m, m);
     remember_placement(object, m);
-    if (g_near_enabled)
+    if (near_misses_active())
         ragdoll_near_restore(object);
     if (g_knock_enabled) {
         ragdoll_record_rise(object);
@@ -1753,12 +1774,12 @@ static void model_added(void* object, void* container) {
     if (g_dive_enabled)
         dive_draw(object, m);
     man_drawn(object, m);
-    if (g_near_enabled)
+    if (g_near_active)
         ragdoll_near_draw(object);
 }
 
 static void __fastcall remove_detour(void* object, void* edx) {
-    if (g_near_enabled)
+    if (g_near_active)
         ragdoll_near_restore(object);
     dive_remove(object);
     g_remove(object, edx);
@@ -1943,7 +1964,8 @@ static void follow_fall(void) {
     float inverse[12], pivot[3], native[3], to[3], share, elapsed, blend;
     unsigned char* room;
     int i, falling, same;
-    if (!g_knock_enabled || !config_any_blast(1))
+    if (!g_knock_enabled || (!config_any_blast(1) && !g_fall_cam.actor &&
+        !(g_player && ragdoll_downed(g_player))))
         return;
     falling = g_player && ragdoll_camera_target(g_player, want);
     same = g_fall_cam.actor == g_player && g_fall_cam.camera == g_camera;
@@ -2155,7 +2177,8 @@ static void player_dive(float dt, int slow) {
 int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
     unsigned char *room, *there;
-    if (!g_knock_enabled || !g_set_place || !g_refresh || (actor == g_player && !config_any_blast(1)) ||
+    if (!g_knock_enabled || !g_set_place || !g_refresh ||
+        (actor == g_player && !config_any_blast(1) && !ragdoll_downed(actor)) ||
         !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor) ||
         !read_place(actor, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, back))
         return 0;
@@ -2359,9 +2382,9 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     float radius, at[3];
     struct GunOwner *runner = NULL, *aiming = NULL;
     int down = g_knock_enabled && ragdoll_downed(actor);
-    int pause = g_knock_enabled && actor != g_player && config_enemy_reactions() &&
+    int pause = g_knock_enabled && actor != g_player && (down || config_enemy_reactions() || ragdoll_reaction_count()) &&
         gun_pause_reaction(actor, &aiming);
-    if (g_weapon_enabled && actor != g_player && !pause && !aiming)
+    if (guns_running() && actor != g_player && !pause && !aiming)
         runner = guns_actor(actor);
     if (down || pause) {
         // The normal tick queues a separate weapon pass. Retain that pass
@@ -2395,14 +2418,15 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         }
         return;
     }
-    if ((g_jump_enabled || g_prone_enabled) && actor == g_player && !game_is_dead(actor)) {
-        if (g_jump_enabled)
+    if ((g_jump_enabled || g_jump.actor || g_prone_enabled) && actor == g_player && !game_is_dead(actor)) {
+        int gravity = g_jump_enabled || g_jump.actor == actor;
+        if (gravity)
             g_player_frame = time;
         if (g_prone_enabled)
             prone_tick(actor, edx, time);
         else
             g_character_tick(actor, edx, time);
-        if (g_jump_enabled) {
+        if (gravity) {
             g_player_frame = NULL;
             jump_after_move(actor);
         }
@@ -2419,6 +2443,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     if (g_knock_enabled && actor != g_player && knock_tracking() && game_knock_target(actor, at, &radius))
         knock_candidate(actor, at, radius);
 }
+
+static int g_hit_pending;
 
 static void remember_physical_hit(void* actor) {
     struct PhysicalHit* slot = g_physical_hit;
@@ -2445,30 +2471,58 @@ static void remember_physical_hit(void* actor) {
     slot->skeleton = skeleton;
     slot->number = number;
     slot->remaining = .25f;
+    g_hit_pending = 1;
 }
 
 /* Count only game time after control returns. The lower and upper
    selectors can start their two halves on separate resumed ticks. */
 static void age_physical_hits(float dt) {
+    g_hit_pending = 0;
     for (int i = 0; i < kBodies; ++i) {
         struct PhysicalHit* hit = &g_physical_hit[i];
         if (hit->actor && !ragdoll_reacting(hit->actor) && !ragdoll_downed(hit->actor) &&
             (hit->remaining -= dt) <= 0)
             memset(hit, 0, sizeof *hit);
+        if (hit->actor) g_hit_pending = 1;
     }
+}
+
+/* A save load can reuse every object address. The projectile pool's
+   load callback invalidates this marker even on the same level. */
+static struct { void *player, *camera, *level; } g_paused_menu;
+
+static void game_menu_seen(void) {
+    g_paused_menu.player = g_player;
+    g_paused_menu.camera = g_camera;
+    g_paused_menu.level = g_rooms.level;
+}
+
+static void game_menu_loaded_save(void) {
+    g_paused_menu.player = NULL;
+}
+
+static int menu_resumed(void) {
+    int same = g_player && g_paused_menu.player == g_player &&
+        g_camera == g_paused_menu.camera && g_rooms.level == g_paused_menu.level;
+    g_paused_menu.player = NULL;
+    return same;
 }
 
 static void after_camera(const void* time) {
     LARGE_INTEGER now;
     float dt = 0.0f;
     int slow = 0;
+    near_misses_active();
     geometry_pass();
     if (g_qpc_freq.QuadPart && QueryPerformanceCounter(&now)) {
         if (g_qpc_prev)
             dt = (float)(now.QuadPart - g_qpc_prev) / (float)g_qpc_freq.QuadPart;
         g_qpc_prev = now.QuadPart;
     }
-    /* A long gap is a pause or a load screen, not time the corpses lived through. */
+    /* No simulation time passes in Options. Keep the current falls and
+       recoveries, but retain the full reset on a load or actor change. */
+    if (menu_resumed() && dt > 0.25f)
+        dt = 0.0f;
     if (dt > 0.25f) {
         g_rooms.recheck = 1;
         geometry_reset(NULL);
@@ -2487,23 +2541,30 @@ static void after_camera(const void* time) {
         dt = world_time(time, dt, &slow);
     g_world_dt = dt;
     stats_enter(STAT_HOOKS);
-    if (g_near_enabled)
+    if (g_near_active)
         ragdoll_near_restore(NULL);
     release_revived();
     if (config_log() && config_shoot_dodge())
         trace_dive_frame(dt, slow);
-    if (g_dive_enabled)
+    if (g_dive_enabled) {
         player_dive(dt, slow);
+        if (!config_shoot_dodge() && !dive_active())
+            g_dive_enabled = 0;
+    }
     if (g_knock_enabled) {
         float m[12];
         knock_frame(g_player, g_player && character_place(g_player, m) ? m + 9 : NULL, dt);
     }
     policy_frame(dt);
-    if (config_enemy_reactions() && dt > 0)
+    if (g_hit_pending && dt > 0)
         age_physical_hits(dt);
     ragdoll_advance(dt);
-    if (g_weapon_enabled && dt > 0) guns_frame(dt);
+    if (guns_running() && dt > 0) guns_frame(dt);
     follow_fall();
+    if (g_finishing_knock && !g_fall_cam.actor && !ragdoll_has_falls()) {
+        g_finishing_knock = g_knock_enabled = 0;
+        knock_reset();
+    }
     stats_leave();
 }
 
@@ -2645,13 +2706,13 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
         stats_leave();
         return;
     }
-    if (any && anims && config_enemy_reactions() && physical_hit_owner(anims)) {
+    if (any && anims && g_hit_pending && physical_hit_owner(anims)) {
         int skipped = skip_hurt(&lower, filtered);
         skipped |= skip_hurt(&upper, filtered + kChoiceBytes);
         if (skipped)
             game_log("reaction consumed native hurt %p choice %d/%d", anims, a, b);
     }
-    if (g_weapon_enabled && anims) {
+    if (guns_running() && anims) {
         melee_play(anims, &lower, &upper, melee);
         startedRoll = gun_idle(anims, &lower, &upper, copies);
     }
@@ -2679,7 +2740,7 @@ static void __fastcall die_detour(void* character, void* edx) {
             old->character = NULL;
         game_log("scripted Michelle pose %p left to the game", character);
     } else if (!marked_dead(character)) {
-        if (g_weapon_enabled && character != g_player) guns_death(character);
+        if (guns_running() && character != g_player) guns_death(character);
         if (g_settle && still_dead(character)) {
             game_log("rag %p would die again, still the same corpse", character);
             g_settle(character, NULL, 1);
@@ -2744,7 +2805,7 @@ static void __fastcall explosion_detour(void* projectile, void* edx, void* messa
             kind = BLAST_FIRE;
         else if (flag[1])
             kind = BLAST_EXPLOSION;
-        if (kind == BLAST_MELEE && g_weapon_enabled) {
+        if (kind == BLAST_MELEE && guns_running()) {
             // The game can change the projectile's owner on first contact.
             struct GunOwner* swing = melee_source(projectile, 1);
             if (swing && !melee_reaches(swing)) {
@@ -2810,7 +2871,7 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
     read_text((const char*)rd_ptr(bone, 4), name, sizeof name);
     note_man(character);
     note_man(shooter);
-    if (g_near_enabled && damage > 0)
+    if (damage > 0 && near_misses_active())
         ragdoll_near_hit(character);
     if (health_of(character, &hp)) {
         if (g_weapon_enabled && hp > 0 && damage > 0 && (type == 0 || type == 1) && gun_hit(character, shooter, name)) {
@@ -3048,7 +3109,7 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
     int known, by_player, result, aimed, nearShot, hasOwner;
     struct GunRay outer = g_gun_ray;
     stats_enter(STAT_HOOKS);
-    if (g_weapon_enabled && gun_in_flight(projectile)) {
+    if (guns_running() && gun_in_flight(projectile)) {
         stats_leave();
         return 0;
     }
@@ -3062,10 +3123,10 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
        number so as not to hit him again. */
     hasOwner = known && rd((const unsigned char*)projectile + kShotOwnerOff, &owner, 4);
     by_player = hasOwner && g_player && rd((const unsigned char*)g_player + kIdOff, &player, 4) && owner == player;
-    nearShot = g_near_enabled && hasOwner && aimed && near_round(projectile);
+    nearShot = hasOwner && aimed && near_misses_active() && near_round(projectile);
     policy_flight_begin(projectile, known ? from : NULL, by_player, by_player ? 0 : shooter_weapon(projectile),
         aimed ? way : NULL);
-    g_swing = g_weapon_enabled ? melee_source(projectile, 0) : NULL;
+    g_swing = guns_running() ? melee_source(projectile, 0) : NULL;
     if (g_weapon_enabled) gun_ray_begin(projectile, time, known && aimed && !g_swing, from, way);
     stats_leave();
     result = g_flight(projectile, edx, time);
@@ -3108,11 +3169,70 @@ static int install_hook(void* target, void* detour, void** original) {
     return target && MH_CreateHook(target, detour, original) == MH_OK && MH_EnableHook(target) == MH_OK;
 }
 
+static int wants_knock(void) {
+    return config_knockdown() || config_any_blast(0) || config_any_blast(1) || config_enemy_reactions();
+}
+
+/* The native Options callbacks run on the game thread while simulation
+   is paused. Never reinstall hooks, recreate the world or reset a level. */
+static void game_menu_changed(int id) {
+    switch (id) {
+    case MENU_LOG:
+        stats_reset();
+        if (!config_log() && g_log != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_log);
+            g_log = INVALID_HANDLE_VALUE;
+        }
+        break;
+    case MENU_WORKERS:
+    case MENU_GRAVITY:
+        ragdoll_apply_settings();
+        break;
+    case MENU_FPS:
+        g_jump_enabled = g_ready.jump && config_high_fps_fix();
+        break;
+    case MENU_PRONE:
+        g_prone_enabled = g_ready.prone && config_prone_fire();
+        if (!g_prone_enabled && g_prone.phase != ProneExit && g_prone.phase != ProneRise)
+            prone_reset();
+        break;
+    case MENU_DODGE:
+        g_dive_enabled = g_ready.dive && (config_shoot_dodge() || dive_active());
+        break;
+    case MENU_ENEMIES:
+    case MENU_BOSS_BLAST:
+    case MENU_KNOCK_MASTER:
+    case MENU_KNOCK:
+    case MENU_GRENADE_HIT:
+    case MENU_BLAST_ENEMIES:
+    case MENU_BLAST_PLAYER:
+    case MENU_OBJECT_ENEMIES:
+    case MENU_OBJECT_PLAYER: {
+        int wanted = g_ready.knock && wants_knock();
+        knock_apply_settings();
+        g_finishing_knock = g_knock_enabled && !wanted && (g_fall_cam.actor || ragdoll_has_falls());
+        g_knock_enabled = wanted || g_finishing_knock;
+        if (!g_knock_enabled) knock_reset();
+        break;
+    }
+    }
+    if (id == MENU_ENEMIES || id == MENU_NEAR_ID) {
+        near_misses_active();
+        if (!config_enemy_reactions()) ragdoll_near_reset();
+    }
+    if (id == MENU_ENEMIES || id == MENU_WEAPONS || id == MENU_HOLD || id == MENU_BOSS_DISARM) {
+        int enabled = g_ready.weapons && config_weapon_physics();
+        guns_settings_changed(enabled);
+        g_weapon_enabled = enabled;
+    }
+}
+
+#include "menu_game.inl"
+
 static void install_hooks(void) {
     HMODULE e2;
     int die, camera, add, explosion, bullet, flight, bone, view, settled, played;
-    int tick = 0, knock = config_knockdown() || config_any_blast(0) || config_any_blast(1) ||
-        config_enemy_reactions();
+    int tick = 0;
     if (g_hooks)
         return;
     g_base = (unsigned char*)GetModuleHandleW(NULL);
@@ -3122,6 +3242,7 @@ static void install_hooks(void) {
     if (!g_base || !e2 || MH_Initialize() != MH_OK)
         return;
     g_hooks = 1;
+    game_log("menu: native controls %s", menu_install() ? "ready" : "unavailable");
     g_invalidate = (ThisFn)GetProcAddress(e2, "?invalidateMatrices@P_BaseObject@@IAEXXZ");
     g_calc_world = (ThisFn)GetProcAddress(e2, "?calculateObjectToWorldMatrix@P_BaseObject@@IAEXXZ");
     g_mesh_count = (MeshCountFn)GetProcAddress(e2, "?getTriangleMeshCount@P_VirtualObject@@QBEHXZ");
@@ -3139,7 +3260,7 @@ static void install_hooks(void) {
     explosion = install_hook(find_sig(kExplosionRva, kExplosionSig, sizeof kExplosionSig),
         (void*)explosion_detour, (void**)&g_explode);
     bullet = install_hook(find_sig(kBulletRva, kBulletSig, sizeof kBulletSig), (void*)bullet_detour, (void**)&g_bullet);
-    if (config_any_blast(1) && die) {
+    if (die) {
         g_damage = (DamageFn)find_sig(kDamageRva, kDamageSig, sizeof kDamageSig);
         g_max_health = (MaxHealthFn)find_sig(kMaxHealthRva, kMaxHealthSig, sizeof kMaxHealthSig);
         game_log("knock player fall damage %d", g_damage && g_max_health);
@@ -3156,66 +3277,47 @@ static void install_hooks(void) {
         die, camera, explosion, bullet, flight, bone, g_set_place && g_refresh);
     played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
     game_log("hooks settle %d play %d", settled, played);
-    if (config_jump_height(0) != 1.0f || config_jump_height(1) != 1.0f) {
-        int height = camera && die && played && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
-            install_hook(find_sig(kJumpRva, kJumpSig, sizeof kJumpSig), (void*)jump_detour, (void**)&g_jump_start);
-        if (!height)
-            g_jump_start = NULL;
-        game_log("jump height %s normal %.3f shoot dodge %.3f", height ? "on" : "off (missing hooks)",
-            config_jump_height(0), config_jump_height(1));
-    }
-    if (camera && die && (knock || config_high_fps_fix() || config_weapon_physics() || config_prone_fire()))
+    /* Install capabilities once. Saving a setting later only changes the
+       admission of new events, never the addresses of active callbacks. */
+    if (camera && die)
         tick = install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
             (void*)character_tick_detour, (void**)&g_character_tick);
-    if (config_prone_fire()) {
-        g_prone_enabled = tick && view && prone_install();
-        game_log("prone fire %s", g_prone_enabled ? "on" : "off (missing game functions)");
-    }
-    int poolReady = (config_weapon_physics() || config_near_miss_reactions()) && install_pool_clear();
-    if (config_weapon_physics()) {
-        g_weapon_enabled = poolReady && tick && bullet && flight && view && add && g_set_place && g_refresh &&
-            g_mesh && g_mesh_count && g_create_projectile && guns_install();
-        game_log("weapon physics %s", g_weapon_enabled ? "on" : "off (missing game functions)");
-    }
-    if (config_enemy_reactions() && tick && bullet && g_create_projectile && !g_gun_init && !g_gun_create)
+    int jumpCall = camera && die && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig);
+    if (!jumpCall || !played ||
+        !install_hook(find_sig(kJumpRva, kJumpSig, sizeof kJumpSig), (void*)jump_detour, (void**)&g_jump_start))
+        g_jump_start = NULL;
+    g_ready.jump = tick && jumpCall && find_sig(kJumpTimerRva, kJumpTimerSig, sizeof kJumpTimerSig) &&
+        find_sig(kGravityCallRva, kGravityCallSig, sizeof kGravityCallSig) &&
+        install_hook(find_sig(kGravityStepRva, kGravityStepSig, sizeof kGravityStepSig),
+                     (void*)gravity_step_detour, (void**)&g_gravity_step);
+    g_jump_enabled = g_ready.jump && config_high_fps_fix();
+    g_ready.prone = tick && view && prone_install();
+    g_prone_enabled = g_ready.prone && config_prone_fire();
+
+    int poolReady = install_pool_clear();
+    int removeReady = install_hook((void*)GetProcAddress(e2, "?remove@P_BaseObject@@UAEXXZ"),
+        (void*)remove_detour, (void**)&g_remove);
+    g_ready.weapons = poolReady && tick && bullet && flight && view && add && g_set_place && g_refresh &&
+        g_mesh && g_mesh_count && g_create_projectile && guns_install();
+    g_weapon_enabled = g_ready.weapons && config_weapon_physics();
+    if (tick && bullet && g_create_projectile && !g_gun_init && !g_gun_create)
         guns_install_fire();
-    if (config_enemy_reactions())
-        game_log("enemy reaction fire %s", g_gun_fire_ready ? "on" : "pause only");
-    if (config_high_fps_fix()) {
-        g_jump_enabled = tick && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig) &&
-            find_sig(kJumpTimerRva, kJumpTimerSig, sizeof kJumpTimerSig) &&
-            find_sig(kGravityCallRva, kGravityCallSig, sizeof kGravityCallSig) &&
-            install_hook(find_sig(kGravityStepRva, kGravityStepSig, sizeof kGravityStepSig),
-                (void*)gravity_step_detour, (void**)&g_gravity_step);
-        game_log("high fps jump %s", g_jump_enabled ? "on" : "off (missing hooks)");
-    }
-    if (knock) {
-        g_accessories_tick = (AccessoriesTickFn)find_sig(kAccessoriesTickRva, kAccessoriesTickSig, sizeof kAccessoriesTickSig);
-        g_knock_enabled = tick && played && view && add && bone && g_mesh && g_mesh_count &&
-            find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig);
-        game_log("knockdown %s", g_knock_enabled ? "on" : "off (missing hooks)");
-        game_log("enemy reactions %s", game_reactions_ready() && bullet ? "on" : "off");
-        game_log("knock skin items %s", g_knock_enabled && g_accessories_tick ? "on" : "off");
-        game_log("grenade impact %s", g_knock_enabled && bullet && flight && config_grenade_impact() ? "on" : "off");
-        game_log("grenade blast enemies %d player %d", g_knock_enabled && bullet && flight && explosion &&
-            config_grenade_blast(0), g_knock_enabled && bullet && flight && explosion && config_grenade_blast(1));
-        game_log("object blast enemies %d player %d", g_knock_enabled && bullet && config_object_blast(0),
-            g_knock_enabled && bullet && config_object_blast(1));
-    }
-    int removeReady = (config_shoot_dodge() || config_near_miss_reactions()) &&
-        install_hook((void*)GetProcAddress(e2, "?remove@P_BaseObject@@UAEXXZ"), (void*)remove_detour, (void**)&g_remove);
-    g_near_enabled = config_near_miss_reactions() && game_reactions_ready() && removeReady && poolReady && flight && bullet;
-    game_log("near misses %d fatal reactions %d weapon grip %d", g_near_enabled,
-        game_reactions_ready() && config_fatal_reactions(), g_weapon_enabled && game_reactions_ready() && config_hold_weapon_on_death());
-    if (config_shoot_dodge()) {
-        g_dive_enabled = played && view && camera && add && die && bone && g_set_place && g_refresh && g_mesh && g_mesh_count
-            && removeReady;
-        game_log("shoot dodge collisions %s | play %d view %d camera %d add %d die %d place %d refresh %d"
-            " mesh %d count %d remove %d bone %d", g_dive_enabled ? "on" : "off (missing hooks)",
-            played, view, camera, add, die, !!g_set_place, !!g_refresh, !!g_mesh, !!g_mesh_count, !!g_remove, bone);
-        game_log("shoot dodge active ragdoll %s", g_dive_enabled && config_active_ragdoll() ? "on" : "off");
-    } else
-        game_log("shoot dodge collisions off (INI)");
+
+    g_accessories_tick = (AccessoriesTickFn)find_sig(kAccessoriesTickRva, kAccessoriesTickSig, sizeof kAccessoriesTickSig);
+    g_ready.knock = tick && played && view && add && bone && g_mesh && g_mesh_count &&
+        find_sig(kWeaponCheckRva, kWeaponCheckSig, sizeof kWeaponCheckSig);
+    g_knock_enabled = g_ready.knock && wants_knock();
+    g_near_enabled = g_ready.knock && g_set_place && g_refresh && removeReady && poolReady && flight && bullet;
+    g_near_active = g_near_enabled && config_near_miss_reactions();
+    g_ready.dive = played && view && camera && add && die && bone && g_set_place && g_refresh && g_mesh &&
+        g_mesh_count && removeReady;
+    g_dive_enabled = g_ready.dive && config_shoot_dodge();
+    game_log("menu: ready jump %d height %d prone %d weapons %d fire %d knock %d near %d dive %d",
+        g_ready.jump, !!g_jump_start, g_ready.prone, g_ready.weapons, g_gun_fire_ready, g_ready.knock,
+        g_near_enabled, g_ready.dive);
+    game_log("menu: active jump %d prone %d weapons %d knock %d reactions %d near %d dive %d",
+        g_jump_enabled, g_prone_enabled, g_weapon_enabled, g_knock_enabled, game_reactions_ready(),
+        g_near_active, g_dive_enabled);
 }
 
 /* When the game starts, rlmfc.dll asks the processor what it can do and keeps

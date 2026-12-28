@@ -18,6 +18,7 @@ void stats_enter(int part);
 void stats_leave(void);
 /* A frame has been shown. */
 void stats_frame(void);
+void stats_reset(void);
 
 #ifdef __cplusplus
 }

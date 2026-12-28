@@ -34,7 +34,7 @@ struct Reaction {
     ReactionFoot foot[2];
     MuscleInjury injury;
     float legLoad[2] = {};
-    bool active = false, boss = false;
+    bool active = false, bossFlinch = false, bulletFall = false;
     int contacts = 0, moving = -1, steps = 0, alternates = 0;
     int firing = 0, lastPart = -1;
     float stride = 0, period = 0, unsupported = 0;

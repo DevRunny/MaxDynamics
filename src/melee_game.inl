@@ -64,7 +64,8 @@ static struct GunOwner* melee_source(void* shot, int swing) {
         o = gun_lookup(s->number);
         return o && o->actor == s->actor && o->id == s->id ? o : &expired;
     }
-    if (g_gun_frame > g_meleeUntil || !shot || !rd((unsigned char*)shot + kShotOwnerOff, &number, 4) ||
+    if (!g_weapon_enabled || g_gun_frame > g_meleeUntil || !shot ||
+        !rd((unsigned char*)shot + kShotOwnerOff, &number, 4) ||
         !(o = gun_lookup(number)) || (o->id != kPipe && o->id != kBat) || o->actor == g_player)
         return NULL;
     if (!swing) {
@@ -190,7 +191,8 @@ static void melee_play(void* anims, void** action, void** legs, unsigned char* c
     void** layers[2] = {action, legs};
     struct GunOwner* o = NULL;
     int visual = 0, events = 0, allowed, pose[2] = {-1, -1};
-    if (g_gun_frame > g_meleeUntil || !anims || anims == rd_ptr(g_player, kAnimsOff))
+    if ((!g_weapon_enabled && !g_gun_finishing) || g_gun_frame > g_meleeUntil ||
+        !anims || anims == rd_ptr(g_player, kAnimsOff))
         return;
     for (int i = 0; i < 2; ++i) {
         const unsigned char* layer = *layers[i];
@@ -215,7 +217,9 @@ static void melee_play(void* anims, void** action, void** legs, unsigned char* c
             break;
         }
     }
-    if (!o)
+    // A native melee stance on the upper layer can interrupt a roll
+    // before gun_idle has restored both tracks.
+    if (!o || (!g_weapon_enabled && !o->pursuit))
         return;
 
     if (g_gun_frame - o->meleeFrame > 1)

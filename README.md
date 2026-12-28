@@ -19,17 +19,36 @@ Other mods that use `d3d8.dll` are incompatible. To update MaxDynamics,
 replace only its `d3d8.dll`. To uninstall it, delete that file and restore
 your graphics wrapper's original filename.
 
-## Enable combat features
+## In-game settings
 
-The first launch creates `MaxDynamics.ini` next to `maxpayne.exe`.
-These options are off by default. Edit the file and restart the game.
+Pause the game and open **Options > MaxDynamics**. All 44 settings are
+part of the game's own menu. Changes take effect without a restart and
+save automatically to `MaxDynamics.ini`.
 
-| Section | Setting | Effect |
+You can also edit `MaxDynamics.ini` next to `maxpayne.exe` while the game
+is closed. The mod creates it on first launch.
+
+To try the combat features, start with **Enemies > Hit reactions** and
+**Enemies > Weapon physics**. Both are off by default.
+
+| Page | Setting | Effect |
 | --- | --- | --- |
-| `[EnemyReactions]` | `Enabled=1` | Enemies can brace against walls, catch a fall, cover wounds and return fire. Opening a door can push them back. |
-| `[WeaponPhysics]` | `Enabled=1` | Max can shoot a gun out of an enemy’s hand and catch it in midair. Disarmed enemies within 3 m charge with a pipe or bat. Farther away, they look for a gun first. |
-| `[ShootDodge]` | `ProneFire=1` | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
-| `[Knockdown]` | `Enabled=1` | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |
+| Enemies | Hit reactions | Enemies can brace against walls, catch a fall, cover wounds and return fire. Opening a door can push them back. |
+| Enemies | Weapon physics | Max can shoot a gun out of an enemy’s hand and catch it in midair. Disarmed enemies within 3 m charge with a pipe or bat. Farther away, they look for a gun first. |
+| Bosses | Bullet knockdown | Bullets can knock bosses down. Requires Hit reactions. |
+| Bosses | Blast knockdown | On by default when Blasts vs foes or Props vs foes is enabled. Turn it off to keep explosions from knocking bosses down. |
+| Bosses | Disarm | Max can shoot weapons out of bosses’ hands. Requires Weapon physics. |
+| Shoot dodge | Wall impacts | Max braces against walls and furniture during a shoot dodge. Turn on Active ragdoll here to simulate the impact through his joints. |
+| Shoot dodge | Prone fire | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
+| Knockdowns | Body contact | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |
+
+**Wall impacts** and **Body contact** work together. Max can knock an enemy
+down and rebound off a wall in the same dive. Turning off **Knockdowns**
+disables all six switches on that page. Dependent switches show **Off** and
+stay locked until you turn the required options back on. Their settings return automatically.
+
+Open **Impulse** to toggle hit force or adjust **All weapons**. The weapon
+list continues under **More weapons**. Turning **Impulse** off keeps the multipliers.
 
 With enemy reactions on, enemies duck when bullets pass close by.
 After a fatal hit they can finish a step or brace against a wall.
@@ -49,7 +68,7 @@ enemy still holds it.
   a sound or lose a round.
 
 To [report a problem](https://github.com/DevRunny/MaxDynamics/issues),
-set `Enabled=1` under `[Log]`, restart the game and reproduce the problem.
+turn on **General > Logging** and reproduce the problem.
 Attach `MaxDynamics.log` to the issue.
 
 ## Build

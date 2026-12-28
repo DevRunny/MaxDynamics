@@ -576,25 +576,39 @@ float chance() {
     return float(g_dice & 0xFFFF) / 32767.5f - 1.0f;
 }
 
-// The pool belongs to the same process-lifetime world as g_jobs.
-// Initialize outside DllMain. Update waits for all work before touching
-// the renderer, character controllers or level geometry again.
-void init_workers() {
+int worker_target() {
     DWORD_PTR cores, system;
     int workers = config_workers();
     if (!workers || !GetProcessAffinityMask(GetCurrentProcess(), &cores, &system))
-        return;
+        return 0;
     int available = 0;
     for (; cores; cores &= cores - 1)
         ++available;
-    workers = min(workers < 0 ? 2 : workers, available - 2);
-    if (workers < 1)
+    return max(0, min(workers < 0 ? 2 : workers, available - 2));
+}
+
+int worker_count() {
+    return g_pool ? g_pool->GetMaxConcurrency() - 1 : 0;
+}
+
+// Update waits for its jobs. Resize only between updates, outside DllMain.
+// The single-threaded job system and the physics world stay in place.
+void set_workers() {
+    int workers = worker_target();
+    if (workers == worker_count())
         return;
     try {
-        g_pool = new JobSystemThreadPool();
-        unsigned control = _mm_getcsr();
-        g_pool->SetThreadInitFunction([control](int) { _mm_setcsr(control); });
-        g_pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
+        if (!workers) {
+            delete g_pool;
+            g_pool = nullptr;
+        } else if (g_pool) {
+            g_pool->SetNumThreads(workers);
+        } else {
+            g_pool = new JobSystemThreadPool();
+            unsigned control = _mm_getcsr();
+            g_pool->SetThreadInitFunction([control](int) { _mm_setcsr(control); });
+            g_pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, workers);
+        }
         game_log("physics worker threads %d", workers);
     } catch (...) {
         delete g_pool;
@@ -619,7 +633,7 @@ void ensure_world() {
     settings.mNumVelocitySteps = 20;
     settings.mNumPositionSteps = 8;
     g_world->SetPhysicsSettings(settings);
-    init_workers();
+    ragdoll_apply_settings();
 }
 
 Mat44 load(const float m[12]) {
@@ -3307,7 +3321,9 @@ void stop() {
 
 bool start(const Pose& pose, int struck, Vec3Arg point, Vec3Arg normal, float speed, float drag) {
     stop();
-    if (!config_active_ragdoll() || !(speed > 0) || struck >= RAGDOLL_PARTS)
+    // dive_animation chose the mode at takeoff. Pausing before contact
+    // must not change how an already airborne dive hits the wall.
+    if (!(speed > 0) || struck >= RAGDOLL_PARTS)
         return false;
     ensure_world();
     if (!system) {
@@ -3529,6 +3545,13 @@ extern "C" int ragdoll_has(void* character) {
 extern "C" int ragdoll_downed(void* character) {
     int slot = find(character);
     return slot >= 0 && g_doll[slot].down && !g_doll[slot].reaction.active && valid_owner(g_doll[slot]);
+}
+
+extern "C" int ragdoll_has_falls(void) {
+    for (const Doll& d : g_doll)
+        if (d.live && (d.down || d.reaction.active))
+            return 1;
+    return 0;
 }
 
 extern "C" int ragdoll_camera_target(void* player, float target[3]) {
@@ -3856,6 +3879,8 @@ extern "C" int ragdoll_knock(void* character, const float direction[3], float sp
 extern "C" int ragdoll_blast_knock(void* character, const float center[3], float strength) {
     bool player = character == game_player();
     if (!config_any_blast(player) || !character || game_is_dead(character) || !(strength > 0))
+        return 0;
+    if (!player && !config_boss_blast() && game_boss(character))
         return 0;
     int slot = find(character);
     bool repeat = slot >= 0;
@@ -4289,10 +4314,17 @@ void hold_inside(Doll& d) {
 #include "near_pose.inl"
 #include "near_miss.inl"
 
+extern "C" void ragdoll_apply_settings(void) {
+    if (!g_world)
+        return;
+    set_workers();
+    g_world->SetGravity(Vec3(0, -kGravity * config_gravity(), 0));
+}
+
 extern "C" void ragdoll_advance(float seconds) {
     if (seconds > 0 && config_near_miss_reactions())
         age_misses(seconds);
-    if (seconds > 0 && config_enemy_reactions())
+    if (seconds > 0 && (config_enemy_reactions() || g_recentCount || g_balancing))
         age_observations(seconds);
     for (Man& man : g_man)
         man.impact.speed = 0;
@@ -4629,5 +4661,16 @@ extern "C" int ragdoll_state(void* character, struct RagdollState* out) {
     if (slot < 0 || !out)
         return 0;
     measure(g_doll[slot], *out);
+    return 1;
+}
+
+extern "C" int ragdoll_world_state(struct RagdollWorldState* out) {
+    if (!out || !g_world)
+        return 0;
+    out->world = g_world;
+    out->workers = worker_count();
+    out->bodies = g_world->GetNumBodies();
+    out->active = g_world->GetNumActiveBodies(EBodyType::RigidBody);
+    out->gravity_y = g_world->GetGravity().GetY();
     return 1;
 }

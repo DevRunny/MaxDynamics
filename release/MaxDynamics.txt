@@ -2,15 +2,15 @@ MaxDynamics {version}
 Advanced Physics & Combat Overhaul for Max Payne (2001)
 Requires the Steam version of Max Payne 1.05.
 
-Enable EnemyReactions to let wounded enemies stagger, cover a wound
+Turn on Enemies > Hit reactions to let wounded enemies stagger, cover a wound
 and return fire. An enemy who loses his balance can fall and get back up.
 He can brace against a wall or counter, take a shorter step near a ledge
 and put out an arm to break his fall. Injured limbs recover gradually.
 
-Doors can push bodies on the ground. With EnemyReactions enabled,
+Doors can push bodies on the ground. With Hit reactions enabled,
 opening a door can also push a living enemy.
 
-Enable ProneFire to keep shooting from the ground after a shoot dodge.
+Turn on Shoot dodge > Prone fire to keep shooting after a shoot dodge.
 Hold fire as Max lands and aim in any direction.
 
 With weapon physics enabled, Max can shoot a gun out of an enemy's hand,
@@ -52,9 +52,38 @@ MaxDynamics.ini and any graphics wrapper backups in place.
 
 SETTINGS
 
-If MaxDynamics.ini is missing, the mod creates it next to maxpayne.exe
-with the defaults on launch. Edit it in Notepad and restart the game to
-apply changes. Rename the file to get a fresh copy on the next launch.
+Pause the game and open Options > MaxDynamics. All 44 settings are part
+of the game's own menu. Changes take effect without a restart and save
+automatically to MaxDynamics.ini. The menu is in English.
+
+Under Enemies, turn on Hit reactions for Near misses and Fatal hits.
+Death grip requires both Hit reactions and Weapon physics.
+
+Under Shoot dodge, turn on Wall impacts to rebound off walls and furniture.
+Active ragdoll requires Wall impacts and simulates Max's joints on impact.
+These changes apply to the next dive. Dive height and Prone fire work
+independently.
+
+Under Knockdowns, turn on Body contact to knock enemies down. With Wall
+impacts on, Max can also rebound off a wall in the same dive. Grenade hit
+requires Body contact. Blasts and exploding objects have separate switches
+for Max and enemies.
+
+When a required option is off, dependent switches show Off and stay
+locked. Turn it back on to restore their saved values.
+
+Bodies controls weight, gravity and death animation timing. General
+includes regular jump height, the high FPS fix, workers and logging.
+
+Impulse has an on/off switch, All weapons and individual settings for
+melee weapons, pistols and shotguns. Open More weapons for SMGs, rifles
+and explosives. Setting Enabled=0 under [Impulse] has the same effect
+as All=0 and keeps all multipliers. With hit force off, explosions still
+deal damage but cannot knock characters down.
+
+Manual edits take effect on the next launch. If MaxDynamics.ini is missing,
+the mod creates it next to maxpayne.exe with the default settings.
+Rename the file to get a fresh copy.
 
 Physics settings default to the following values.
 
@@ -74,8 +103,8 @@ any frame rate with either value. JumpHeight controls ordinary jumps.
 ShootDodgeHeight controls shoot dodges in all directions. Both accept 0.25
 to 2.0. Use 1.0 for original height or 2.0 for double height.
 
-Enemy reactions are experimental and off by default. To enable them,
-edit or add this section in MaxDynamics.ini and restart the game.
+Enemy reactions are experimental and off by default. Turn on Enemies >
+Hit reactions or use these values in MaxDynamics.ini.
 
 [EnemyReactions]
 Enabled=1
@@ -104,15 +133,32 @@ He tries to cover the worst wound to his torso or pelvis. He can still
 fire a pistol with the other hand. If his knees give way, he can keep
 firing while he can still aim. A long gun needs both hands.
 
-Bosses flinch briefly when shot. Bullets cannot knock them down or
-interrupt their recovery after a blast.
+Bosses flinch briefly when shot. Turn on Bosses > Bullet knockdown
+to let bullets knock them down. This requires Hit reactions.
+
+Blast knockdown is on by default. It applies Blasts vs foes and Props
+vs foes to bosses. Turn it off to keep explosions from knocking bosses
+down. Damage and direct grenade hits before detonation stay the same.
+
+Turn on Disarm to shoot weapons out of bosses' hands. This requires
+Weapon physics. Arm hits also require Hit reactions. Bullet knockdown
+and Disarm are off by default.
+
+[Bosses]
+BulletKnockdowns=0
+BlastKnockdowns=1
+Disarm=0
+
+A disarmed boss uses his other pistol or a spare gun if he has one.
+Otherwise he tries to pick up a gun even at close range. If he cannot
+find one, he draws a pipe or bat.
 
 The mod estimates wound positions from the bullet path. A hand may not
 reach a high back wound. With paired guns, a blocked shot can still
 produce a flash or sound and the game may charge a round for it.
 
-Weapon physics is experimental and off by default. To enable it, edit
-or add the following section in MaxDynamics.ini and restart the game.
+Weapon physics is experimental and off by default. Turn on Enemies >
+Weapon physics or use these values in MaxDynamics.ini.
 
 [WeaponPhysics]
 Enabled=1
@@ -126,8 +172,7 @@ Set HoldWeaponOnDeath=0 for an immediate drop.
 Set Enabled=0 in this section to restore the game's weapon handling.
 
 Shoot an enemy's gun to knock it loose. Only the Beretta (single or
-dual), Desert Eagle and sniper rifle can disarm enemies. Bosses cannot
-be disarmed.
+dual), Desert Eagle and sniper rifle can disarm enemies.
 
 With EnemyReactions also enabled, shots to the arm can disarm enemies.
 One hit to the hand holding the gun is enough. The damage threshold is
@@ -164,11 +209,12 @@ Each gun keeps the rounds left in its magazine. Max takes what fits.
 With full ammunition he can still pick up a missing gun or a second
 pistol. Listen for the pickup sound and check the HUD.
 
-All settings in [ShootDodge] and [Knockdown] default to 0. The
-examples below show how to enable them. Existing INI values take priority.
+The [ShootDodge] switches and the six individual [Knockdown] switches
+default to 0. The Knockdowns switch (MasterEnabled) defaults to 1.
+Set MasterEnabled=0 to disable the whole page and keep its settings.
 
-Edit or add these settings to try firing from the ground and experimental
-shoot dodge collisions. You can use either feature on its own.
+Under Shoot dodge, turn on Prone fire to shoot from the ground or Wall
+impacts for experimental collisions. This example enables both features.
 
 [ShootDodge]
 Enabled=1
@@ -194,9 +240,11 @@ ActiveRagdoll=1 lets Jolt transfer the impact through Max's joints while
 he keeps his grip on the weapon. It requires Enabled=1 in [ShootDodge].
 Set ActiveRagdoll=0 or omit it to keep the original brace and rebound.
 
-To knock enemies over with a roll, jump or shoot dodge, add this section.
+Turn on Knockdowns > Body contact to knock enemies over with a roll,
+jump or shoot dodge. This example also enables Grenade hit.
 
 [Knockdown]
+MasterEnabled=1
 Enabled=1
 GrenadeImpact=1
 
@@ -217,8 +265,8 @@ hand grenade before it explodes. It requires Enabled=1 in [Knockdown].
 The game handles damage and detonation. Survivors get back up. Set
 GrenadeImpact=0 or omit it to keep only the movement knockdowns.
 
-Under [Knockdown], choose which blasts knock down survivors. Each
-option defaults to 0 and works even when Enabled=0.
+With MasterEnabled=1 under [Knockdown], choose which blasts knock down
+survivors. Each option defaults to 0 and works even when Enabled=0.
 
 ; Hand grenades and M79 rounds
 GrenadeBlastEnemies=1
@@ -250,8 +298,8 @@ If MaxDynamics.ini does not appear after starting the game, check that
 the mod's d3d8.dll is next to maxpayne.exe and that the game can write
 to that folder.
 
-Set Enabled=1 under [Log] in MaxDynamics.ini, restart the game and
-reproduce the problem. Attach MaxDynamics.log to your report with a
-description of what happened.
+Turn on General > Logging and reproduce the problem. For startup issues,
+set Enabled=1 under [Log] in MaxDynamics.ini before launching the game.
+Attach MaxDynamics.log to your report and describe what happened.
 
 The licence texts are in MaxDynamics-licenses.txt.

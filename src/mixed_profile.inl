@@ -1,7 +1,8 @@
 // Run in a fresh process, just like blast-profile. The same paths, actor
 // positions, event times and draw counts are used with any combination of
 // the three switches. Timings include hit setup and the drop frame.
-static void mixed_profile(const wchar_t* path, int mask) {
+template<class BeforeStep>
+static void mixed_profile(const wchar_t* path, int mask, BeforeStep before_step) {
     char text[256];
     sprintf_s(text, "[EnemyReactions]\r\nEnabled=1\r\nNearMissReactions=%d\r\nFatalReactions=%d\r\n"
         "[WeaponPhysics]\r\nEnabled=1\r\nHoldWeaponOnDeath=%d\r\n", mask & 1, !!(mask & 2), !!(mask & 4));
@@ -57,6 +58,7 @@ static void mixed_profile(const wchar_t* path, int mask) {
                 policy_after_explosion(BLAST_EXPLOSION, weapon, center, radius);
             }
         }
+        before_step(f);
         ragdoll_advance(1.f / g_fps);
         for (int i = 0; i < actors; ++i) {
             Actor& a = g_actor[i];
@@ -86,4 +88,8 @@ static void mixed_profile(const wchar_t* path, int mask) {
     passMs.print("passes");
     framesMs.print("combined");
     ragdoll_drop_all();
+}
+
+static void mixed_profile(const wchar_t* path, int mask) {
+    mixed_profile(path, mask, [](int) {});
 }

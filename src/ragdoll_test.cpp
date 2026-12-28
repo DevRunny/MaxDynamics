@@ -4396,6 +4396,8 @@ static void check_weapons(const wchar_t* path) {
 #include "near_miss_test.inl"
 #include "grip_test.inl"
 #include "mixed_profile.inl"
+#include "live_settings_test.inl"
+#include "dive_knock_test.inl"
 
 int main(int argc, char** argv) {
     if (argc > 1 && atof(argv[1]) >= 20.0)
@@ -4407,6 +4409,12 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "live-settings")) {
+        live_settings(base);
+        dive_knock_settings(base);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "mixed-profile")) {
         mixed_profile(base, argc > 3 ? atoi(argv[3]) & 7 : 7);
         DeleteFileW(base);

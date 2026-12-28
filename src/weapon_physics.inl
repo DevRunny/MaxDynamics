@@ -183,6 +183,12 @@ extern "C" void weapon_release(int slot) {
         letGo(guns[slot], "pickup");
 }
 
+extern "C" void weapon_release_grips() {
+    if (heldGuns)
+        for (auto& gun : guns)
+            letGo(gun, "disabled");
+}
+
 extern "C" void weapon_forget_owner(void* owner) {
     if (!movingGuns)
         return;
@@ -319,8 +325,8 @@ extern "C" void weapon_reset() {
         weapon_remove(i);
 }
 
-extern "C" int weapon_spawn(int slot, int id, const float pose[12], const float velocity[3], void* fallen_owner) {
-    if (!config_weapon_physics() || unsigned(slot) >= WEAPON_SLOTS || id < 1 || id > 15)
+static int spawn_item(int slot, int id, const float pose[12], const float velocity[3], void* fallen_owner) {
+    if (unsigned(slot) >= WEAPON_SLOTS || id < 1 || id > 15)
         return 0;
     ensure_world();
     g_world->SetGravity(Vec3(0, -kGravity * config_gravity(), 0));
@@ -372,6 +378,14 @@ extern "C" int weapon_spawn(int slot, int id, const float pose[12], const float 
     ++movingGuns;
     gun.path[0] = at;
     return 1;
+}
+
+extern "C" int weapon_spawn(int slot, int id, const float pose[12], const float velocity[3], void* fallen_owner) {
+    return config_weapon_physics() && spawn_item(slot, id, pose, velocity, fallen_owner);
+}
+
+extern "C" int weapon_return_carried(int slot, int id, const float pose[12], const float velocity[3]) {
+    return spawn_item(slot, id, pose, velocity, nullptr);
 }
 
 extern "C" void weapon_collect_level() {

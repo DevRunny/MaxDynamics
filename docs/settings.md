@@ -2,11 +2,37 @@
 
 [Русский](settings.ru.md)
 
-Edit `MaxDynamics.ini` next to `maxpayne.exe` and restart the game.
+Pause the game and open **Options > MaxDynamics**. All 44 settings are
+built into the game's menu. Changes take effect without a restart and
+save automatically to `MaxDynamics.ini` next to `maxpayne.exe`.
+
+| Page | Settings |
+| --- | --- |
+| Enemies | Turn on Hit reactions for Near misses and Fatal hits. Death grip requires both Hit reactions and Weapon physics. |
+| Bosses | Bullet knockdown requires Hit reactions. Blast knockdown uses Blasts vs foes and Props vs foes. Disarm requires Weapon physics. |
+| Shoot dodge | Turn on Wall impacts for Active ragdoll. Dive height and Prone fire work independently. |
+| Knockdowns | The Knockdowns switch controls all six options. Grenade hit requires Body contact. Blasts vs foes, Blasts vs Max, Props vs foes and Props vs Max work independently of Body contact. |
+| Bodies | Weight, Gravity, Blast time, Burn time. |
+| Impulse | Impulse, All weapons, Lead pipe, Baseball bat, Beretta, Dual Berettas, Desert Eagle, Sawed-off, Pump shotgun, Jackhammer. |
+| Impulse > More weapons | Ingram, Dual Ingrams, Colt Commando, Sniper rifle, Grenade, M79, Molotov. |
+| General | Jump height, High FPS fix, Workers, Logging. |
+
+When a required option is off, dependent switches show **Off** and stay
+locked. Turn it back on to restore their saved values.
+
+**Wall impacts** makes Max brace against walls and furniture during a shoot
+dodge in slow motion. **Active ragdoll** simulates the impact through his
+joints. **Body contact** lets him knock down enemies in the same dive.
+Changes to wall impacts and active ragdoll apply to the next dive.
+
+## INI settings
+
+The game reads manual edits to `MaxDynamics.ini` on the next launch.
 For switches, `1` means on and `0` means off. Missing settings use their defaults.
 
 | Section | Key | Default | Range | Description |
 | --- | --- | --- | --- | --- |
+| `[Impulse]` | `Enabled` | `1` | 0 or 1 | Set to `0` to turn off hit force and keep all multipliers. |
 | `[Impulse]` | `All` | `2.5` | 0 to 5 | Force multiplier for all weapons. |
 | `[Impulse]` | weapon name | `1.0` | 0 to 5 | Force multiplier for one weapon. |
 | `[Body]` | `Weight` | `1.0` | 0.2 to 5 | Heavier bodies are harder to move. |
@@ -18,9 +44,13 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits and moving doors. |
 | `[EnemyReactions]` | `NearMissReactions` | `1` | 0 or 1 | Enemies duck when a bullet passes close by. Requires `Enabled=1`. |
 | `[EnemyReactions]` | `FatalReactions` | `1` | 0 or 1 | A dying enemy can finish a step or brace against a wall. Requires `Enabled=1`. |
+| `[Bosses]` | `BulletKnockdowns` | `0` | 0 or 1 | Bullets can knock bosses down. Requires `EnemyReactions`. |
+| `[Bosses]` | `BlastKnockdowns` | `1` | 0 or 1 | Applies the enemy blast settings to bosses. Turn it off to prevent blast knockdowns without changing damage. |
+| `[Bosses]` | `Disarm` | `0` | 0 or 1 | Max can shoot weapons out of bosses’ hands. Requires `WeaponPhysics`. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Max rebounds off walls and furniture during a shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Impacts travel through Max’s joints. Requires `Enabled=1`. |
 | `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Max can shoot from the ground after a shoot dodge. |
+| `[Knockdown]` | `MasterEnabled` | `1` | 0 or 1 | Turns all six settings below on or off as a group. Keeps their individual values. |
 | `[Knockdown]` | `Enabled` | `0` | 0 or 1 | Max can knock enemies over with a roll, jump or shoot dodge. |
 | `[Knockdown]` | `GrenadeImpact` | `0` | 0 or 1 | A grenade can knock an enemy down on contact. Requires `Enabled=1`. |
 | `[Knockdown]` | `GrenadeBlastEnemies` | `0` | 0 or 1 | Hand grenades and M79 blasts knock down enemies. |
@@ -62,12 +92,22 @@ accuracy or rate of fire.
 After a fatal hit to the torso or pelvis, the knees gradually give way.
 A fatal headshot or a heavy impact makes the body go limp immediately.
 
-Bosses flinch briefly when shot. Bullets can’t knock them down or
-interrupt their recovery after a blast.
+By default, bosses flinch briefly when shot. Turn on **Bosses > Bullet knockdown**
+to let them lose their balance like other enemies.
+
+**Bosses > Blast knockdown** is on by default. In **Knockdowns**, **Blasts vs foes**
+controls grenades and M79 rounds. **Props vs foes** controls exploding objects.
+Turn off **Blast knockdown** to exclude bosses from both. Damage and direct
+grenade hits before detonation stay the same.
 
 With `[WeaponPhysics]` enabled, shoot an enemy’s gun to knock it loose.
 Only the Beretta (single or dual), Desert Eagle and sniper rifle can
-disarm enemies. Bosses can’t be disarmed.
+disarm enemies. Turn on **Bosses > Disarm** to allow the same shots against
+bosses. Arm hits also require **Hit reactions**.
+
+A boss can keep shooting with a second pistol or a spare gun. Otherwise,
+he tries to pick up a gun even at close range. If he can’t find one,
+he draws a pipe or bat.
 
 A hit on the gun alone deals no damage. Max can catch it in midair.
 Dropped guns keep the rounds left in the magazine.
@@ -121,16 +161,17 @@ ProneFire=1
 
 ## Knockdowns and explosions
 
-With `Enabled=1` in `[Knockdown]`, Max can knock down several enemies in one
+With `MasterEnabled=1` and `Enabled=1` in `[Knockdown]`, Max can knock down several enemies in one
 move. Contact deals no extra damage. If a blast throws Max into enemies,
 he can knock them down even outside the blast radius.
 Enemies who fall off a ledge get up on the lower floor if there’s room to stand.
 
-All four blast switches work independently, even with `Enabled=0`.
+With `MasterEnabled=1`, all four blast switches work even with `Enabled=0`.
 This example lets hand grenades and M79 blasts knock down only enemies.
 
 ```ini
 [Knockdown]
+MasterEnabled=1
 GrenadeBlastEnemies=1
 GrenadeBlastPlayer=0
 ```
@@ -154,11 +195,18 @@ The mod can use extra threads for physics in crowded scenes.
 
 ## Weapon force
 
-The mod multiplies `All` by the weapon’s setting and caps the result at `5`.
+The **Impulse** switch sets `Enabled` in `[Impulse]`. Setting `Enabled=0` has the
+same effect as `All=0` and keeps your multipliers. In both cases, explosions
+still deal damage but cannot knock characters down. To turn off the push
+from grenades or M79 rounds alone, set that weapon's slider to zero.
+
+With **Impulse** on, the mod multiplies **All weapons** (`All`) by the
+weapon’s setting and caps the result at `5`.
 This example doubles the pump shotgun’s push.
 
 ```ini
 [Impulse]
+Enabled=1
 All=2.5
 PumpShotgun=2.0
 ```
@@ -180,6 +228,6 @@ animation short.
 
 ## Logging
 
-Logging is off by default (`Enabled=0`). To report a problem, set `Enabled=1`
-in `[Log]`, restart the game and reproduce the issue. Attach `MaxDynamics.log`
+Turn on **General > Logging** and reproduce the problem. Attach `MaxDynamics.log`
 from the game folder to your [report on GitHub](https://github.com/DevRunny/MaxDynamics/issues).
+For problems during startup, set `Enabled=1` in `[Log]` before launching the game.
