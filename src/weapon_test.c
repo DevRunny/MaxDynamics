@@ -1373,6 +1373,99 @@ static void recovery_transition_test(void) {
     guns_clear();
 }
 
+// Max takes a Desert Eagle while its owner is on the floor. The engine
+// selects the old pain clip when control returns after the fall.
+static void pickup_during_fall(void) {
+    const int rates[] = {25, 30, 60, 144, 259};
+    float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
+    for (int i = 0; i < sizeof rates / sizeof rates[0]; ++i) {
+        int before = consumed, hurt = i == 4 ? 47 : 47 + 70*i + (i & 1);
+        float dt = 1.f / rates[i];
+        unsigned char pose[2][kChoiceBytes] = {0};
+        for (int k = 0; k < 2; ++k)
+            *(int*)(pose[k] + kChoiceNumber) = *(int*)(pose[k] + kChoiceMessageNumber) = hurt;
+        fallback_scene(5);
+        gun_load_clip(arsenal, 0, 9);
+        guns_actor(actor);
+        gun_ray_begin(bullet, NULL, 1, line, way);
+        CHECK(gun_hit(actor, g_player, "Gun") && g_drop[0].ammo == 9);
+        fallback_frames(13, 0);
+        struct GunOwner* o = gun_lookup(123);
+        CHECK(o->goal == 1 && g_drop[0].runner == o);
+        o->motion = i == 2 ? kGunRoll : 2;
+        guns_actor(actor);
+        fallback_play();
+        CHECK(o->playing[0] && o->playing[1]);
+        knocked_down = 1;
+        *(float*)(image + kPlaceOff + 44) = -3.25f;
+        fallback_frames(1, 0);
+        *(float*)(image + kPlaceOff + 44) = -1.5f;
+        fallback_frames(1, 0);
+        *(float*)(image + kPlaceOff + 44) = -.5f;
+        *(void**)(image + kArsenal) = arsenal;
+        ParseMessageFn parse = g_parse_pickup;
+        g_parse_pickup = NULL;
+        fallback_frames(1, 0);
+        g_parse_pickup = parse;
+        *(void**)(image + kArsenal) = NULL;
+        CHECK(o->closeDisarm && !o->goal && !o->motion && !g_gun_count);
+        CHECK(consumed == before + 1 && *(int*)pocket[5] == 31);
+
+        fallback_frames(18, 0); // the old root-motion correction has expired
+        CHECK(o->rootTail <= 0 && !o->reachPhase);
+        guns_actor(actor);
+        knocked_down = 0; // the physical rise ends before the weapon update
+        guns_frame(dt);
+        CHECK(o->reachPhase == kReachRequested);
+        guns_actor(actor);
+        play_detour(image + 100, NULL, pose[0], pose[1], 0, 0);
+        CHECK(o->reachPhase == kReachRequested && !game_weapon_id(actor));
+        CHECK(*(int*)(meleePose[0] + kChoiceNumber) == hurt && meleePose[0][kChoiceStarts]);
+        CHECK(*(int*)(meleePose[1] + kChoiceNumber) == hurt && meleePose[1][kChoiceStarts]);
+        CHECK(!meleePose[0][kChoiceSpeaks] && *(int*)(meleePose[1] + kChoiceMessageNumber) == 12);
+        CHECK(!o->playing[0] && !o->playing[1]);
+        float* z = (float*)(actor + kPlaceOff + 44);
+        float previous = *z;
+        *z += 1.6f;
+        guns_finish_actor(o, actor);
+        CHECK(fabsf(*z - previous) < .001f);
+        // A second Play in the same frame and a pause must not start 46.
+        play_detour(image + 100, NULL, pose[0], pose[1], 0, 0);
+        CHECK(!meleePose[0][kChoiceStarts] && !meleePose[1][kChoiceStarts]);
+        guns_frame(0);
+        CHECK(o->reachPhase == kReachRequested);
+        if (i == 2 || i == 3) {
+            // A second fall or a stagger suspends both animation layers.
+            knocked_down = i == 2;
+            firing_mask = i == 3 ? 0 : -1;
+            fallback_frames(10, 0);
+            knocked_down = 0;
+            firing_mask = -1;
+        }
+        int reaches = 0;
+        for (int frame = 0; frame < rates[i] && !ai_sent; ++frame) {
+            guns_actor(actor);
+            if (i == 4 && frame * dt < .15f)
+                play_detour(image + 100, NULL, pose[0], pose[1], 0, 0);
+            else
+                fallback_play();
+            if (*(int*)(meleePose[0] + kChoiceNumber) == 46 && meleePose[0][kChoiceStarts]) {
+                CHECK(frame * dt >= 2.f/30.f - .0001f);
+                CHECK(!meleePose[1][kChoiceStarts] || !hurt_clip(*(int*)(meleePose[1] + kChoiceNumber)));
+                ++reaches;
+            }
+            CHECK(!game_weapon_id(actor));
+            guns_frame(dt);
+        }
+        CHECK(reaches == 1 && ai_sent == 1 && (game_weapon_id(actor) == kPipe || game_weapon_id(actor) == kBat));
+        fallback_frames(1, 1);
+        CHECK(*(int*)(meleePose[0] + kChoiceNumber) == 45 && meleePose[0][kChoiceStarts]);
+        CHECK(!o->reachPhase && consumed == before + 1 && !g_gun_count);
+    }
+    if (!failed)
+        puts("player pickup during fall and delayed melee draw at 25/30/60/144/259 FPS ok");
+}
+
 static void reach_interruptions(void) {
     float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
     for (int action = 0; action < 4; ++action) {
@@ -1436,6 +1529,7 @@ static void melee_fallback_test(void) {
     g_send_pickup = send_actor_command;
     g_free_pickup = free_actor_command;
     recovery_transition_test();
+    pickup_during_fall();
     reach_interruptions();
 
     // At arm's length the dropped gun stays available to Max. Even a

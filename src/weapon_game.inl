@@ -51,6 +51,7 @@ enum { kGunRoll = 20 }; // CHARANIM_DODGEFORWARD
 enum { kReachRequested = 1, kReaching, kDrawMelee };
 enum { kEmptyGun, kDisarmed, kBossDisarmed };
 static const float kReachDuration = 7.f / 30.f; // last HolsterWeapon frame matches GetWeapon frame 0
+static const float kHurtTail = 2.f / 30.f;
 struct GunRoll {
     unsigned serial; // nonzero once this search has used its roll
     int resumeFrame;
@@ -70,7 +71,7 @@ struct GunOwner {
     struct GunMelee melee;
     int pendingMelee;
     int reachPhase, reachStart;
-    float reachElapsed;
+    float reachElapsed, reachWait;
     float chaseOrigin[2], stationary, resumeDelay;
     unsigned chaseSerial;
     int lostWeapon, disarmed, closeDisarm, idleLogs, hadAmmo;
@@ -535,7 +536,7 @@ static void guns_death(void* actor) {
     o->unarmedAnims = NULL;
     o->lostWeapon = 0;
     o->reachPhase = 0;
-    o->reachElapsed = 0;
+    o->reachElapsed = o->reachWait = 0;
     if (!o->id && !o->stowedId)
         return;
     o->death = 1;
@@ -580,14 +581,14 @@ static void gun_start_messages(unsigned char* choice, int clip) {
 
 // Only start the substitute once. On exit the game may still think it is
 // playing the old idle, so explicitly return control to the selected clip.
-static void gun_idle_layer(void** layer, unsigned char* copy, int number, int motion, int* playing, int disarmed) {
+static int gun_idle_layer(void** layer, unsigned char* copy, int number, int motion, int* playing, int disarmed) {
     int event, want = motion ? motion : (disarmed && gun_chair(number) ? 12 : number);
     float start = 0;
     // Let the damage state finish in the last 67 ms of its own clip.
     // The long idle can leave the actor sliding until the next action.
     if (*playing && !motion && !copy[kChoiceStarts] && (hurt_clip(number) || gun_chair(number))) {
         if (hurt_clip(number))
-            start = (number % 70 == 47 ? 1.f : .75f) - 2.f / 30.f;
+            start = (number % 70 == 47 ? 1.f : .75f) - kHurtTail;
         else
             want = 12;
         memcpy(&event, copy + kChoiceMessageNumber, 4);
@@ -595,10 +596,10 @@ static void gun_idle_layer(void** layer, unsigned char* copy, int number, int mo
             copy[kChoiceSpeaks] = 0;
     } else if (!gun_locomotion(number) && !(motion && hurt_clip(number))) {
         *playing = 0;
-        return;
+        return 0;
     }
     if (!motion && !*playing && (!copy[kChoiceStarts] || number == want))
-        return;
+        return 0;
     if (motion != *playing)
         gun_start_clip(copy, want, start, start > 0 ? .045f : .10f);
     else if (motion)
@@ -611,6 +612,7 @@ static void gun_idle_layer(void** layer, unsigned char* copy, int number, int mo
     else if (copy[kChoiceSpeaks] && gun_locomotion(event))
         memcpy(copy + kChoiceMessageNumber, &want, 4);
     *layer = copy;
+    return start > 0;
 }
 
 // The first Play argument carries the weapon action (45/2 on a running
@@ -693,8 +695,8 @@ static int gun_idle(void* anims, void** action, void** movement, unsigned char* 
             motion += 70;
         started = copies[kChoiceStarts] || copies[kChoiceBytes + kChoiceStarts] || motion != o->playing[0];
         previous = o->playing[1];
-        gun_idle_layer(action, copies, lo, motion, &o->playing[0], o->lostWeapon);
-        gun_idle_layer(movement, copies + kChoiceBytes, hi, motion, &o->playing[1], o->lostWeapon);
+        int finishingHit = gun_idle_layer(action, copies, lo, motion, &o->playing[0], o->lostWeapon);
+        finishingHit |= gun_idle_layer(movement, copies + kChoiceBytes, hi, motion, &o->playing[1], o->lostWeapon);
         if (motion)
             o->rootTail = .16f;
         if (motion == kGunRoll) {
@@ -719,7 +721,17 @@ static int gun_idle(void* anims, void** action, void** movement, unsigned char* 
             gun_start_messages(legs, 12);
         if (previous && !motion && hurt_clip(hi) && *movement == legs && config_log())
             game_log("weapon movement handoff owner %u from %d finish %d", number, previous, hi);
-        if (o->reachPhase)
+        // A knockdown can interrupt the run to a dropped gun. If Max
+        // takes it, both layers must finish the old hit before clip 46
+        // starts at zero. Keep correcting movement during this handoff.
+        if (finishingHit && o->lostWeapon && !o->id) {
+            o->reachWait = kHurtTail;
+            o->reachStart = g_gun_frame + 1;
+            o->rootTail = .16f;
+            if (o->reachPhase == kReaching)
+                o->reachPhase = kReachRequested;
+        }
+        if (o->reachPhase && o->reachWait <= 0)
             gun_reach_clip(o, action, copies, lo);
         if (!o->lostWeapon && !o->chaseSerial)
             o->unarmedAnims = NULL;
@@ -1933,7 +1945,7 @@ static int gun_empty(const struct GunOwner* o) {
 static void gun_end_search(struct GunOwner* o) {
     memset(&o->roll, 0, sizeof o->roll);
     o->reachPhase = 0;
-    o->reachElapsed = 0;
+    o->reachElapsed = o->reachWait = 0;
     o->empty = o->noGun = o->delay = o->search = o->retry = 0;
     o->lostWeapon = o->disarmed = o->closeDisarm = o->goal = o->avoid = o->motion = 0;
     if (!o->playing[0] && !o->playing[1])
@@ -2115,6 +2127,9 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
     }
     if (!o->ticked)
         return o->motion == kGunRoll ? 0 : o->motion;
+    // Physics can suspend the native tracks again during the handoff.
+    if (o->reachWait > 0 && o->reachStart != g_gun_frame)
+        o->reachWait -= dt;
     // Retry a failed command without running back to the dropped gun.
     if (o->closeDisarm || o->reachPhase) {
         if (!gun_prepare_melee(o, dt)) {
