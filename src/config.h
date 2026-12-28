@@ -17,6 +17,9 @@ int config_log(void);
 int config_weapon_physics(void);
 /* Physical reactions to bullets for enemies, independent of Max's dive. */
 int config_enemy_reactions(void);
+int config_near_miss_reactions(void);
+int config_fatal_reactions(void);
+int config_hold_weapon_on_death(void);
 /* Keep the player's takeoff consistent at high frame rates. */
 int config_high_fps_fix(void);
 /* -1 selects up to two helpers, 0 stays on the game thread. */

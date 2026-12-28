@@ -14,7 +14,10 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the death animation after a blast. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. |
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Max can shoot guns out of enemies’ hands. |
+| `[WeaponPhysics]` | `HoldWeaponOnDeath` | `1` | 0 or 1 | Enemies can briefly hold on to a gun after death. Requires `WeaponPhysics` and `EnemyReactions`. |
 | `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits and moving doors. |
+| `[EnemyReactions]` | `NearMissReactions` | `1` | 0 or 1 | Enemies duck when a bullet passes close by. Requires `Enabled=1`. |
+| `[EnemyReactions]` | `FatalReactions` | `1` | 0 or 1 | A dying enemy can finish a step or brace against a wall. Requires `Enabled=1`. |
 | `[ShootDodge]` | `Enabled` | `0` | 0 or 1 | Max rebounds off walls and furniture during a shoot dodge. |
 | `[ShootDodge]` | `ActiveRagdoll` | `0` | 0 or 1 | Impacts travel through Max’s joints. Requires `Enabled=1`. |
 | `[ShootDodge]` | `ProneFire` | `0` | 0 or 1 | Max can shoot from the ground after a shoot dodge. |
@@ -37,9 +40,12 @@ You can enable enemy reactions and weapon physics separately.
 ```ini
 [EnemyReactions]
 Enabled=1
+NearMissReactions=1
+FatalReactions=1
 
 [WeaponPhysics]
 Enabled=1
+HoldWeaponOnDeath=1
 ```
 
 `[EnemyReactions]` lets wounded enemies stagger, brace against a wall,
@@ -47,6 +53,14 @@ fall and get back up. They try to cover their worst wound and can still
 fire a pistol with the other hand. They can keep firing as their knees
 give way if they can still aim. Rifles and shotguns need both hands.
 Opening a door can push an enemy back without dealing damage.
+
+Enemies duck and turn away when a bullet passes close to the head or
+shoulders or hits a surface near the face. They stay low under sustained fire.
+Bosses flinch only at the start of a burst. Near misses don’t affect
+accuracy or rate of fire.
+
+After a fatal hit to the torso or pelvis, the knees gradually give way.
+A fatal headshot or a heavy impact makes the body go limp immediately.
 
 Bosses flinch briefly when shot. Bullets can’t knock them down or
 interrupt their recovery after a blast.
@@ -58,10 +72,31 @@ disarm enemies. Bosses can’t be disarmed.
 A hit on the gun alone deals no damage. Max can catch it in midair.
 Dropped guns keep the rounds left in the magazine.
 
-Enemies who lose their gun or run out of ammo draw a spare or look
-for a loaded gun within 8 m in the same room. If they can’t find one,
-they charge Max with a randomly chosen lead pipe or baseball bat.
+With both sections enabled, Max can pick up a gun while the dead enemy
+still holds it. An injured arm lets go sooner. Each hand can release
+its pistol separately. The right hand holds on to a rifle or shotgun.
+This also works with `FatalReactions=0`.
+
+Disarm an enemy within 3 m of Max and he charges with a lead pipe or
+baseball bat. If he still has a second pistol, he keeps shooting.
+
+If disarmed more than 3 m from Max, the enemy draws a spare or looks
+for a loaded gun within 8 m in the same room. If he finds none, he draws
+a pipe or bat. He also switches to melee if Max comes within 3 m during
+the search.
+
+On a clear path, an enemy can roll forward once to reach a gun faster.
+While one enemy rolls, the others keep running.
+
+Enemies who run out of ammo follow the same search rules at any distance.
 Enemies with unlimited ammo keep it.
+
+An enemy with a pipe or bat can pick up a loaded gun along the way
+at any distance from Max. He keeps fighting with the pipe or bat up close.
+When Max is at least 6 m away, the enemy draws the gun and resumes firing.
+
+Enemies swing only at Max and wait for allies to move out of the way.
+They swing a pipe within 1.6 m and a bat within 1.9 m.
 
 Enable both features to disarm an enemy with a shot to the arm.
 Hits to the same arm within 0.12 seconds count together.

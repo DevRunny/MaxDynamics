@@ -442,6 +442,16 @@ int game_doors(DoorSample* out, int capacity) {
 }
 
 /* Wound as the game does it: counter-clockwise when seen from inside. */
+static int coverScans;
+int game_cover_triangles(const float center[3], float reach, float* out, int capacity) {
+    ++coverScans;
+    return game_level_triangles(nullptr, nullptr, 0, center, reach, out, capacity);
+}
+
+int game_shot_owner(void* actor, unsigned owner) {
+    return owner < std::size(g_actor) && actor == &g_actor[owner];
+}
+
 int game_level_triangles(void* character, const float* body, int points, const float*, float, float* out, int capacity) {
     if (g_profile_triangles)
         return g_profile_triangles(character, out, capacity);
@@ -3502,11 +3512,32 @@ void settings() {
     check(GetPrivateProfileIntW(L"PhysicsFixes", L"JumpHeight", -1, path) == 1 &&
         GetPrivateProfileIntW(L"PhysicsFixes", L"ShootDodgeHeight", -1, path) == 2, "new file documents both heights");
     check(GetPrivateProfileIntW(L"WeaponPhysics", L"Enabled", -1, path) == 0, "new INI leaves weapon physics off");
+    check(GetPrivateProfileIntW(L"WeaponPhysics", L"HoldWeaponOnDeath", -1, path) == 1 &&
+        GetPrivateProfileIntW(L"EnemyReactions", L"NearMissReactions", -1, path) == 1 &&
+        GetPrivateProfileIntW(L"EnemyReactions", L"FatalReactions", -1, path) == 1 &&
+        !config_hold_weapon_on_death() && !config_near_miss_reactions() && !config_fatal_reactions(),
+        "reaction options are documented and respect disabled parent sections");
     for (auto key : {L"Enabled", L"ActiveRagdoll", L"ProneFire"})
         check(GetPrivateProfileIntW(L"ShootDodge", key, -1, path) == 0, "new INI leaves shoot dodge options off");
     for (auto key : {L"Enabled", L"GrenadeImpact", L"GrenadeBlastEnemies", L"GrenadeBlastPlayer",
                      L"ObjectBlastEnemies", L"ObjectBlastPlayer"})
         check(GetPrivateProfileIntW(L"Knockdown", key, -1, path) == 0, "new INI leaves knockdown reactions off");
+    for (int mask = 0; mask < 32; ++mask) {
+        char settings[256];
+        sprintf_s(settings, "[EnemyReactions]\r\nEnabled=%d\r\nNearMissReactions=%d\r\nFatalReactions=%d\r\n"
+            "[WeaponPhysics]\r\nEnabled=%d\r\nHoldWeaponOnDeath=%d\r\n",
+            mask & 1, !!(mask & 2), !!(mask & 4), !!(mask & 8), !!(mask & 16));
+        write_ini(path, settings);
+        config_load(path);
+        check(config_near_miss_reactions() == ((mask & 3) == 3) &&
+            config_fatal_reactions() == ((mask & 5) == 5) && config_hold_weapon_on_death() == ((mask & 25) == 25),
+            "independent reaction switches and parent gates");
+    }
+    write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\n[WeaponPhysics]\r\nEnabled=1\r\n");
+    config_load(path);
+    check(config_near_miss_reactions() && config_fatal_reactions() && config_hold_weapon_on_death() &&
+        GetPrivateProfileIntW(L"WeaponPhysics", L"HoldWeaponOnDeath", -1, path) == -1,
+        "an unchanged 1.7 INI inherits all three reactions");
     write_file(path, "[WeaponPhysics]\r\nEnabled=1\r\n");
     config_load(path);
     check(config_weapon_physics(), "explicit opt-in enables weapon physics");
@@ -4234,7 +4265,37 @@ static void check_weapons(const wchar_t* path) {
     float feet[3]={out[9],kFloor,out[11]};
     check(weapon_grounded(0) && weapon_accessible(0,player) && !weapon_accessible(0,other),
         "only a path with clear ground and no wall can lead to another enemy's gun");
+    {
+        const float safe[] = {4,kFloor,0}, end[] = {2,kFloor,0}, step[] = {.01f,kFloor,0};
+        const float byWall[] = {0,kFloor,-.75f}, pastWall[] = {2,kFloor,-.75f};
+        const float inWay[] = {1,kFloor,.5f};
+        check(weapon_roll_clear(0,pose,player,end,safe,1) && weapon_roll_clear(0,pose,player,step,safe,0),
+            "a level corridor permits a roll and a short slow-motion step");
+        check(!weapon_roll_clear(0,pose,player,other,safe,1) && !weapon_roll_clear(0,pose,other,player,safe,1),
+            "either face of a thin wall blocks a roll");
+        check(!weapon_roll_clear(0,pose,byWall,pastWall,safe,1), "the shoulder cannot cross the wall");
+        check(!weapon_roll_clear(0,pose,player,end,inWay,1), "Max blocks the middle of the roll");
+    }
     check(weapon_reach(0,1,feet,feet)<=1, "former owner can recover at the new location");
+    {
+        float close[] = {feet[0], kFloor, feet[2]+.68f};
+        check(weapon_reach(0,1,close,close)<=1, "a gun within arm's reach");
+        testDoor.key=&testDoor;
+        testDoor.half[0]=1.f;
+        testDoor.half[1]=1.f;
+        testDoor.half[2]=.04f;
+        placement_at(0,feet[0],kFloor+1,feet[2]+.34f,testDoor.world);
+        ragdoll_advance(1/g_fps);
+        check(weapon_reach(0,1,close,close)>1 && weapon_reach(0,0,close,close)>1,
+            "neither runner nor player can reach through a closing door");
+        check(!weapon_melee_clear(close, feet), "a door also blocks an enemy swing");
+        check(!weapon_route(0,close,player,0,dir) || dir[2]>-.90f,
+            "the runner cannot continue straight through the door after a cancelled roll");
+        testDoor={};
+        ragdoll_advance(1/g_fps);
+        check(weapon_reach(0,1,close,close)<=1, "removing the door restores reach");
+        check(weapon_melee_clear(close, feet), "moving the door restores melee reach");
+    }
     float above[3] = {out[9]-.35f,out[10]+1,out[11]};
     check(weapon_strike(above,out+9,4.7f)==0, "downward shot wakes a resting weapon");
     for (int i=0; i<frames(.22f); ++i) ragdoll_advance(1/g_fps);
@@ -4265,6 +4326,43 @@ static void check_weapons(const wchar_t* path) {
     check(weapon_spawn(0,8,pose,speed,nullptr), "new drop can reuse a slot");
     ragdoll_drop_all();
     check(!weapon_pose(0,out), "level reset releases dropped guns");
+    {
+        const float safe[] = {4,kFloor,0}, end[] = {2,kFloor,0}, acrossGap[] = {0,kFloor,2};
+        const float nearGap[] = {0,kFloor,1}, alongGap[] = {2,kFloor,1};
+        const float stepFrom[] = {.52f,kFloor,0}, stepTo[] = {.71f,kFloor,0};
+        check(!weapon_roll_clear(0,pose,player,end,safe,1), "a roll cannot use an unloaded room");
+        g_wall_z=0;
+        g_sill=1.15f;
+        check(weapon_spawn(0,3,pose,speed,nullptr), "roll path with a narrow floor gap");
+        g_sill=0;
+        check(!weapon_roll_clear(0,pose,player,acrossGap,safe,1),
+            "downward facing triangles cannot bridge a gap");
+        check(!weapon_roll_clear(0,pose,nearGap,alongGap,safe,1),
+            "a roll needs support on both sides");
+        check(weapon_roll_clear(0,pose,player,end,safe,1), "straight path away from the ledge");
+        testDoor.key=&testDoor;
+        testDoor.half[0]=.36f;
+        testDoor.half[1]=1.f;
+        testDoor.half[2]=.04f;
+        placement_at(0,1.30f,kFloor+1,.62f,testDoor.world);
+        ragdoll_advance(1/g_fps);
+        check(weapon_roll_clear(0,pose,stepFrom,stepTo,safe,0), "the open door leaves room for a step");
+        placement_at(0,1.30f,kFloor+1,.14f,testDoor.world);
+        ragdoll_advance(1/g_fps);
+        check(!weapon_roll_clear(0,pose,stepFrom,stepTo,safe,0),
+            "the closing door stops the next step before the actor reaches its edge");
+        testDoor={};
+        ragdoll_advance(1/g_fps);
+        stand(1,0);
+        check(!weapon_roll_clear(0,pose,player,end,safe,1) && weapon_roll_clear(0,&g_standing,player,end,safe,1),
+            "a standing enemy blocks the roll, the runner's own model does not");
+        ragdoll_drop_all();
+        g_underside=1.55f;
+        check(weapon_spawn(0,3,pose,speed,nullptr) && !weapon_roll_clear(0,pose,player,end,safe,1),
+            "the runner needs space to stand up");
+        g_underside=0;
+        ragdoll_drop_all();
+    }
     // DropOnDeath can fire between views, after the body saw the full room.
     float home[12], still[3] = {0,0,0};
     make_actor(g_actor[0]);
@@ -4276,6 +4374,12 @@ static void check_weapons(const wchar_t* path) {
     g_level_on=false;
     pose[9]=.5f; pose[11]=home[11];
     check(weapon_spawn(0,3,pose,still,&g_actor[0]),"death weapon has an existing floor");
+    {
+        const float left[] = {-1.5f,kFloor,home[11]}, right[] = {1.5f,kFloor,home[11]};
+        check(!weapon_roll_clear(0,pose,left,right,player,1) &&
+            weapon_roll_clear(0,g_actor[0].top,left,right,player,1),
+            "a fallen actor occupies the path even when the gun shares its floor");
+    }
     for (int i=0; i<frames(1.3f); ++i) ragdoll_advance(1/g_fps);
     check(weapon_pose(0,out) && out[10]>kFloor-.01f && out[10]<kFloor+.19f,
         "death weapon lands even if no more geometry is delivered");
@@ -4288,6 +4392,10 @@ static void check_weapons(const wchar_t* path) {
 #include "reaction_test.inl"
 #include "contact_test.inl"
 #include "blast_profile.inl"
+#include "near_pose_test.inl"
+#include "near_miss_test.inl"
+#include "grip_test.inl"
+#include "mixed_profile.inl"
 
 int main(int argc, char** argv) {
     if (argc > 1 && atof(argv[1]) >= 20.0)
@@ -4299,6 +4407,11 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "mixed-profile")) {
+        mixed_profile(base, argc > 3 ? atoi(argv[3]) & 7 : 7);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && (!strcmp(argv[2], "blast-profile") || !strcmp(argv[2], "blast-doors"))) {
         backgroundDoors = !strcmp(argv[2], "blast-doors") ? MAX_DOORS : 0;
         blast_profile();
@@ -4323,6 +4436,12 @@ int main(int argc, char** argv) {
         DeleteFileW(base);
         return g_failures ? 1 : 0;
     }
+    if (argc > 2 && !strcmp(argv[2], "misses")) {
+        check_near_pose(base);
+        check_near_misses(base);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "contacts")) {
         check_contacts(base);
         DeleteFileW(base);
@@ -4339,6 +4458,9 @@ int main(int argc, char** argv) {
         check_reaction_policy(base);
         check_reactions(base);
         check_contacts(base);
+        check_near_pose(base);
+        check_near_misses(base);
+        check_grip(base);
         DeleteFileW(base);
         return g_failures ? 1 : 0;
     }

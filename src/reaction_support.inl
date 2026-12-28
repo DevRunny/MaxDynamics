@@ -89,7 +89,7 @@ bool find_support(const Doll& d, Support& s, int hand, Vec3Arg dir) {
 void reach_support(Doll& d, Quat* goal, int held) {
     Support& s = d.support;
     Reaction& r = d.reaction;
-    if (!d.down || d.level.IsInvalid() || r.blend > 0 ||
+    if ((!d.down && !r.fatalMotion) || d.level.IsInvalid() || r.blend > 0 ||
         (s.hand >= 0 && r.arms.hand == s.hand && r.arms.weight > .05f)) {
         if (s.hand >= 0)
             reset_support(d);
@@ -101,6 +101,10 @@ void reach_support(Doll& d, Quat* goal, int held) {
     if (s.hand < 0) {
         if (!unstable || d.age < s.nextProbe)
             return;
+        // A brief attempt while still planted. No late reaching on the
+        // way down or repeated probes while falling past a ledge.
+        if (r.fatalMotion && (r.fatalPower < .55f || r.unsupported > .05f))
+            return;
         s.nextProbe = d.age + 5 * kStep;
         int hand = drift.Dot(r.right) > 0 ? kHandR : kHandL;
         if (r.arms.part >= 0 && r.arms.hand >= 0)
@@ -111,6 +115,7 @@ void reach_support(Doll& d, Quat* goal, int held) {
             return;
     }
     bool contact = s.touching();
+    bool occupied = (r.fatalArms & (s.hand == kHandR ? 1 : 2)) != 0;
     s.elbow = s.palm = s.forearm = false;
     bool approaching = r.velocity.Dot(s.normal) < -.10f;
     if (contact && (approaching || unstable))
@@ -128,6 +133,12 @@ void reach_support(Doll& d, Quat* goal, int held) {
     // A bearing wrist stays near the surface. The solver supplies all
     // traction, so it can also slide down or slip off the edge.
     Vec3 wrist = s.point + s.normal * (contact ? .015f : .024f);
+    if (r.fatalMotion && contact && s.normal.GetY() < .70f) {
+        // Follow the slipping hand along the wall. Only the contact
+        // solver provides friction, even as the arm loses strength.
+        Vec3 slip = reaction_at(d, s.hand) - wrist;
+        wrist += slip - s.normal * slip.Dot(s.normal);
+    }
     if (s.clearing) {
         Vec3 at = reaction_at(d, s.hand);
         if (at.GetY() >= s.point.GetY() + .085f)
@@ -137,7 +148,7 @@ void reach_support(Doll& d, Quat* goal, int held) {
             wrist += Vec3::sAxisY() * .24f + away * .18f;
         }
     }
-    if (s.normal.GetY() > .70f) {
+    if (s.normal.GetY() > .70f && !occupied) {
         // Lift before reaching across the lip. Apply the wrist effort
         // and its reaction at a common point, as for the swinging foot.
         // Sliding over the surface must come entirely from contact.
@@ -147,12 +158,14 @@ void reach_support(Doll& d, Quat* goal, int held) {
         if (contact)
             force = s.normal * min(0.0f, force.Dot(s.normal));
         float cap = 152.0f * muscle_strength(d, s.hand - 2) * (s.hold > 0 ? 1.0f : s.reach);
+        if (r.fatalMotion)
+            cap *= r.fatalPower;
         if (force.LengthSq() > cap * cap)
             force *= cap / force.Length();
         bi.AddForce(d.body[s.hand], force, RVec3(at));
         bi.AddForce(d.body[kTorso], -force, RVec3(at));
     }
-    bool elbowFirst = s.normal.Dot(r.forward) > .46f;
+    bool elbowFirst = occupied || s.normal.Dot(r.forward) > .46f;
     reach_arm(d, s.hand, body_matrix(d.body[kTorso]), wrist, s.normal, goal, smooth(s.reach), elbowFirst);
     if (long_gun(held))
         r.firing = 0;

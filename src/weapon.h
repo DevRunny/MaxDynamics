@@ -9,6 +9,13 @@ extern "C" {
    There is no scan of level items by model, position or weapon type. */
 enum { WEAPON_SLOTS = 48 };
 int weapon_spawn(int slot, int id, const float pose[12], const float velocity[3], void* fallen_owner);
+/* Only the death drop can request a grip, once, on its original hand.
+   The same dynamic body supplies the pickup path before and after release. */
+int weapon_grip(int slot, void* owner, int held, int side);
+int weapon_gripped(int slot);
+void weapon_release(int slot);
+void weapon_forget_owner(void* owner);
+void weapon_grip_step(void);
 void weapon_remove(int slot);
 void weapon_retire(int slot);
 int weapon_pose(int slot, float pose[12]);
@@ -22,6 +29,9 @@ int weapon_hand(const float from[3], const float dir[3], const float right[3], c
 /* Earliest reachable point along relative motion, or >1 if out of reach. */
 float weapon_reach(int slot, int owner, const float before[3], const float now[3]);
 int weapon_route(int slot, const float start[3], const float threat[3], int retreat, float step[3]);
+/* Check the full roll at takeoff or just the next step. All points are feet. */
+int weapon_roll_clear(int slot, const void* top, const float from[3], const float to[3], const float player[3], int full);
+int weapon_melee_clear(const float chest[3], const float target[3]);
 void weapon_start_frame(void);
 void weapon_collect_level(void);
 void weapon_sample_step(void);

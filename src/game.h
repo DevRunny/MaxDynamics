@@ -52,6 +52,9 @@ int game_cached_world(void* node, float m[12]);
    things that touch them are what he wears or holds, and never obstacles. */
 int game_level_triangles(void* character, const float* body, int points, const float center[3], float reach,
     float* out, int max_triangles);
+/* Bounded neighbourhood of the head, excluding the moving door panels. */
+int game_cover_triangles(const float center[3], float reach, float* out, int capacity);
+int game_shot_owner(void* actor, unsigned owner);
 /* Moves a dead character to where his body is, from room to room: the game
    draws only those who stand in a room that is in sight. `ground` is the height
    of the floor under him. */

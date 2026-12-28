@@ -56,6 +56,8 @@ for %%F in (25 30 60 144) do (
     if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F blast-profile
     if errorlevel 1 exit /b 1
+    build\ragdoll_test.exe %%F mixed-profile
+    if errorlevel 1 exit /b 1
 )
 build\ragdoll_test.exe
 if not "%ERRORLEVEL%"=="0" exit /b 1

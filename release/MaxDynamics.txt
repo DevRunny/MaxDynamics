@@ -79,6 +79,18 @@ edit or add this section in MaxDynamics.ini and restart the game.
 
 [EnemyReactions]
 Enabled=1
+NearMissReactions=1
+FatalReactions=1
+
+Enemies duck and turn away when a bullet passes close to the head or
+shoulders or hits a surface near the face. They stay low under sustained fire.
+Bosses flinch only at the start of a burst. Near misses do not affect
+accuracy or rate of fire. Set NearMissReactions=0 to turn this off.
+
+After a fatal hit to the torso or pelvis, an enemy can finish a step
+or brace against a wall as his knees give way. A fatal headshot or
+a heavy impact makes the body go limp immediately. Set FatalReactions=0
+to use the previous fall behaviour.
 
 After a bullet hit, an enemy can take a step to regain balance or fall
 and get back up. A wounded leg bends to absorb the impact. Light hits
@@ -104,6 +116,12 @@ or add the following section in MaxDynamics.ini and restart the game.
 
 [WeaponPhysics]
 Enabled=1
+HoldWeaponOnDeath=1
+
+With EnemyReactions also enabled, Max can pick up a gun while the dead
+enemy still holds it. An injured arm lets go sooner. Paired guns can
+drop separately. The right hand holds on to a long gun.
+Set HoldWeaponOnDeath=0 for an immediate drop.
 
 Set Enabled=0 in this section to restore the game's weapon handling.
 
@@ -120,13 +138,27 @@ A shot that hits only the gun deals no damage. With paired Berettas or
 Ingrams, only the gun hit drops. Guns dropped on death also react to
 shots. Weapons placed by level designers keep their original behaviour.
 
-Max can catch a gun in flight. Its owner can catch it on the rebound.
-Even wounded enemies can run for their gun or take another enemy's
-loaded gun from the ground within eight metres in the same room.
+Max can catch a gun in flight. Disarm an enemy within 3 metres of Max
+and he charges with a lead pipe or baseball bat. If he still has a
+second pistol, he keeps shooting.
 
-Enemies who lose their gun or run out of ammo first try a spare or
-a nearby gun. If neither is available, they charge Max with a randomly
-chosen lead pipe or baseball bat. Enemies with unlimited ammo keep it.
+If disarmed more than 3 metres from Max, an enemy can draw a spare,
+catch his gun on the rebound or look for a loaded gun within 8 metres
+in the same room. If he finds no gun, he draws a pipe or bat. He also
+switches to melee if Max comes within 3 metres during the search.
+
+On a clear path, an enemy can roll forward once to reach a gun faster.
+While one enemy rolls, the others keep running.
+
+Enemies who run out of ammo follow the same search rules at any distance.
+Enemies with unlimited ammo keep it.
+
+An enemy with a pipe or bat can pick up a loaded gun along the way
+at any distance from Max. He keeps fighting with the pipe or bat up close.
+When Max is at least 6 metres away, he draws the gun and resumes firing.
+
+Enemies swing only at Max and wait for allies to move out of the way.
+They swing a pipe within 1.6 metres and a bat within 1.9 metres.
 
 Each gun keeps the rounds left in its magazine. Max takes what fits.
 With full ammunition he can still pick up a missing gun or a second

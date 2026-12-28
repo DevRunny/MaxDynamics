@@ -226,6 +226,31 @@ static void check_reaction_policy(const wchar_t* path) {
     check(ragdoll_has(&boss) && ragdoll_state(&boss, &killed) && killed.max_speed > .1f,
         "the lethal shot during the boss cooldown keeps its impulse");
     g_boss = nullptr;
+
+    // Same rifle, damage and impact point. Only the user's impulse
+    // setting changes whether the trunk can finish its movement.
+    static int rifle[2];
+    for (int weak : {0, 1}) {
+        ragdoll_drop_all();
+        write_ini(path, weak ? "[EnemyReactions]\r\nEnabled=1\r\n[Impulse]\r\nAll=2.5\r\nSniper=.25\r\n" :
+                              "[EnemyReactions]\r\nEnabled=1\r\n[Impulse]\r\nAll=2.5\r\nSniper=1\r\n");
+        config_load(path);
+        g_weapon = 15;
+        Actor& victim = living(15);
+        policy_flight_begin(&rifle[weak], chest, 1, 0, incoming);
+        check(policy_on_bullet(&victim, game_player(), 0, 12, 70, 0, "Torso"),
+            "sniper trunk hit enters the physical reaction");
+        RagdollState original{};
+        ragdoll_state(&victim, &original);
+        victim.alive_dead = true;
+        policy_on_death(&victim);
+        policy_flight_end(chest, nullptr);
+        ReactionState dying{};
+        check(!!ragdoll_reaction_state(&victim, &dying) == weak && (!weak || (dying.dying && !dying.firing)),
+            "effective sniper impulse determines immediate release or follow-through");
+        check(ragdoll_state(&victim, &killed) && fabsf(original.max_speed - killed.max_speed) < .001f,
+            "a fatal rifle shot to the trunk is applied once");
+    }
     check_sniper_head(path);
     ragdoll_drop_all();
     g_test_player = player;

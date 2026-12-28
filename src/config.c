@@ -33,10 +33,16 @@ static const char kDefaults[] =
     "[WeaponPhysics]\r\n"
     "; 1 enables weapon drops, disarming, ammo tracking, enemy pickups and melee attacks.\r\n"
     "Enabled=0\r\n"
+    "; Allow a brief grip after death. Also requires EnemyReactions.\r\n"
+    "HoldWeaponOnDeath=1\r\n"
     "\r\n"
     "[EnemyReactions]\r\n"
     "; 1 enables physical hit reactions, balance and wound guarding for enemies.\r\n"
     "Enabled=0\r\n"
+    "; Flinch when bullets pass close to the head or shoulders or hit a nearby surface.\r\n"
+    "NearMissReactions=1\r\n"
+    "; A dying enemy may finish a step or brace against a wall.\r\n"
+    "FatalReactions=1\r\n"
     "\r\n"
     "[ShootDodge]\r\n"
     "; 1 makes Max brace and bounce slightly off walls and furniture in slow motion.\r\n"
@@ -113,6 +119,7 @@ static float g_jump_height = 1.0f;
 static float g_shoot_dodge_height = 2.0f;
 static int g_weapon_physics;
 static int g_enemy_reactions;
+static int g_near_misses, g_fatal_reactions, g_hold_weapon;
 static int g_shoot_dodge;
 static int g_active_ragdoll;
 static int g_prone_fire;
@@ -157,6 +164,9 @@ void config_load(const wchar_t* path) {
     g_log = number(path, L"Log", L"Enabled", 0.0f) != 0.0f;
     g_weapon_physics = number(path, L"WeaponPhysics", L"Enabled", 0.0f) == 1.0f;
     g_enemy_reactions = number(path, L"EnemyReactions", L"Enabled", 0.0f) == 1.0f;
+    g_near_misses = g_enemy_reactions && number(path, L"EnemyReactions", L"NearMissReactions", 1) == 1;
+    g_fatal_reactions = g_enemy_reactions && number(path, L"EnemyReactions", L"FatalReactions", 1) == 1;
+    g_hold_weapon = g_enemy_reactions && g_weapon_physics && number(path, L"WeaponPhysics", L"HoldWeaponOnDeath", 1) == 1;
     g_shoot_dodge = number(path, L"ShootDodge", L"Enabled", 0.0f) == 1.0f;
     g_active_ragdoll = g_shoot_dodge && number(path, L"ShootDodge", L"ActiveRagdoll", 0.0f) == 1.0f;
     g_prone_fire = number(path, L"ShootDodge", L"ProneFire", 0.0f) == 1.0f;
@@ -246,6 +256,10 @@ int config_weapon_physics(void) {
 int config_enemy_reactions(void) {
     return g_enemy_reactions;
 }
+
+int config_near_miss_reactions(void) { return g_near_misses; }
+int config_fatal_reactions(void) { return g_fatal_reactions; }
+int config_hold_weapon_on_death(void) { return g_hold_weapon; }
 
 int config_log(void) {
     return g_log;

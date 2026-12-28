@@ -47,16 +47,39 @@ static const char* const g_drop_type[] = {NULL,
                                           "enemy_m79",
                                           "enemy_sniper"};
 
+enum { kGunRoll = 20 }; // CHARANIM_DODGEFORWARD
+enum { kReachRequested = 1, kReaching, kDrawMelee };
+static const float kReachDuration = 7.f / 30.f; // last HolsterWeapon frame matches GetWeapon frame 0
+struct GunRoll {
+    unsigned serial; // nonzero once this search has used its roll
+    int resumeFrame;
+    void* room;
+    float retry, remaining, speed, clipStart;
+};
+struct GunMelee {
+    int id, owned;
+    unsigned char infinite;
+};
 struct GunOwner {
     void *actor, *arsenal, *skeleton;
     void* unarmedAnims;
-    int lostWeapon, idleLogs, hadAmmo;
-    float empty, noGun;
+    void* meleeAnims;
+    int meleeBlocked, meleeMessages, meleeFrame, meleeStride;
+    int pursuit, stowedId, stowedRounds, watchShot;
+    struct GunMelee melee;
+    int pendingMelee;
+    int reachPhase, reachStart;
+    float reachElapsed;
+    float chaseOrigin[2], stationary, resumeDelay;
+    unsigned chaseSerial;
+    int lostWeapon, disarmed, closeDisarm, idleLogs, hadAmmo;
+    float empty, noGun, rollTail, rootTail;
     int goal, avoid, motion, playing[2], seen, busy, wounded, ticked, diagnostics, waits;
     float delay, retry, timeout, approach, heading, start[3], search, speed, hurt;
     void* startRoom;
+    struct GunRoll roll;
     unsigned number;
-    int id, clip[2], ledger[2], last_shot[2], death, used;
+    int id, clip[2], ledger[2], last_shot[2], death, used, bothHands;
     float ttl, hands[2][3], draw;
     float gripLoss[2], gripWindow[2];
     int attached[2];
@@ -65,7 +88,7 @@ struct GunOwner {
 struct GunDrop {
     unsigned char *shot, *type;
     struct GunOwner* runner;
-    unsigned number;
+    unsigned number, serial;
     void *actor, *arsenal, *skeleton;
     int id, ammo, hand, recover, retired, fresh, seen;
     int blocked, samples, lastNear;
@@ -81,7 +104,9 @@ static struct GunRay g_gun_ray;
 static void* g_gun_system;
 static struct GunOwner g_gun_owner[kMen];
 static struct GunDrop g_drop[WEAPON_SLOTS];
+static unsigned g_dropSerial;
 static int g_gun_next, g_gun_frame, g_gun_count;
+static int g_meleeUntil = -1;
 static int g_queued_draws, g_unarmed;
 static float g_full_cooldown;
 static void* g_gun_contacts[WEAPON_SLOTS];
@@ -144,6 +169,7 @@ static int gun_reserve(void* a, int id) {
 }
 
 static void gun_lost(struct GunOwner* o, int id) {
+    memset(&o->roll, 0, sizeof o->roll);
     o->unarmedAnims = rd_ptr(o->actor, kAnimsOff);
     o->lostWeapon = id;
     o->delay = .16f;
@@ -152,6 +178,8 @@ static void gun_lost(struct GunOwner* o, int id) {
 
 static void gun_queue_draw(struct GunOwner* o, int id) {
     if (o && o->id == id) {
+        if (id >= 3)
+            o->rootTail = .16f;
         o->draw = .85f;
         ++g_queued_draws;
         game_log("weapon draw queued owner %u spare %d", o->number, id);
@@ -194,12 +222,24 @@ static struct GunOwner* gun_record(void* actor) {
     if (changed) {
         int same = !o->death && o->actor == actor && o->number == number && o->arsenal == a &&
                    o->skeleton == skeleton_of(actor);
-        int restore = same && o->lostWeapon && id && (o->playing[0] || o->playing[1]);
+        float tail = same ? o->rootTail : 0, rollTail = same ? o->rollTail : 0;
+        int ticked = tail > 0 && o->ticked;
+        void* startRoom = o->startRoom;
+        float start[3];
+        memcpy(start, o->start, sizeof start);
+        int restore = same && (o->lostWeapon || o->chaseSerial || tail > 0) && id &&
+                      (o->playing[0] || o->playing[1]);
         // The native AI can finish discarding an empty gun before our next
         // update. Do not start a search on spawn or on a scripted holster.
         int discarded = same && !id && g_weapon_enabled && o->id >= 3 && o->hadAmmo &&
                         !o->ledger[0] && (weapon_single(o->id) == o->id || !o->ledger[1]) &&
                         gun_reserve(a, o->id) == 0 ? o->id : 0;
+        // The native selector may holster to ID 0 before drawing a spare.
+        // Only our own MeleeCombat switch needs a matching ranged command.
+        int pending = same && o->lostWeapon && (id == kPipe || id == kBat) && !game_boss(actor);
+        int pursuit = pending || (same && o->pursuit && !discarded && id != 12 && id != 13);
+        struct GunMelee melee = o->melee;
+        int stowed = same ? o->stowedId : 0, rounds = same ? o->stowedRounds : 0;
         int lower = o->playing[0], upper = o->playing[1];
         memset(o, 0, sizeof *o);
         o->actor = actor;
@@ -207,6 +247,19 @@ static struct GunOwner* gun_record(void* actor) {
         o->arsenal = a;
         o->skeleton = skeleton_of(actor);
         o->id = id;
+        o->pursuit = pursuit;
+        o->pendingMelee = pending;
+        if (same)
+            o->melee = melee;
+        o->stowedId = stowed;
+        o->stowedRounds = rounds;
+        o->rootTail = tail;
+        o->rollTail = rollTail;
+        if (ticked) {
+            o->ticked = 1;
+            o->startRoom = startRoom;
+            memcpy(o->start, start, sizeof start);
+        }
         if (discarded)
             gun_lost(o, discarded);
         if (restore) {
@@ -216,6 +269,10 @@ static struct GunOwner* gun_record(void* actor) {
         }
     }
     o->seen = g_gun_frame;
+    if (id == kPipe || id == kBat) {
+        o->meleeAnims = rd_ptr(actor, kAnimsOff);
+        g_meleeUntil = g_gun_frame + 3;
+    }
     for (hand = 0; hand < 2; ++hand) {
         int n = gun_clip(a, hand);
         if (changed || (n >= 0 && n != o->clip[hand]))
@@ -238,6 +295,9 @@ static struct GunOwner* gun_lookup(unsigned number) {
     }
     return NULL;
 }
+
+static void gun_start_clip(unsigned char* choice, int clip, float time, float blend);
+#include "melee_game.inl"
 
 // These are the game's final attachment transforms, including animation
 // and knockdown corrections. No skeleton walk per bystander per bullet.
@@ -288,10 +348,10 @@ static unsigned char __fastcall gun_choose(void* state, void* edx, int* choice) 
 static struct GunOwner* guns_actor(void* actor) {
     if (!marked_dead(actor) && !game_is_dead(actor)) {
         struct GunOwner* o = gun_record(actor);
-        if (o && (o->lostWeapon || o->playing[0] || o->playing[1])) {
+        if (o && (o->lostWeapon || o->playing[0] || o->playing[1] || o->rootTail > 0 || o->pursuit)) {
             o->startRoom = rd_ptr(actor, kRoomOff);
             o->ticked = gun_alive(actor, o->start);
-            if (o->ticked && (o->motion || o->playing[0] || o->playing[1]))
+            if (o->ticked && (o->motion || o->playing[0] || o->playing[1] || o->rootTail > 0))
                 return o;
         }
     }
@@ -304,14 +364,19 @@ static struct GunOwner* guns_actor(void* actor) {
 static void guns_finish_actor(struct GunOwner* o, void* actor) {
     float place[12], frame[12], back[12], world[3], dest[3], drift;
     unsigned char* room;
-    if (o->actor != actor || !o->ticked || o->death || o->busy || o->hurt > 0 || !g_set_place || !g_refresh ||
+    // On exit the upper layer may already be drawing a gun. Keep ordinary
+    // steps, but discard a delayed jump from a run, turn or roll.
+    int exiting = o->rootTail > 0 && (!o->motion || o->busy);
+    if (o->actor != actor || !o->ticked || o->death || (o->busy && !exiting) || o->hurt > 0 ||
+        !g_set_place || !g_refresh ||
         game_is_dead(actor) || ragdoll_downed(actor) || gun_reacting(actor) ||
         !read_place(actor, &room, place) || room != o->startRoom ||
         !room_frame(room, frame))
         return;
     rooms_point(frame, place + 9, world);
     drift = hypotf(world[0] - o->start[0], world[2] - o->start[2]);
-    if (drift < .01f || drift > 3.6f || fabsf(world[1] - kStands - o->start[1]) > .65f ||
+    if (drift < (exiting ? .22f : .01f) || drift > (o->rollTail > 0 ? 3.8f : 3.6f) ||
+        fabsf(world[1] - kStands - o->start[1]) > (exiting ? .2f : .65f) ||
         !rooms_invert(frame, back))
         return;
     world[0] = o->start[0];
@@ -324,18 +389,27 @@ static void guns_finish_actor(struct GunOwner* o, void* actor) {
         game_log("weapon root corrected owner %u native %.3f motion %d", o->number, drift, o->motion);
 }
 
+static void chase_drop(struct GunOwner* o);
+
 static void guns_death(void* actor) {
     struct GunOwner* o = gun_record(actor);
     if (!o)
         return;
     o->unarmedAnims = NULL;
     o->lostWeapon = 0;
-    if (!o->id)
+    o->reachPhase = 0;
+    o->reachElapsed = 0;
+    if (!o->id && !o->stowedId)
         return;
     o->death = 1;
     o->ttl = 8;
-    gun_mounts(actor, o->hands);
-    game_log("weapon death %p owner %u id %d magazines %d %d", actor, o->number, o->id, o->ledger[0], o->ledger[1]);
+    if (o->stowedId)
+        chase_drop(o);
+    if (!o->id)
+        return;
+    o->bothHands = gun_mounts(actor, o->hands);
+    game_log("weapon death %p owner %u id %d magazines %d %d frame %d both hands %d", actor, o->number,
+             o->id, o->ledger[0], o->ledger[1], g_gun_frame, o->bothHands);
 }
 
 // On the game's default skeleton the third custom idle is a chair sequence.
@@ -351,48 +425,105 @@ static int gun_locomotion(int clip) {
            clip == 340 || clip == 370;
 }
 
+static void gun_start_clip(unsigned char* choice, int clip, float time, float blend) {
+    int transition = 1;
+    memcpy(choice + kChoiceTransition, &transition, 4);
+    memcpy(choice + kChoiceBlend, &blend, 4);
+    memcpy(choice + kChoiceNumber, &clip, 4);
+    memcpy(choice + kChoiceTime, &time, 4);
+    choice[kChoiceStarts] = 1;
+}
+
+static void gun_start_messages(unsigned char* choice, int clip) {
+    float time = 0;
+    memcpy(choice + kChoiceMessageNumber, &clip, 4);
+    memcpy(choice + kChoiceMessageNumber + 4, &time, 4);
+    choice[kChoiceSpeaks] = 1;
+}
+
 // Only start the substitute once. On exit the game may still think it is
 // playing the old idle, so explicitly return control to the selected clip.
 static void gun_idle_layer(void** layer, unsigned char* copy, int number, int motion, int* playing, int disarmed) {
     int event, want = motion ? motion : (disarmed && gun_chair(number) ? 12 : number);
-    if (!gun_locomotion(number) && !(motion && hurt_clip(number))) {
+    float start = 0;
+    // Let the damage state finish in the last 67 ms of its own clip.
+    // The long idle can leave the actor sliding until the next action.
+    if (*playing && !motion && !copy[kChoiceStarts] && (hurt_clip(number) || gun_chair(number))) {
+        if (hurt_clip(number))
+            start = (number % 70 == 47 ? 1.f : .75f) - 2.f / 30.f;
+        else
+            want = 12;
+        memcpy(&event, copy + kChoiceMessageNumber, 4);
+        if (hurt_clip(event) || gun_chair(event))
+            copy[kChoiceSpeaks] = 0;
+    } else if (!gun_locomotion(number) && !(motion && hurt_clip(number))) {
         *playing = 0;
         return;
     }
     if (!motion && !*playing && (!copy[kChoiceStarts] || number == want))
         return;
-    if (motion != *playing) {
-        int transition = 1;
-        float blend = .10f, start = 0;
-        // A forced start has no valid blend/time from the original selector.
-        // In particular, do not synchronize run time to the empty-hand shot.
-        if (motion || !copy[kChoiceStarts]) {
-            memcpy(copy + kChoiceTransition, &transition, 4);
-            memcpy(copy + kChoiceBlend, &blend, 4);
-            memcpy(copy + kChoiceTime, &start, 4);
-        }
-        copy[kChoiceStarts] = 1;
-    } else if (motion && number != motion)
+    if (motion != *playing)
+        gun_start_clip(copy, want, start, start > 0 ? .045f : .10f);
+    else if (motion)
         copy[kChoiceStarts] = 0;
     *playing = motion;
     memcpy(copy + kChoiceNumber, &want, 4);
     memcpy(&event, copy + kChoiceMessageNumber, 4);
-    if (copy[kChoiceSpeaks] && gun_locomotion(event)) {
-        // Do not generate the wounded run's frame-20 health bonus just
-        // because we borrowed its visual track.
-        if (motion && event != want)
-            copy[kChoiceSpeaks] = 0;
-        else
-            memcpy(copy + kChoiceMessageNumber, &want, 4);
-    }
+    if ((motion || start > 0) && (gun_locomotion(event) || hurt_clip(event)))
+        copy[kChoiceSpeaks] = 0;
+    else if (copy[kChoiceSpeaks] && gun_locomotion(event))
+        memcpy(copy + kChoiceMessageNumber, &want, 4);
     *layer = copy;
 }
 
-static void gun_idle(void* anims, void** lower, void** upper, unsigned char* copies) {
-    int i, lo, hi, motion, started;
+// The first Play argument carries the weapon action (45/2 on a running
+// draw). Keep the second argument free for the actor's legs.
+static void gun_reach_clip(struct GunOwner* o, void** layer, unsigned char* choice, int selected) {
+    if (o->reachPhase == kDrawMelee) {
+        o->reachPhase = 0;
+        // Prefer the normal draw selected by State_WeaponSpecific.
+        if (selected >= 0 && selected < 280 && selected % 70 == 45 && choice[kChoiceStarts]) {
+            o->draw = 0;
+            return;
+        }
+        if (o->draw <= 0 || o->busy || o->hurt > 0)
+            return;
+        gun_start_clip(choice, 45, 0, .04f);
+        gun_start_messages(choice, 45);
+        o->draw = 0;
+    } else {
+        if (o->busy || o->hurt > 0 || o->id)
+            return;
+        if (o->reachPhase == kReachRequested) {
+            gun_start_clip(choice, 46, 0, .065f);
+            o->reachPhase = kReaching;
+            o->reachStart = g_gun_frame + 1;
+            o->reachElapsed = 0;
+            game_log("weapon reach owner %u animation 46", o->number);
+        } else {
+            int clip = 46;
+            memcpy(choice + kChoiceNumber, &clip, 4);
+            choice[kChoiceStarts] = 0;
+        }
+        choice[kChoiceSpeaks] = 0;
+    }
+    *layer = choice;
+}
+
+// A disarmed actor can retain the previous gun's reload, shot or discard
+// choice indefinitely. Leave new starts and frame messages to the game.
+static int gun_stale_choice(const struct GunOwner* o, int clip, const unsigned char* choice) {
+    if (o->id || !o->lostWeapon || choice[kChoiceStarts] || choice[kChoiceSpeaks])
+        return 0;
+    int base = clip - o->lostWeapon;
+    return base == 280 || base == 310 || base == 340 || base == 370 || base == 400;
+}
+
+static int gun_idle(void* anims, void** action, void** movement, unsigned char* copies) {
+    int i, lo, hi, motion, started, previous;
     unsigned number;
     if (!g_unarmed)
-        return;
+        return 0;
     for (i = 0; i < kMen; ++i) {
         struct GunOwner* o = &g_gun_owner[i];
         if (o->unarmedAnims != anims)
@@ -400,11 +531,15 @@ static void gun_idle(void* anims, void** lower, void** upper, unsigned char* cop
         if (o->death || !gun_enemy(o->actor) || !gun_number(o->actor, &number) || number != o->number ||
             rd_ptr(o->actor, kAnimsOff) != anims || gun_arsenal(o->actor) != o->arsenal ||
             skeleton_of(o->actor) != o->skeleton || game_weapon_id(o->actor) != o->id || game_is_dead(o->actor) ||
-            ragdoll_downed(o->actor) || gun_reacting(o->actor) || !rd(*lower, copies, kChoiceBytes) ||
-            !rd(*upper, copies + kChoiceBytes, kChoiceBytes))
+            ragdoll_downed(o->actor) || gun_reacting(o->actor) || !rd(*action, copies, kChoiceBytes) ||
+            !rd(*movement, copies + kChoiceBytes, kChoiceBytes))
             continue;
         memcpy(&lo, copies + kChoiceNumber, 4);
         memcpy(&hi, copies + kChoiceBytes + kChoiceNumber, 4);
+        if (gun_stale_choice(o, lo, copies))
+            lo = 12;
+        if (gun_stale_choice(o, hi, copies + kChoiceBytes))
+            hi = 12;
         if ((hurt_clip(lo) && copies[kChoiceStarts]) || (hurt_clip(hi) && copies[kChoiceBytes + kChoiceStarts]))
             o->hurt = .38f;
         if (lo >= 0 && lo < 280 && (gun_locomotion(lo) || hurt_clip(lo)))
@@ -413,20 +548,57 @@ static void gun_idle(void* anims, void** lower, void** upper, unsigned char* cop
             o->wounded = (hi / 70) & 1;
         o->busy = (!gun_locomotion(lo) && !hurt_clip(lo)) || (!gun_locomotion(hi) && !hurt_clip(hi));
         motion = o->busy || o->hurt > 0 ? 0 : o->motion;
-        if (motion && o->wounded)
+        // The wounded roll (90) is a redirect to 20 in the stock skeleton.
+        // Start the concrete clip on both layers, regardless of stance.
+        if (motion == 2 && o->pursuit && (hi == 142 || hi == 212))
+            motion = hi; // keep the native two-handed run with a bat or pipe
+        else if (motion && motion != kGunRoll && o->wounded)
             motion += 70;
         started = copies[kChoiceStarts] || copies[kChoiceBytes + kChoiceStarts] || motion != o->playing[0];
-        gun_idle_layer(lower, copies, lo, motion, &o->playing[0], o->lostWeapon);
-        gun_idle_layer(upper, copies + kChoiceBytes, hi, motion, &o->playing[1], o->lostWeapon);
-        if (!o->lostWeapon)
+        previous = o->playing[1];
+        gun_idle_layer(action, copies, lo, motion, &o->playing[0], o->lostWeapon);
+        gun_idle_layer(movement, copies + kChoiceBytes, hi, motion, &o->playing[1], o->lostWeapon);
+        if (motion)
+            o->rootTail = .16f;
+        if (motion == kGunRoll) {
+            o->rollTail = .16f;
+            // Borrow only the visual track. The recovery controller owns
+            // movement and pickup, even if the original choice had events.
+            const float blend = .065f;
+            for (int layer = 0; layer < 2; ++layer) {
+                unsigned char* choice = copies + layer * kChoiceBytes;
+                choice[kChoiceSpeaks] = 0;
+                if (choice[kChoiceStarts]) {
+                    memcpy(choice + kChoiceBlend, &blend, 4);
+                    memcpy(choice + kChoiceTime, &o->roll.clipStart, 4);
+                }
+            }
+        }
+        // Play refreshes the movement curve only when both the clip and
+        // the message track start on layer 1. Use an event-free stand
+        // track so a turn, run or roll cannot replay damage or grant HP.
+        unsigned char* legs = copies + kChoiceBytes;
+        if ((motion || previous) && *movement == legs && legs[kChoiceStarts] && !legs[kChoiceSpeaks])
+            gun_start_messages(legs, 12);
+        if (previous && !motion && hurt_clip(hi) && *movement == legs && config_log())
+            game_log("weapon movement handoff owner %u from %d finish %d", number, previous, hi);
+        if (o->reachPhase)
+            gun_reach_clip(o, action, copies, lo);
+        if (!o->lostWeapon && !o->chaseSerial)
             o->unarmedAnims = NULL;
         if (config_log() && started && o->idleLogs < 40) {
             ++o->idleLogs;
             game_log("weapon idle owner %u lost %d choice %d/%d motion %d chair %d", number, o->lostWeapon, lo, hi,
                      motion, gun_chair(lo) || gun_chair(hi));
         }
+        if (motion == kGunRoll && copies[kChoiceStarts] && config_log()) {
+            game_log("weapon roll start owner %u anims %p time %.3f wounded %d", number, anims,
+                     o->roll.clipStart, o->wounded);
+            return 1;
+        }
         break;
     }
+    return 0;
 }
 
 static int gun_same(struct GunDrop* d) {
@@ -436,6 +608,9 @@ static int gun_same(struct GunDrop* d) {
 }
 
 static void guns_clear(void) {
+    g_swing = NULL;
+    g_swingCount = 0;
+    g_meleeUntil = -1;
     weapon_reset();
     memset(g_drop, 0, sizeof g_drop);
     memset(g_gun_owner, 0, sizeof g_gun_owner);
@@ -459,6 +634,7 @@ static void gun_forget(int i) {
 
 static void __fastcall gun_destroy(void* shot, void* edx) {
     int i;
+    melee_forget(shot);
     if (g_weapon_enabled && g_gun_count)
         for (i = 0; i < WEAPON_SLOTS; i++) {
             if (g_drop[i].shot == shot)
@@ -478,7 +654,10 @@ static int gun_valid(struct GunDrop* d) {
 static void __fastcall gun_pool_clear(void* system, void* edx) {
     // Loading a save can restore the same level with the same room and
     // actor addresses. No previous flight or pickup may survive the load.
-    if (g_weapon_enabled && system == g_gun_system && (unsigned char*)_ReturnAddress() == g_base + 0x25a6d8) {
+    int loading = (unsigned char*)_ReturnAddress() == g_base + 0x25a6d8;
+    if (loading && g_near_enabled)
+        ragdoll_near_reset();
+    if (g_weapon_enabled && system == g_gun_system && loading) {
         int i;
         game_log("weapon load reset %d drops", g_gun_count);
         for (i = 0; i < WEAPON_SLOTS; ++i)
@@ -608,6 +787,8 @@ static void gun_deflect(void* shot, void* room, const float error[3]) {
     wr(velocity, v, sizeof v);
 }
 
+static int gun_explosive(void* shot);
+
 /* This call happens inside CreateProjectile before its first flight. The pool
    can reuse an address. Never identify an item solely by that address. */
 static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* manager, void* room, const float* from,
@@ -617,7 +798,7 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
     struct GunDrop* d;
     unsigned char* type;
     float frame[12], m[12], velocity[3], speed[3];
-    int i, slot = -1, side;
+    int i, slot = -1, side, certain = 1;
     if (g_weapon_enabled && (g_gun_count || q))
         for (i = 0; i < WEAPON_SLOTS; i++) {
             if (g_drop[i].shot == shot)
@@ -628,6 +809,8 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
                 slot = i;
         }
     g_gun_init(shot, edx, owner, manager, room, from, at, axes);
+    if (g_weapon_enabled)
+        melee_track(shot, owner);
     if (q && q->aiming) {
         unsigned source;
         if (owner == q->owner->number && rd_ptr(shot, kShotRoomOff) == room &&
@@ -635,8 +818,12 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
             gun_deflect(shot, room, q->deviation);
         return;
     }
-    if (!q || slot < 0 || q->created || !g_weapon_enabled || owner != q->owner->number ||
+    if (!q || slot < 0 || !g_weapon_enabled || owner != q->owner->number ||
         !(type = rd_ptr(shot, kShotTypeOff)) || !room_frame(room, frame))
+        return;
+    // Both halves of a pair may arrive in a single engine call.
+    if (q->created && (q->disarm || weapon_single(q->id) == q->id ||
+                       !config_hold_weapon_on_death() || g_drop[q->created - 1].type != type))
         return;
     o = q->owner;
     if (q->disarm) {
@@ -644,14 +831,21 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
         memcpy(velocity, q->velocity, 12);
         side = q->side;
     } else {
-        if (!o->death || o->ttl <= 0 || !rd((unsigned char*)shot + kShotAxesOff, m, 48) || !matrix_ok(m) ||
+        // An enemy_m79 item is distinct from a live launcher round, even
+        // when the game reuses the same projectile address and owner.
+        unsigned char harms;
+        if (!o->death || o->ttl <= 0 ||
+            (config_hold_weapon_on_death() && (!rd(type + kTypeHarmsOff, &harms, 1) || harms || gun_explosive(shot) != 0)) ||
+            !rd((unsigned char*)shot + kShotAxesOff, m, 48) || !matrix_ok(m) ||
             !rd((unsigned char*)shot + kShotWayOff, speed, 12))
             return;
         rooms_compose(frame, m, m);
         rooms_direction(frame, speed, velocity);
         side = 0;
         if (o->id != weapon_single(o->id)) {
-            side = gun_distance(m + 9, o->hands[1]) < gun_distance(m + 9, o->hands[0]);
+            float left = gun_distance(m + 9, o->hands[1]), right = gun_distance(m + 9, o->hands[0]);
+            side = left < right;
+            certain = o->bothHands && fabsf(left - right) > .04f && !(o->used & (1 << side));
             if (o->used & (1 << side))
                 side = 1 - side;
         }
@@ -666,6 +860,9 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
     d = &g_drop[slot];
     g_gun_contacts[slot] = NULL;
     d->shot = shot;
+    d->serial = ++g_dropSerial;
+    if (!d->serial)
+        d->serial = ++g_dropSerial;
     d->type = type;
     d->actor = o->actor;
     d->number = owner;
@@ -680,6 +877,11 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
     q->created = slot + 1;
     o->used |= 1 << side;
     ++g_gun_count;
+    if (!q->disarm && config_hold_weapon_on_death()) {
+        int linked = certain && gun_valid(d) && gun_same(d) && weapon_grip(slot, o->actor, q->id, side);
+        game_log("weapon death item %d owner %u frame %d after %.3f s hand %d gap %.3f certain %d grip %d",
+                 slot, owner, g_gun_frame, 8.f - o->ttl, side, gun_distance(m + 9, o->hands[side]), certain, linked);
+    }
     game_log("weapon drop %d %s owner %u id %d hand %d magazine %d projectile %p", slot,
              q->disarm ? "disarmed" : "death", owner, d->id, side, d->ammo, shot);
 }
@@ -692,8 +894,21 @@ static void __fastcall gun_create(void* system, void* edx, void* message, unsign
     g_request = NULL;
     if (g_weapon_enabled)
         g_gun_system = system;
-    if (o && o->id > 0 && rd_ptr(message, 0) == g_base + kCreateMessageVtableRva) {
+    // Each animation emits two CreateProjectileToBone messages, which
+    // need not have the ordinary CreateProjectile message's vtable.
+    if (g_weapon_enabled && o && message) {
+        int swing;
         read_text((char*)message + kCreateName, name, sizeof name);
+        // A late second contact can arrive after this actor drew a gun.
+        swing = melee_type(name);
+        if (swing && (swing != o->id || !melee_reaches(o))) {
+            g_request = save;
+            return;
+        }
+    }
+    if (o && o->id > 0 && rd_ptr(message, 0) == g_base + kCreateMessageVtableRva) {
+        if (!g_weapon_enabled)
+            read_text((char*)message + kCreateName, name, sizeof name);
         if (g_weapon_enabled && o->death && o->ttl > 0 && g_drop_type[o->id] && !_stricmp(name, g_drop_type[o->id])) {
             q.owner = o;
             q.id = o->id;
@@ -740,6 +955,13 @@ static void __fastcall gun_create(void* system, void* edx, void* message, unsign
             }
             if (g_weapon_enabled && o->last_shot[side] != g_gun_frame + 1) {
                 int n = gun_clip(o->arsenal, side);
+                if (o->watchShot) {
+                    float feet[3], player[3];
+                    o->watchShot = 0;
+                    if (gun_alive(o->actor, feet) && gun_alive(g_player, player))
+                        game_log("weapon first ranged shot owner %u id %d distance %.2f", owner, o->id,
+                                 hypotf(player[0] - feet[0], player[2] - feet[2]));
+                }
                 o->hadAmmo = 1;
                 if (n >= 0 && n != o->clip[side])
                     o->ledger[side] = n;
@@ -781,7 +1003,7 @@ static int gun_equip(unsigned char* actor, int id) {
     return game_weapon_id(actor) == id;
 }
 
-static int gun_switch(struct GunOwner* o, int hand, int* replacement) {
+static int gun_switch(struct GunOwner* o, int hand, int closeDisarm, int* replacement) {
     int pair = o->id != weapon_single(o->id), id = 0, saved = 0, reserve = 0;
     unsigned char* pocket = g_pocket(o->arsenal, NULL, o->id);
     if (!pocket || !gun_has(o->arsenal, o->id))
@@ -791,7 +1013,7 @@ static int gun_switch(struct GunOwner* o, int hand, int* replacement) {
         saved = o->ledger[1 - hand];
         if (saved < 0 || !rd(pocket, &reserve, 4))
             return 0;
-    } else
+    } else if (!closeDisarm)
         id = gun_spare(o->arsenal, o->id);
     if (!g_definition(o->arsenal, NULL, id))
         return 0;
@@ -859,21 +1081,56 @@ static int gun_contacted(void* shot) {
     return 0;
 }
 
+// Both a shot-out gun and a holstered gun falling from a dead pursuer
+// need a real level item, independent of the currently equipped weapon.
+static int gun_create_item(struct GunRequest* q) {
+    struct GunRequest* save = g_request;
+    unsigned char message[0x60] = {0}, *system, *room = rd_ptr(q->owner->actor, kRoomOff);
+    float frame[12], inverse[12], local[12];
+    int amount = 1;
+    system = g_gun_ray.shot ? rd_ptr(g_gun_ray.shot, kShotSystemOff) : g_gun_system;
+    if (g_gun_count >= WEAPON_SLOTS || !system ||
+        rd_ptr(rd_ptr(system, 0), 0x2c) != (unsigned char*)g_create_projectile ||
+        !room_frame(room, frame) || !rooms_invert(frame, inverse))
+        return 0;
+    rooms_compose(inverse, q->pose, local);
+    if (!matrix_ok(local))
+        return 0;
+    // CreateProjectile reads an inline name, count and the current time.
+    // Its constructor defaults the trailing option to true.
+    *(void**)message = g_base + kCreateMessageVtableRva;
+    if (g_gun_ray.time)
+        rd(g_gun_ray.time, message + 0x11, 0x1c);
+    strcpy_s((char*)message + kCreateName, 28, g_drop_type[q->id]);
+    memcpy(message + kCreateCount, &amount, 4);
+    message[0x50] = 1;
+    g_gun_system = system;
+    g_request = q;
+    __try {
+        g_gun_create(system, NULL, message, q->owner->number, room, local + 9, local + 9, local, NULL);
+    } __finally {
+        g_request = save;
+    }
+    return q->created;
+}
+
+static int gun_close(const float feet[3], const float player[3], const float* hand) {
+    if (!g_parse_actor || !g_send_pickup || !g_free_pickup || fabsf(feet[1] - player[1]) > 1.25f)
+        return 0;
+    return hypotf(feet[0] - player[0], feet[2] - player[2]) <= 3.f ||
+           (hand && hypotf(hand[0] - feet[0], hand[2] - feet[2]) <= 1.25f &&
+            hypotf(hand[0] - player[0], hand[2] - player[2]) <= 3.f);
+}
+
 static int gun_release(void* actor, int side) {
     struct GunOwner* o;
-    struct GunRequest q = {0}, *save = g_request;
-    unsigned char message[0x60] = {0}, *system, *room;
-    float frame[12], inverse[12], local[12];
-    int id, replacement = 0, amount = 1;
+    struct GunRequest q = {0};
+    float feet[3], player[3];
+    int id, replacement = 0, closeDisarm;
     if (g_gun_count >= WEAPON_SLOTS || !(o = gun_record(actor)))
         return 0;
     id = weapon_single(o->id);
     if (!g_drop_type[id] || !gun_has(o->arsenal, o->id))
-        return 0;
-    room = rd_ptr(actor, kRoomOff);
-    system = g_gun_ray.shot ? rd_ptr(g_gun_ray.shot, kShotSystemOff) : g_gun_system;
-    if (!system || rd_ptr(rd_ptr(system, 0), 0x2c) != (unsigned char*)g_create_projectile ||
-        !room_frame(room, frame) || !rooms_invert(frame, inverse))
         return 0;
     gun_mounts(actor, o->hands);
     for (int h = 0; h < 2; ++h)
@@ -889,38 +1146,32 @@ static int gun_release(void* actor, int side) {
     else if (!bone_matrix(actor, q.side ? "Hand-L" : "Gun", q.pose) && !character_place(actor, q.pose))
         return 0;
     memcpy(q.pose + 9, o->hands[q.side], 12);
-    rooms_compose(inverse, q.pose, local);
-    if (!matrix_ok(local))
-        return 0;
     q.velocity[0] = g_gun_ray.dir[0] * 4.f;
     q.velocity[1] = 2.15f + g_gun_ray.dir[1] * 2.f;
     q.velocity[2] = g_gun_ray.dir[2] * 4.f;
-    // CreateProjectile reads an inline name, count and the current time.
-    // Its constructor defaults the trailing option to true.
-    *(void**)message = g_base + kCreateMessageVtableRva;
-    if (g_gun_ray.time)
-        rd(g_gun_ray.time, message + 0x11, 0x1c);
-    strcpy_s((char*)message + kCreateName, 28, g_drop_type[id]);
-    memcpy(message + kCreateCount, &amount, 4);
-    message[0x50] = 1;
-    g_request = &q;
-    __try {
-        g_gun_create(system, NULL, message, o->number, room, local + 9, local + 9, local, NULL);
-    } __finally {
-        g_request = save;
-    }
-    if (!q.created)
+    if (!gun_create_item(&q))
         return 0;
-    if (!gun_switch(o, q.side, &replacement)) {
+    // Remember close contact even if a stagger pushes the owner away.
+    // A surviving pistol always stays in the hand.
+    closeDisarm = id == o->id && gun_alive(actor, feet) && gun_alive(g_player, player) &&
+                  gun_close(feet, player, q.pose + 9);
+    if (!gun_switch(o, q.side, closeDisarm, &replacement)) {
         g_expire(g_drop[q.created - 1].shot, NULL, 1);
         gun_forget(q.created - 1);
         return 0;
     }
-    g_drop[q.created - 1].recover = !replacement;
+    // A close-range attacker must not catch the gun on its first bounce.
+    g_drop[q.created - 1].recover = !replacement && !closeDisarm;
     game_log("weapon disarm owner %u side %d remaining id %d", o->number, q.side, replacement);
     o = gun_record(actor);
-    if (o && !replacement && !o->id)
+    if (o && !replacement && !o->id) {
         gun_lost(o, id);
+        o->disarmed = 1;
+        if (closeDisarm) {
+            o->closeDisarm = 1;
+            o->delay = 0;
+        }
+    }
     if (o && replacement == id && !o->clip[0])
         o->hadAmmo = 1; // the other pistol survived, but it may be empty
     if (replacement && replacement != id)
@@ -1191,6 +1442,55 @@ static void gun_feedback(int id, int full) {
     game_log("weapon feedback id %d full %d sound %d hud %d", id, full, sound, hud);
 }
 
+// Each physical item represents one loaded firearm, even for paired guns.
+static int gun_single_firearm(int id) {
+    return id >= 3 && id <= 15 && id != 12 && id != 13 && id == weapon_single(id);
+}
+
+static int gun_can_carry(int id, int rounds) {
+    return gun_single_firearm(id) && rounds > 0 && rounds <= 512;
+}
+
+// Give the gun and equip it in the same tick as the ranged combat command.
+// The game's weapon selector can see any gun in the arsenal immediately.
+static int gun_draw_pickup(void* actor, int id, int rounds) {
+    void* a = gun_arsenal(actor);
+    unsigned char *p, infinite;
+    int spare, dual = weapon_pair(id), grant, hand, selected;
+    if (!a || !gun_can_carry(id, rounds) || !(p = g_pocket(a, NULL, id)) ||
+        !rd(p, &spare, 4) || spare < 0 || !rd(p + kInfiniteAmmo, &infinite, 1) || infinite > 1)
+        return 0;
+    hand = dual && gun_has(a, id);
+    selected = hand ? dual : id;
+    if (!g_definition(a, NULL, selected))
+        return 0;
+    grant = !gun_has(a, selected);
+    if (grant)
+        g_give(p, NULL, selected, 1);
+    if (!gun_has(a, selected) || !gun_equip(actor, selected)) {
+        if (grant)
+            g_give(p, NULL, selected, 0);
+        return 0;
+    }
+    if (hand) {
+        // Equip may fill both guns from the shared pocket. Only the
+        // holstered pistol draws on it. The drop brings its own clip.
+        int first = gun_clip(a, 0);
+        if (first < 0)
+            return 0;
+        if (!infinite) {
+            if (first > spare)
+                first = spare;
+            spare -= first;
+        }
+        if (!first)
+            hand = 0; // keep the only loaded pistol in the firing hand
+        if (!gun_load_clip(a, 1 - hand, first))
+            return 0;
+    }
+    return wr(p, &spare, 4) && gun_load_clip(a, hand, rounds);
+}
+
 /* Return rounds once. The normal level item scripts grant fixed ammunition
    even for empty clips, so they must not be replayed after this transfer. */
 static int gun_receive(struct GunDrop* d, void* actor) {
@@ -1198,11 +1498,38 @@ static int gun_receive(struct GunDrop* d, void* actor) {
     int id = d->id, dual = weapon_pair(id), newGun, pair, spare, limit, active, rounds, used = 0;
     if (d->retired || !a || !(p = g_pocket(a, NULL, id)))
         return 0;
+    active = game_weapon_id(actor);
+    if (actor != g_player) {
+        unsigned receiver = 0;
+        if (gun_can_carry(id, d->ammo)) {
+            if (!gun_draw_pickup(actor, id, d->ammo))
+                return 0;
+        } else {
+            // Only the original owner can recover an empty gun. Keep
+            // the magazine the native equip loaded from his own reserve.
+            if (active || d->ammo || d->actor != actor || !d->recover || !gun_single_firearm(id) ||
+                gun_reserve(a, id) != 1 ||
+                !g_definition(a, NULL, id))
+                return 0;
+            int grant = !gun_has(a, id);
+            if (grant)
+                g_give(p, NULL, id, 1);
+            if (!gun_has(a, id) || !gun_equip(actor, id)) {
+                if (grant)
+                    g_give(p, NULL, id, 0);
+                return 0;
+            }
+        }
+        gun_number(actor, &receiver);
+        game_log("weapon pickup %s id %d magazine %d owner %u receiver %u after %.3f game seconds active %d clip %d",
+                 actor == d->actor ? "owner" : "enemy", id, d->ammo, d->number, receiver, d->age,
+                 game_weapon_id(actor), gun_clip(a, 0));
+        return 1;
+    }
     if (!rd(p, &spare, 4) || !rd(p + 8, &limit, 4) || spare < 0 || limit < 0 || limit > 100000)
         return 0;
     newGun = !gun_has(a, id);
     pair = !newGun && dual && !gun_has(a, dual);
-    active = game_weapon_id(actor);
     if (weapon_single(active) == id) {
         int first = gun_clip(a, 0), second = active == dual ? gun_clip(a, 1) : 0;
         if (first < 0 || second < 0)
@@ -1210,7 +1537,7 @@ static int gun_receive(struct GunDrop* d, void* actor) {
         used = first + second;
     }
     rounds = d->ammo;
-    if (actor == g_player) {
+    {
         int freeRounds = limit - spare - used;
         if (rounds > freeRounds)
             rounds = freeRounds > 0 ? freeRounds : 0;
@@ -1232,19 +1559,15 @@ static int gun_receive(struct GunDrop* d, void* actor) {
         g_give(p, NULL, dual, 1);
     if (!gun_has(a, pair ? dual : id))
         return 0;
-    if (actor != g_player || !active) {
-        if (!gun_equip(actor, pair ? dual : id))
-            return 0;
-        if (!wr(p, &spare, 4))
-            return 0;
-        if (!gun_load_clip(a, pair ? 1 : 0, rounds))
+    if (!active) {
+        if (!gun_equip(actor, pair ? dual : id) || !wr(p, &spare, 4) || !gun_load_clip(a, pair, rounds))
             return 0;
     } else if (rounds) {
         spare += rounds;
         if (!wr(p, &spare, 4))
             return 0;
     }
-    if (actor == g_player) {
+    {
         int now = 0;
         if (!rd(p, &now, 4) || now != spare || (!active && gun_clip(a, pair ? 1 : 0) != rounds)) {
             game_log("weapon inventory unconfirmed id %d expected %d got %d", id, spare, now);
@@ -1257,13 +1580,90 @@ static int gun_receive(struct GunDrop* d, void* actor) {
     {
         unsigned receiver = 0;
         gun_number(actor, &receiver);
-        game_log("weapon pickup %s id %d magazine %d taken %d owner %u receiver %u after %.3f game seconds",
-                 actor == g_player   ? "player"
-                 : actor == d->actor ? "owner"
-                                     : "enemy",
+        game_log("weapon pickup player id %d magazine %d taken %d owner %u receiver %u after %.3f game seconds",
                  id, d->ammo, rounds, d->number, receiver, d->age);
     }
     return 1;
+}
+
+// Avoid overlapping forced forward rolls. Other runners keep approaching
+// their own items and can roll once the first actor has blended out.
+static int gun_roll_busy(const struct GunOwner* o) {
+    for (int i = 0; i < kMen; ++i) {
+        const struct GunOwner* other = &g_gun_owner[i];
+        if (other != o && other->actor && !other->death && g_gun_frame - other->seen <= 2 &&
+            (other->motion == kGunRoll || other->rollTail > 0))
+            return 1;
+    }
+    return 0;
+}
+
+// Commit once, on a straight final stretch. The weapon must have landed
+// even when the runner is its original owner and could catch it in flight.
+static int gun_start_roll(int slot, struct GunOwner* o, const float player[3], const float dir[3],
+                          const float back[12], const float place[12], float step, float dt) {
+    struct GunDrop* d = &g_drop[slot];
+    float pose[12], end[3], local[3], turn[12], dx, dz, distance, reach;
+    if (o->roll.serial || o->motion != 2 || o->speed < 2.f || d->runner != o || !d->serial ||
+        o->playing[0] % 70 != 2 || o->playing[1] % 70 != 2 || (o->roll.retry -= dt) > 0 ||
+        !weapon_pose(slot, pose))
+        return 0;
+    dx = pose[9] - o->start[0];
+    dz = pose[11] - o->start[2];
+    distance = hypotf(dx, dz);
+    if (distance < 1.9f || distance > 3.55f || dx * dir[0] + dz * dir[2] < .998f * distance)
+        return 0;
+    o->roll.retry = .10f;
+    if (gun_roll_busy(o) || !weapon_grounded(slot) || !weapon_accessible(slot, o->start) || game_boss(o->actor))
+        return 0;
+    end[0] = pose[9];
+    end[1] = o->start[1] + kStands;
+    end[2] = pose[11];
+    rooms_point(back, end, local);
+    end[1] = o->start[1];
+    if (room_after(o->startRoom, place + 9, local, turn) != o->startRoom || !room_holds(o->startRoom, local) ||
+        !weapon_roll_clear(slot, model_of(o->skeleton), o->start, end, player, 1))
+        return 0;
+    o->roll.serial = d->serial;
+    o->roll.room = o->startRoom;
+    o->roll.remaining = distance - step - .30f;
+    // Skip part of the wind-up on short runs so the hands reach the
+    // pickup radius near the end of the tumble, around frame 31 at 30 Hz.
+    reach = distance - step - .72f;
+    o->roll.speed = fminf(4.65f, reach / .30f);
+    o->roll.clipStart = fminf(.69f, 1.03f - reach / o->roll.speed);
+    return 1;
+}
+
+// Keep the initial heading. A bounced or replaced gun cannot redirect a
+// roll, and a door or another character can still interrupt it mid-step.
+static float gun_roll_step(int slot, struct GunOwner* o, const float player[3], float dt, float dir[3]) {
+    float pose[12], next[3], dx, dz, ahead, step;
+    if (o->roll.room != o->startRoom || o->roll.serial != g_drop[slot].serial ||
+        o->playing[0] % 70 != kGunRoll || o->playing[1] % 70 != kGunRoll ||
+        !weapon_pose(slot, pose))
+        return 0;
+    dir[0] = sinf(o->heading);
+    dir[1] = 0;
+    dir[2] = cosf(o->heading);
+    dx = pose[9] - o->start[0];
+    dz = pose[11] - o->start[2];
+    // A small bounce can briefly exceed weapon_grounded's speed limit.
+    // Bound displacement from the original landing spot instead.
+    ahead = dx * dir[0] + dz * dir[2] - .30f;
+    if (fabsf(dx * dir[2] - dz * dir[0]) > .35f || fabsf(ahead - o->roll.remaining) > .45f ||
+        fabsf(pose[10] - o->start[1]) > .35f)
+        return 0;
+    step = fminf(o->roll.speed * dt, fminf(o->roll.remaining, ahead));
+    if (step <= 0)
+        return 0;
+    next[0] = o->start[0] + step * dir[0];
+    next[1] = o->start[1];
+    next[2] = o->start[2] + step * dir[2];
+    if (!weapon_roll_clear(slot, model_of(o->skeleton), o->start, next, player, 0))
+        return 0;
+    o->roll.remaining -= step;
+    return step;
 }
 
 // The combat AI turns back to Max every tick. Keep a heading in world space
@@ -1284,19 +1684,42 @@ static int gun_run(int slot, struct GunOwner* o, const float feet[3], const floa
     drift = gun_distance(o->start, feet);
     if (drift > fminf(.12f, .01f + 4.5f * dt) || fabsf(feet[1] - o->start[1]) > .055f) {
         if (config_log() && o->diagnostics++ < 12)
-            game_log("weapon step yielded owner %u native %.3f dt %.4f", o->number, drift, dt);
+            game_log("weapon step yielded owner %u native %.3f dt %.4f dy %.3f motion %d tail %.3f",
+                     o->number, drift, dt, feet[1] - o->start[1], o->motion, o->rootTail);
         return 0;
     }
     rooms_compose(frame, place, world);
-    yaw = o->motion ? o->heading : atan2f(world[6], world[8]);
-    if (!weapon_route(slot, o->start, player, retreat, dir))
-        return 0;
-    angle = atan2f(dir[0], dir[2]) - yaw;
-    angle = atan2f(sinf(angle), cosf(angle));
-    // Let a runner correct a small error without alternating between a
-    // stationary turn and a run when the gun bounces or rolls sideways.
-    motion = fabsf(angle) > limit + (o->motion == 2 ? .14f : 0) ? (angle < 0 ? 10 : 11) : 2;
-    yaw += fmaxf(-limit, fminf(limit, angle));
+    // On interruption the AI is already facing Max again. Keep the
+    // runner's heading for one tick if he still pursues the same gun.
+    yaw = o->motion || (!retreat && o->roll.serial && o->roll.serial == g_drop[slot].serial &&
+                        o->roll.room == room && o->roll.resumeFrame == g_gun_frame)
+              ? o->heading : atan2f(world[6], world[8]);
+    if (o->motion == kGunRoll) {
+        if (retreat)
+            return 0;
+        step = gun_roll_step(slot, o, player, dt, dir);
+        if (step <= 0) {
+            o->roll.resumeFrame = g_gun_frame + 1;
+            return 0;
+        }
+        motion = kGunRoll;
+    } else {
+        if (!weapon_route(slot, o->start, player, retreat, dir))
+            return 0;
+        angle = atan2f(dir[0], dir[2]) - yaw;
+        angle = atan2f(sinf(angle), cosf(angle));
+        // Let a runner correct a small error without alternating between a
+        // stationary turn and a run when the gun bounces or rolls sideways.
+        motion = fabsf(angle) > limit + (o->motion == 2 ? .14f : 0) ? (angle < 0 ? 10 : 11) : 2;
+        yaw += fmaxf(-limit, fminf(limit, angle));
+        // The animation selector runs before steering. Wait for the
+        // legs to leave the turn before applying a forward step.
+        speed = motion == 2 && o->playing[1] % 70 == 2 ? (o->wounded ? 2.53f : 3.f) : 0;
+        o->speed = fminf(speed, (o->motion == 2 ? o->speed : 0) + dt * 15.f);
+        step = dt * o->speed;
+        if (!retreat && fabsf(angle) <= limit && gun_start_roll(slot, o, player, dir, back, place, step, dt))
+            motion = kGunRoll;
+    }
     c = cosf(yaw);
     s = sinf(yaw);
     world[0] = world[8] = c;
@@ -1304,13 +1727,13 @@ static int gun_run(int slot, struct GunOwner* o, const float feet[3], const floa
     world[6] = s;
     world[1] = world[3] = world[5] = world[7] = 0;
     world[4] = 1;
-    speed = motion == 2 ? (o->wounded ? 2.53f : 3.f) : 0;
-    o->speed = fminf(speed, (o->motion == 2 ? o->speed : 0) + dt * 15.f);
-    step = dt * o->speed;
     world[9] = o->start[0] + step * dir[0];
     world[11] = o->start[2] + step * dir[2];
     correction = hypotf(world[9] - feet[0], world[11] - feet[2]);
-    if (correction > .14f) {
+    if (o->motion == kGunRoll) {
+        if (correction > .22f)
+            return 0;
+    } else if (correction > .14f) {
         float factor = .14f / correction;
         world[9] = feet[0] + (world[9] - feet[0]) * factor;
         world[11] = feet[2] + (world[11] - feet[2]) * factor;
@@ -1352,8 +1775,11 @@ static int gun_empty(const struct GunOwner* o) {
 }
 
 static void gun_end_search(struct GunOwner* o) {
+    memset(&o->roll, 0, sizeof o->roll);
+    o->reachPhase = 0;
+    o->reachElapsed = 0;
     o->empty = o->noGun = o->delay = o->search = o->retry = 0;
-    o->lostWeapon = o->goal = o->avoid = o->motion = 0;
+    o->lostWeapon = o->disarmed = o->closeDisarm = o->goal = o->avoid = o->motion = 0;
     if (!o->playing[0] && !o->playing[1])
         o->unarmedAnims = NULL;
 }
@@ -1392,26 +1818,34 @@ static int gun_melee_id(void* arsenal) {
 // Use the same actor-local "this" binding as the skin's OnInit messages.
 // The sender alone does not select a recipient. A null destination would
 // broadcast the message. Verify both parts of the resolved ID before equip.
-static int gun_melee(struct GunOwner* o) {
-    unsigned sender[2], number, type;
-    unsigned char *message, *pocket, yes = 1, infinite;
-    int id, owned, ok = 0;
+static void* gun_combat_message(const struct GunOwner* o, const char* text, unsigned sender[2]) {
+    unsigned number, type;
+    unsigned char *message, *dest;
     if (!g_parse_actor || !g_send_pickup || !g_free_pickup ||
-        !rd((unsigned char*)o->actor + kIdOff, sender, sizeof sender) || sender[0] != o->number)
-        return 0;
-    id = gun_melee_id(o->arsenal);
+        !rd((unsigned char*)o->actor + kIdOff, sender, 2 * sizeof *sender) || sender[0] != o->number)
+        return NULL;
+    message = g_parse_actor(text, (unsigned char*)o->actor + kActorNames, "MaxDynamics");
+    if (!message)
+        return NULL;
+    dest = rd_ptr(message, 8);
+    if (dest && rd(dest, &type, 4) && type == sender[1] &&
+        rd(message + 12, &number, 4) && number == sender[0])
+        return message;
+    g_free_pickup(message, NULL);
+    return NULL;
+}
+
+static int gun_melee(struct GunOwner* o) {
+    unsigned sender[2];
+    unsigned char *message, *pocket, yes = 1, infinite;
+    int id = gun_melee_id(o->arsenal), owned, ok = 0, reached = o->reachPhase == kReaching;
     if (!g_definition(o->arsenal, NULL, id) || !(pocket = g_pocket(o->arsenal, NULL, id)) ||
         !rd(pocket + kInfiniteAmmo, &infinite, 1))
         return 0;
-    message = g_parse_actor("this->C_SetStateMachine( MeleeCombat );",
-                            (unsigned char*)o->actor + kActorNames, "MaxDynamics");
+    message = gun_combat_message(o, "this->C_SetStateMachine( MeleeCombat );", sender);
     if (!message)
         return 0;
     __try {
-        unsigned char* dest = rd_ptr(message, 8);
-        if (!dest || !rd(dest, &type, 4) || type != sender[1] ||
-            !rd(message + 12, &number, 4) || number != sender[0])
-            __leave;
         owned = gun_has(o->arsenal, id);
         if (!owned)
             g_give(pocket, NULL, id, 1);
@@ -1429,11 +1863,46 @@ static int gun_melee(struct GunOwner* o) {
         g_free_pickup(message, NULL);
     }
     if (ok) {
-        game_log("weapon melee owner %u lost %d equipped %s", o->number, o->lostWeapon,
-                 id == kPipe ? "leadpipe" : "baseballbat");
-        gun_queue_draw(gun_record(o->actor), id);
+        game_log("weapon melee owner %u lost %d equipped %s reach %.3f", o->number, o->lostWeapon,
+                 id == kPipe ? "leadpipe" : "baseballbat", o->reachElapsed);
+        gun_end_search(o);
+        o = gun_record(o->actor);
+        gun_queue_draw(o, id);
+        if (reached && o && o->id == id) {
+            o->reachPhase = kDrawMelee;
+            o->unarmedAnims = rd_ptr(o->actor, kAnimsOff);
+            g_unarmed = 1;
+        }
+        // Never replace a level script's own melee state or a boss routine.
+        if (o && o->id == id && !game_boss(o->actor)) {
+            o->pursuit = 1;
+            o->pendingMelee = 0;
+            if (!o->melee.id) {
+                o->melee.id = id;
+                o->melee.owned = owned;
+                o->melee.infinite = infinite;
+            }
+        }
     }
     return ok;
+}
+
+// Do not put an item into the visible hand until it has reached the
+// jacket. Only count game time after the actual playback callback.
+static int gun_prepare_melee(struct GunOwner* o, float dt) {
+    if (!o->id && o->unarmedAnims && g_play) {
+        if (!o->reachPhase) {
+            o->reachPhase = kReachRequested;
+            o->goal = 0;
+            return 1;
+        }
+        if (o->reachPhase == kReachRequested || o->reachStart == g_gun_frame)
+            return 1;
+        o->reachElapsed += dt;
+        if (o->reachElapsed < kReachDuration)
+            return 1;
+    }
+    return gun_melee(o);
 }
 
 static int gun_stalled(struct GunOwner* o, float distance, float dt) {
@@ -1457,6 +1926,8 @@ static int gun_claimed(struct GunDrop* d, int slot) {
            (d->age < 1.15f || (owner->goal == slot + 1 && (owner->motion || owner->hurt > 0)));
 }
 
+static int chase_draw(struct GunOwner* o);
+
 // Only real enemy drops enter g_drop. Reevaluate nearby alternatives at
 // intervals, but check a moving target and its reservation on every frame.
 static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
@@ -1465,17 +1936,48 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
     int i, goal = 0, fallback = -1, scan, nearby = 0;
     if (g_gun_frame - o->seen > 3 || !gun_number(o->actor, &number) || number != o->number ||
         !gun_enemy(o->actor) || gun_arsenal(o->actor) != o->arsenal || skeleton_of(o->actor) != o->skeleton ||
-        !gun_alive(o->actor, feet) || game_weapon_id(o->actor) != o->id || ragdoll_downed(o->actor) ||
-        gun_reacting(o->actor) || o->busy)
+        !gun_alive(o->actor, feet) || game_weapon_id(o->actor) != o->id)
         return 0;
-    if ((o->delay -= dt) > 0 || o->hurt > 0)
+    if (o->disarmed && !o->closeDisarm && gun_close(feet, player, NULL)) {
+        o->closeDisarm = 1;
+        o->delay = 0;
+        o->goal = 0;
+        for (i = 0; i < WEAPON_SLOTS; ++i)
+            if (gun_owner_drop(&g_drop[i], o))
+                g_drop[i].recover = 0;
+        game_log("weapon close disarm owner %u cancelled search", number);
+    }
+    if (ragdoll_downed(o->actor) || gun_reacting(o->actor) || o->busy || (o->delay -= dt) > 0 || o->hurt > 0) {
+        if (o->reachPhase == kReaching)
+            o->reachPhase = kReachRequested;
         return 0;
+    }
     if (!o->ticked)
-        return o->motion;
+        return o->motion == kGunRoll ? 0 : o->motion;
+    // Retry a failed command without running back to the dropped gun.
+    if (o->closeDisarm || o->reachPhase) {
+        if (!gun_prepare_melee(o, dt)) {
+            o->reachPhase = 0;
+            int spare = gun_spare(o->arsenal, o->id);
+            if (spare && gun_equip(o->actor, spare))
+                gun_queue_draw(gun_record(o->actor), spare);
+            else
+                o->delay = .35f;
+        }
+        return 0;
+    }
     if ((o->retry -= dt) <= 0)
         o->avoid = 0;
     scan = (o->search -= dt) <= 0;
     if (scan) {
+        if (o->stowedId && chase_draw(o)) {
+            struct GunOwner* armed = gun_record(o->actor);
+            if (armed) {
+                gun_end_search(armed);
+                gun_queue_draw(armed, armed->id);
+            }
+            return 0;
+        }
         int spare = gun_spare(o->arsenal, o->id);
         if (spare) {
             if (gun_equip(o->actor, spare))
@@ -1489,12 +1991,14 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
         struct GunDrop* d = &g_drop[i];
         float dist, score;
         int own = gun_owner_drop(d, o);
+        if (d->shot && !gun_single_firearm(d->id))
+            continue;
         if (own) {
             if (!d->retired && !d->ammo && gun_reserve(o->arsenal, d->id) != 1)
                 continue;
             fallback = i;
         }
-        if (!d->shot || d->runner || i + 1 == o->avoid || (!own && !scan && o->goal != i + 1) ||
+        if (!d->shot || d->runner || weapon_gripped(i) || i + 1 == o->avoid || (!own && !scan && o->goal != i + 1) ||
             !gun_valid(d) || rd_ptr(d->shot, kShotRoomOff) != rd_ptr(o->actor, kRoomOff) || !weapon_pose(i, pose))
             continue;
         dist = gun_distance(feet, pose + 9);
@@ -1502,7 +2006,8 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
         if (dist > 8.f || score >= best)
             continue;
         nearby = 1;
-        if (!own && (!d->ammo || gun_claimed(d, i) || !weapon_grounded(i) ||
+        if (!own && (!d->ammo || gun_claimed(d, i) ||
+                     (!(o->motion == kGunRoll && o->roll.serial == d->serial) && !weapon_grounded(i)) ||
                      !g_definition(o->arsenal, NULL, d->id) || (scan && !weapon_accessible(i, feet))))
             continue;
         goal = i + 1;
@@ -1548,7 +2053,7 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
     // Commit only after a fresh scan, never between two pickup checks.
     o->noGun += dt;
     if (scan && o->noGun >= (nearby ? 2.25f : .65f)) {
-        if (!gun_melee(o)) {
+        if (!gun_prepare_melee(o, dt)) {
             game_log("weapon melee unavailable owner %u", o->number);
             o->noGun = 0;
             o->delay = 2.f;
@@ -1567,6 +2072,8 @@ static int gun_seek(struct GunOwner* o, const float player[3], float dt) {
     }
     return 0;
 }
+
+#include "chase_game.inl"
 
 static void gun_update(int i, float dt) {
     struct GunDrop* d = &g_drop[i];
@@ -1599,12 +2106,13 @@ static void gun_update(int i, float dt) {
             memcpy(d->previous, at, 12);
         ownerT = weapon_reach(i, 1, d->previous, at);
     }
-    if (runner && (!ownerAlive || runner->actor != d->actor) && game_weapon_id(runner->actor) == runner->id &&
+    if (runner && !runner->pursuit && (!ownerAlive || runner->actor != d->actor) &&
+        game_weapon_id(runner->actor) == runner->id &&
         (!runner->id || gun_empty(runner)) && d->ammo > 0 &&
         rd_ptr(d->shot, kShotRoomOff) == rd_ptr(runner->actor, kRoomOff) && weapon_grounded(i)) {
         float feet[3];
         if (gun_alive(runner->actor, feet) && gun_distance(feet, pose + 9) < 1.5f && weapon_accessible(i, feet)) {
-            float t = weapon_reach(i, 0, feet, feet);
+            float t = weapon_reach(i, 0, runner->motion == kGunRoll ? runner->start : feet, feet);
             if (t < ownerT) {
                 ownerT = t;
                 npc = runner->actor;
@@ -1640,16 +2148,27 @@ static void gun_update(int i, float dt) {
         who = 2;
     else if (maxT <= 1 && maxT > ownerT && gun_receive(d, g_player))
         who = 1;
+    else if (runner && runner->pursuit && maxAlive && chase_pickup(i, runner, pose, player)) {
+        npc = runner->actor;
+        who = 3;
+    }
     if (who) {
-        if (who == 2) {
+        if (who >= 2) {
             int j;
             struct GunOwner* armed = gun_record(npc);
             if (armed && armed->lostWeapon)
                 gun_end_search(armed); // a pickup can refill the same weapon ID
+            if (armed && who == 2 && armed->id >= 3) {
+                gun_queue_draw(armed, armed->id);
+                armed->watchShot = config_log();
+            }
             for (j = 0; j < WEAPON_SLOTS; ++j)
                 if (g_drop[j].actor == npc)
                     g_drop[j].recover = 0;
         }
+        // The inventory transfer succeeded. Failed attempts, including
+        // a full reserve, must leave the same object attached and available.
+        weapon_release(i);
         g_expire(d->shot, NULL, 1);
         if ((who == 1 || npc != d->actor) && ownerAlive && !game_weapon_id(d->actor)) {
             d->retired = 1;
@@ -1670,7 +2189,7 @@ static void gun_update(int i, float dt) {
 }
 
 static void guns_frame(float dt) {
-    int i;
+    int i, pursuit = 0;
     float player[3];
     int canRun = g_unarmed && gun_alive(g_player, player);
     ++g_gun_frame;
@@ -1685,6 +2204,15 @@ static void guns_frame(float dt) {
         for (int h = 0; h < 2; ++h)
             if (o->gripWindow[h] > 0)
                 o->gripWindow[h] -= dt;
+        // A pickup can clear motion and both animation overrides before
+        // the engine commits its final root displacement for this tick.
+        if (o->rollTail > 0)
+            o->rollTail -= dt;
+        if (o->rootTail > 0) {
+            if (o->ticked && !o->motion && o->seen == g_gun_frame - 1)
+                guns_finish_actor(o, o->actor);
+            o->rootTail -= dt;
+        }
         if (o->hadAmmo && (!o->clip[0] || o->empty > 0) && !o->death && o->seen == g_gun_frame - 1) {
             __try {
                 gun_check_ammo(o, dt);
@@ -1694,7 +2222,10 @@ static void guns_frame(float dt) {
                 game_log("weapon reserve unavailable owner %u", o->number);
             }
         }
-        if (o->unarmedAnims || o->lostWeapon) {
+        if (o->pursuit) {
+            if (o->ticked || o->chaseSerial || o->unarmedAnims)
+                pursuit = 1;
+        } else if (o->unarmedAnims || o->lostWeapon) {
             g_unarmed = 1;
             if (o->hurt > 0)
                 o->hurt -= dt;
@@ -1708,8 +2239,9 @@ static void guns_frame(float dt) {
                 o->lostWeapon = 0;
                 game_log("weapon seek unavailable owner %u", o->number);
             }
-            o->ticked = 0;
         }
+        if (!o->pursuit)
+            o->ticked = 0;
         if (g_gun_owner[i].death && g_gun_owner[i].ttl > 0)
             g_gun_owner[i].ttl -= dt;
         if (g_gun_owner[i].draw > 0) {
@@ -1717,6 +2249,25 @@ static void guns_frame(float dt) {
                 ++g_queued_draws;
             else
                 game_log("weapon draw expired owner %u", g_gun_owner[i].number);
+        }
+    }
+    // Let ordinary recovery claim its gun before an armed pursuer looks.
+    if (pursuit) {
+        int alive = canRun || gun_alive(g_player, player);
+        for (i = 0; i < kMen; ++i) {
+            struct GunOwner* o = &g_gun_owner[i];
+            if (!o->pursuit)
+                continue;
+            __try {
+                chase_tick(o, alive ? player : NULL, dt);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                chase_stop(o);
+                o->pursuit = 0;
+                game_log("weapon chase unavailable owner %u", o->number);
+            }
+            if (o->unarmedAnims)
+                g_unarmed = 1;
+            o->ticked = 0;
         }
     }
     for (i = 0; i < WEAPON_SLOTS; i++)
@@ -1746,6 +2297,12 @@ static int guns_install_fire(void) {
     return g_gun_fire_ready;
 }
 
+static int install_pool_clear(void) {
+    static const unsigned char pool[] = {0x56, 0x57, 0x8b, 0xf9, 0x8b, 0x47, 0x08,
+                                         0x8b, 0x48, 0x04, 0x33, 0xf6, 0x85, 0xc9};
+    return install_hook(find_sig(0x25a9e0, pool, sizeof pool), (void*)gun_pool_clear, (void**)&g_gun_pool_clear);
+}
+
 static int guns_install(void) {
     static const unsigned char choose[] = {0x51, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x32,
                                            0xdb, 0xc7, 0x44, 0x24, 0x0c, 0,    0};
@@ -1754,8 +2311,6 @@ static int guns_install(void) {
     static const unsigned char send[] = {0x6a, 0xff, 0x68, 0x69, 0xcb, 0x79, 0, 0x64, 0xa1, 0, 0, 0, 0, 0x50};
     static const unsigned char release[] = {0x85, 0xc9, 0x74, 0x0e, 0x8b, 0x41, 0x04,
                                             0x8b, 0x40, 0x08, 0x8b, 0x10, 0x51, 0x8b};
-    static const unsigned char pool[] = {0x56, 0x57, 0x8b, 0xf9, 0x8b, 0x47, 0x08,
-                                         0x8b, 0x48, 0x04, 0x33, 0xf6, 0x85, 0xc9};
     static const unsigned char def[] = {0x8b, 0x44, 0x24, 0x04, 0x57, 0x8b, 0xf9, 0x50, 0x8d, 0x4c, 0x24, 0x0c};
     static const unsigned char owns[] = {0x83, 0xec, 0x08, 0x56, 0x57, 0x8b, 0xf9, 0x8d, 0x44, 0x24, 0x14};
     static const unsigned char give[] = {0x83, 0xec, 0x58, 0x8b, 0x15, 0x14, 0x73, 0x8b, 0x00, 0x55, 0x56};
@@ -1775,7 +2330,6 @@ static int guns_install(void) {
     return g_pocket && g_definition && g_owned && g_give && g_equip && g_expire && g_parse_pickup &&
            g_send_pickup && g_free_pickup &&
            install_hook(find_sig(0x365530, choose, sizeof choose), (void*)gun_choose, (void**)&g_weapon_choice) &&
-           install_hook(find_sig(0x25a9e0, pool, sizeof pool), (void*)gun_pool_clear, (void**)&g_gun_pool_clear) &&
            install_hook(find_sig(0x307900, destroy, sizeof destroy), (void*)gun_destroy, (void**)&g_gun_destroy) &&
            guns_install_fire();
 }

@@ -13,6 +13,8 @@
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Geometry/RayCapsule.h>
+#include <Jolt/Geometry/RayAABox.h>
+#include <Jolt/Geometry/RayTriangle.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
@@ -669,14 +671,18 @@ void remember(Doll& d) {
 
 /* A part as it is at the time of the frame on screen. */
 Mat44 shown_matrix(const Doll& d, int i) {
+    // Drawing runs after the synchronous step. Read both values together
+    // just as remember() does, without a separate lock for every bone.
+    const Body* part = read_part(d.body[i]);
+    if (!part)
+        return Mat44::sIdentity();
+    Vec3 p(part->GetPosition());
+    Quat q = part->GetRotation();
     float back = g_ahead / kStep;
     if (back < 0.001f)
-        return body_matrix(d.body[i]);
+        return Mat44::sRotationTranslation(q, p);
     back = min(back, 1.0f);
-    RVec3 p;
-    Quat q;
-    g_world->GetBodyInterface().GetPositionAndRotation(d.body[i], p, q);
-    Vec3 at = Vec3(p) + (d.was_at[i] - Vec3(p)) * back;
+    Vec3 at = p + (d.was_at[i] - p) * back;
     return Mat44::sRotationTranslation(q.SLERP(d.was_turned[i], back).Normalized(), at);
 }
 
@@ -724,6 +730,7 @@ void resume_animation(Doll& d) {
 void destroy(Doll& d) {
     if (!d.live)
         return;
+    weapon_forget_owner(d.character);
     if (g_thrown == &d)
         g_thrown = nullptr;
     if (d.down)
@@ -3495,7 +3502,7 @@ extern "C" void ragdoll_record_rise(void* top) {
         c.player = nullptr;
 }
 
-namespace { void forget_doors(); }
+namespace { void forget_doors(); void forget_misses(); }
 
 extern "C" void ragdoll_drop_all(void) {
     forget_doors();
@@ -3503,6 +3510,7 @@ extern "C" void ragdoll_drop_all(void) {
         entry = LevelMesh();
     g_meshFirst = g_meshCount = g_meshTriangles = 0;
     forget_reactions();
+    forget_misses();
     weapon_reset();
     ragdoll_camera_done();
     g_capture.player = nullptr;
@@ -3604,6 +3612,7 @@ extern "C" void ragdoll_release_down(void) {
     // The next sample after a load or pause is a pose, not a sweep.
     forget_doors();
     forget_reactions();
+    forget_misses();
     ragdoll_camera_done();
     g_capture.player = nullptr;
     for (Doll& d : g_doll)
@@ -4276,8 +4285,13 @@ void hold_inside(Doll& d) {
 
 #include "weapon_physics.inl"
 #include "door_physics.inl"
+#include "weapon_roll.inl"
+#include "near_pose.inl"
+#include "near_miss.inl"
 
 extern "C" void ragdoll_advance(float seconds) {
+    if (seconds > 0 && config_near_miss_reactions())
+        age_misses(seconds);
     if (seconds > 0 && config_enemy_reactions())
         age_observations(seconds);
     for (Man& man : g_man)
@@ -4361,6 +4375,7 @@ extern "C" void ragdoll_advance(float seconds) {
         if (g_pool && !g_own_ground.thrown &&
             g_world->GetNumActiveBodies(EBodyType::RigidBody) >= 6 * RAGDOLL_PARTS)
             jobs = g_pool;
+        weapon_grip_step();
         g_world->Update(kStep, 2, g_temp, jobs);
         weapon_sample_step();
         g_ahead += kStep;
@@ -4371,6 +4386,9 @@ extern "C" void ragdoll_advance(float seconds) {
             if (!d.live || !d.built)
                 continue;
             d.age += kStep;
+            // A scripted death may never produce an item for one or both hands.
+            if (d.reaction.fatalArms && d.age - d.reaction.deathAge >= kGripTime)
+                d.reaction.fatalArms = 0;
             if (d.reaction.active) {
                 if (d.ease > 0.0f) {
                     d.ease -= kStep;
@@ -4482,8 +4500,10 @@ extern "C" void ragdoll_hit(void* character, int part, const float velocity[3], 
     push.limit = limit;
     push.part = part;
     if (d.built) {
-        if (!d.down && d.reaction.active && (part == kHead || push.velocity.Length() >= 36.0f))
+        if (!d.down && (d.reaction.active || d.reaction.fatalArms) && (part == kHead || push.velocity.Length() >= 36.0f))
             stop_muscles(d);
+        else if (!d.down && (part == kHandR || part == kHandL))
+            d.reaction.fatalArms &= ~gripBit(part);
         apply_hit(d, push);
         return;
     }
@@ -4498,7 +4518,7 @@ extern "C" void ragdoll_corpse_hit(void* character, int part, const float veloci
     if (slot < 0 || part < 0 || part >= RAGDOLL_PARTS)
         return;
     Doll& d = g_doll[slot];
-    if (!d.reaction.active && part != kTorso && part != kPelvis && d.built && !d.body[part].IsInvalid() &&
+    if (!d.reaction.active && !d.reaction.fatalArms && part != kTorso && part != kPelvis && d.built && !d.body[part].IsInvalid() &&
         lying(d, body_matrix(d.body[kPelvis]).GetTranslation())) {
         apply_hit(d, { Vec3(velocity[0], velocity[1], velocity[2]), limit, part }, true);
         return;
@@ -4569,7 +4589,7 @@ extern "C" void ragdoll_wave(const float center[3], float from, float inner, flo
             Vec3 blow = blast(w, pelvis);
             if (blow.IsNearZero() || sheltered(d, w, pelvis))
                 continue;
-            if (!d.down && d.reaction.active && bursting)
+            if (!d.down && (d.reaction.active || d.reaction.fatalArms) && bursting)
                 stop_muscles(d);
             if (bursting)
                 track_throw(d);

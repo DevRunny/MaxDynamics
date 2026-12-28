@@ -289,6 +289,8 @@ void balance_start(Doll& d) {
 
 void stop_muscles(Doll& d) {
     Reaction& r = d.reaction;
+    r.fatalPower = 0;
+    r.fatalArms = 0;
     if (!r.active)
         return;
     reset_support(d);
@@ -344,20 +346,72 @@ void drop_balance(Doll& d) {
     start_protection(d);
 }
 
+int gripping_hands(Doll& d) {
+    if (!config_hold_weapon_on_death())
+        return 0;
+    Reaction& r = d.reaction;
+    r.fatalHeld = game_weapon_id(d.character);
+    bool pair = weapon_single(r.fatalHeld) != r.fatalHeld;
+    if (!pair && !one_handed(r.fatalHeld) && !long_gun(r.fatalHeld))
+        return 0;
+    int hands = 0;
+    for (int hand : {kHandR, kHandL}) {
+        if ((hand == kHandL && !pair) || r.lastPart == hand || r.injury.loss[hand] >= .12f ||
+            (d.support.hand == hand && d.support.palm) ||
+            (r.arms.hand == hand && r.arms.weight > .05f))
+            continue;
+        hands |= hand == kHandR ? 1 : 2;
+    }
+    return hands;
+}
+
 void end_living_reaction(Doll& d, float follow) {
     Reaction& r = d.reaction;
     d.down = false;
     r.firing = 0;
+    r.fatalMotion = config_fatal_reactions() != 0;
+    // On a first-shot kill the cached velocity predates the impulse.
+    // Read it back once, without applying the hit a second time.
+    if (r.fatalMotion)
+        reaction_com(d);
     // Gameplay death is immediate. A short physical follow-through is
     // possible only on a fresh trunk wound while still upright.
-    if (follow > 0 || r.sinceHit > 0.15f || (r.lastPart != kTorso && r.lastPart != kPelvis) ||
+    if (follow > 0 || r.sinceHit > 0.15f || r.lastPart < 0 || r.lastPart == kHead ||
         r.strength >= 36.0f || horizontal(r.velocity).Length() > 2.45f ||
         reaction_at(d, kPelvis).GetY() - d.floor_y < 0.60f * r.height) {
         stop_muscles(d);
         return;
     }
+    r.deathAge = d.age;
+    int hands = gripping_hands(d);
+    if (r.lastPart != kTorso && r.lastPart != kPelvis) {
+        // A limb hit can end all balance control while a healthy hand
+        // still has a brief residual grip. The weapon drives its decay.
+        stop_muscles(d);
+        r.fatalArms = hands;
+        r.fatalPower = hands ? .55f : 0;
+        return;
+    }
+    r.fatalArms = hands;
     r.fatalTime = r.lastPart == kPelvis ? 0.77f : 0.55f;
+    if (r.fatalMotion) {
+        // No recovery stride after a foot lands. A first hit can arrive
+        // before any ground contacts have been reported by the solver.
+        float speed = horizontal(r.velocity).Length();
+        r.catchStep = r.moving < 0 && speed > .35f;
+        float injury = max(r.injury.leg(0), r.injury.leg(1)) + r.injury.loss[kTorso];
+        float load = .38f * smooth((r.strength - 18.0f) / 18.0f) + .24f * smooth(speed / 2.45f) + .38f * injury;
+        r.fatalTime *= Clamp(1.10f - load, .42f, 1.0f);
+        // Keep the current torso lean and arm pose. The last effort
+        // should not straighten the spine or raise a lowered gun.
+        for (int i = kPelvis; i <= kHandL; ++i)
+            r.rest[i] = g_world->GetBodyInterface().GetRotation(d.body[i]);
+    }
     r.fade = r.fatalTime;
+    r.fatalPower = 1;
+    if (config_log())
+        game_log("fatal %p part %d speed %.2f support %d swing %d fade %.3f weapon %d grip %d",
+            d.character, r.lastPart, r.strength, r.contacts, r.moving, r.fatalTime, r.fatalHeld, r.fatalArms);
 }
 
 void muscle(Doll& d, int part, QuatArg orientation, float frequency, float torque) {
@@ -500,16 +554,24 @@ bool can_aim_falling(const Doll& d, Vec3Arg hips, float upright) {
 
 void balance_step(Doll& d) {
     Reaction& r = d.reaction;
-    r.injury.heal(kStep);
+    if (!r.fatalMotion)
+        r.injury.heal(kStep);
     reaction_com(d);
     Vec3 up = Vec3::sAxisY();
     Vec3 hips = reaction_at(d, kPelvis);
     float power = d.down ? 1.0f : smooth(r.fade / r.fatalTime);
+    if (!d.down)
+        r.fatalPower = power;
     float g = max(1.0f, -g_world->GetGravity().GetY());
     Vec3 capture = r.center + horizontal(r.velocity) * Sqrt(Clamp(r.center.GetY() - d.ground, 0.35f, 1.3f) / g);
     for (int k = 0; k < 2; ++k)
         r.foot[k].ankle = reaction_at(d, k ? kFootL : kFootR);
-    choose_step(d, capture);
+    if (!r.fatalMotion)
+        choose_step(d, capture);
+    else if (r.catchStep && r.contacts && d.age - r.deathAge < .12f) {
+        choose_step(d, capture);
+        r.catchStep = false;
+    }
 
     Vec3 stand = (r.foot[0].ankle + r.foot[1].ankle) * 0.5f + r.forward * 0.052f;
     if (r.contacts == 3)
@@ -559,6 +621,9 @@ void balance_step(Doll& d) {
     float upright = (reaction_at(d, kHead) - hips).NormalizedOr(up).GetY();
     float high = smooth(((hips.GetY() - d.floor_y) / max(.1f, r.height) - .62f) / .15f);
     float yieldKnees = high * smooth((.90f - upright) / .19f);
+    // The leg carrying weight yields first. The moving foot keeps its
+    // original arc and cannot generate a second catch step.
+    float sink = r.fatalMotion ? smooth((1.0f - power) / .80f) : 0;
     for (int k = 0; k < 2; ++k) {
         int root = k ? kUpLegL : kUpLegR;
         ReactionFoot& f = r.foot[k];
@@ -579,11 +644,14 @@ void balance_step(Doll& d) {
         float soften = max(smooth(f.flinch / 0.32f), r.injury.loss[root + 1]);
         Vec3 pivot = hips + goal[kPelvis] * d.joint[root].anchor;
         float heightError = d.floor_y + f.height - hips.GetY() - .17f * yieldKnees;
-        pivot.SetY(pivot.GetY() + Clamp(heightError * 0.85f, -0.07f, 0.17f) - 0.025f * soften);
+        float lift = r.fatalMotion ? .06f * power : .17f;
+        pivot.SetY(pivot.GetY() + Clamp(heightError * 0.85f, -0.07f, lift) - 0.025f * soften);
         Vec3 upper, lower;
         const Joint& knee = d.joint[root + 1];
         Vec3 span = ankle - pivot;
         float flex = DegreesToRadians(20.0f + max(23.0f * soften, 45.0f * yieldKnees));
+        if (sink > 0 && !swing && (r.contacts & (1 << k)))
+            flex += DegreesToRadians((36.0f + 16.0f * r.legLoad[k] + 30.0f * soften) * sink);
         float reach = Sqrt(f.upper*f.upper + f.lower*f.lower + 2*f.upper*f.lower*Cos(flex));
         if (span.Length() > reach)
             span *= reach / span.Length();
@@ -607,9 +675,9 @@ void balance_step(Doll& d) {
     }
     bool stable = r.contacts && r.unsupported < 0.03f && horizontal(r.velocity).Length() < 1.10f &&
                   horizontal(capture - hips).Length() < 0.30f && hips.GetY() > d.floor_y + r.height * 0.8f;
-    int held = game_weapon_id(d.character);
+    int held = r.fatalMotion ? r.fatalHeld : game_weapon_id(d.character);
     bool aiming = d.down && (stable || can_aim_falling(d, hips, upright));
-    r.firing = arm_targets(r.arms, d, kStep, held, aiming, goal, r.aim);
+    r.firing = r.fatalMotion ? 0 : arm_targets(r.arms, d, kStep, held, aiming, goal, r.aim);
     // Let the damaged arm sag under its own weight. The aim check above
     // still compares the actual muzzle with the intended line of fire.
     // Protective reaches and the palm covering a wound take priority.
@@ -633,6 +701,8 @@ void balance_step(Doll& d) {
         float hz = leg ? 11.0f : arm ? 9.0f : 7.0f;
         if (i == kTorso)
             cap += 100.0f * yieldKnees;
+        if (r.fatalMotion && arm && d.support.hand != (i < kUpArmL ? kHandR : kHandL))
+            cap *= .42f * power;
         float strength = muscle_strength(d, i);
         if (leg) {
             float yield = smooth(r.foot[i >= kUpLegL].flinch / 0.32f);
@@ -668,8 +738,11 @@ void balance_result(Doll& d) {
     float shift = (r.injury.leg(1) - r.injury.leg(0)) * 0.35f;
     r.legLoad[0] = r.contacts == 3 ? 0.5f + shift : float(r.contacts == 1);
     r.legLoad[1] = r.contacts == 3 ? 1.0f - r.legLoad[0] : float(r.contacts == 2);
+    // The last step has less force to set the foot down. Wait another
+    // few ticks for real contact before giving up on the landing.
+    float landingGrace = r.fatalMotion ? .15f : .09f;
     if (r.moving >= 0 && r.stride > r.period * 0.72f &&
-        ((r.contacts & (1 << r.moving)) || r.stride > r.period + 0.09f)) {
+        ((r.contacts & (1 << r.moving)) || r.stride > r.period + landingGrace)) {
         if ((r.contacts & (1 << r.moving)) && r.foot[r.moving].lifted &&
             horizontal(reaction_at(d, r.moving ? kFootL : kFootR) - r.foot[r.moving].from).Length() > 0.055f)
             ++r.steps;
@@ -712,7 +785,8 @@ void balance_result(Doll& d) {
     // Blast and contact knockdowns enter drop_balance directly. Only
     // suppress loss of balance from a surviving boss's bullet reaction.
     bool flinch = d.down && r.boss;
-    if (!flinch && (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > 0.30f)) {
+    float unsupportedLimit = r.fatalMotion ? .10f : .30f;
+    if (!flinch && (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > unsupportedLimit)) {
         game_log("reaction balance lost %p t %.3f height %.3f stance %.3f up %.3f unsupported %.3f",
             d.character, d.age, elevation, r.stanceHeight, vertical, r.unsupported);
         drop_balance(d);

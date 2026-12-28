@@ -1,5 +1,4 @@
-// Per-actor state. Only the live, load-bearing phase uses these drives.
-// After death the same bodies can finish a step without controlling the NPC.
+// The same bodies can finish a step after death without controlling the NPC.
 struct ReactionFoot {
     Quat flat = Quat::sIdentity();
     Vec3 ankle = Vec3::sZero();
@@ -44,6 +43,11 @@ struct Reaction {
     float nextTrace = 0;
     int tracedFire = 0, tracedSteps = 0;
     float fatalTime = 0, fade = 0, strength = 0;
+    // Grips and the final balance response are independent settings.
+    // An opened hand cannot take the same weapon back on a later frame.
+    int fatalHeld = 0, fatalArms = 0;
+    float deathAge = 0, fatalPower = 0;
+    bool fatalMotion = false, catchStep = false;
     float height = 0, stanceHeight = 0, lastStep = -1;
     Vec3 aim = Vec3::sZero(), kick = Vec3::sZero();
     Vec3 right = Vec3::sAxisX(), forward = Vec3::sAxisZ();

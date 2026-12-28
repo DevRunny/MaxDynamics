@@ -319,7 +319,12 @@ static void __fastcall fake_init(void* shot, void* edx, unsigned owner, void* db
 static void __fastcall fake_create(void* sys, void* edx, void* msg, unsigned owner, void* here, const float* from,
                                    const float* at, const float* axes, void* extra) {
     CHECK(sys == system_object && here == room && owner == 123);
-    CHECK(!strcmp((char*)msg + kCreateName, g_drop_type[weapon_single(game_weapon_id(actor))]));
+    int id = game_weapon_id(actor);
+    if (!id || id == kPipe || id == kBat) {
+        CHECK(g_request && g_request->owner->death);
+        id = 3; // the Beretta picked up by the pursuer before death
+    }
+    CHECK(!strcmp((char*)msg + kCreateName, g_drop_type[weapon_single(id)]));
     gun_init(flying, NULL, owner, skin, here, from, at, axes);
 }
 static int gun_placements;
@@ -660,10 +665,98 @@ static void __fastcall fake_expire(void* p, void* edx, int stop) {
     else
         ++stopped_shots;
 }
-static void recovery_test(float from[3], float way[3], int foreign, int fps, int wounded) {
+static void interrupt_roll_test(const struct GunOwner* owner, float dt) {
+    struct GunOwner probe = *owner;
+    float player[3] = {0, 0, -5}, blocker[3] = {0, 0, owner->start[2] + .81f};
+    float saved[12];
+    memcpy(saved, actor + kPlaceOff, sizeof saved);
+    CHECK(!gun_run(0, &probe, probe.start, blocker, dt, 0));
+    CHECK(probe.roll.resumeFrame == g_gun_frame + 1);
+    probe.motion = 0;
+    ((float*)(actor + kPlaceOff))[0] = ((float*)(actor + kPlaceOff))[8] = -1;
+    ++g_gun_frame;
+    CHECK(gun_run(0, &probe, probe.start, player, dt, 0) == 2);
+    --g_gun_frame;
+    memcpy(actor + kPlaceOff, saved, sizeof saved);
+    probe = *owner;
+    CHECK(!gun_run(0, &probe, probe.start, player, dt, 1));
+    probe.roll.serial++;
+    CHECK(!gun_run(0, &probe, probe.start, player, dt, 0)); // reused drop slot
+    probe = *owner;
+    probe.roll.room = NULL;
+    CHECK(!gun_run(0, &probe, probe.start, player, dt, 0));
+    probe = *owner;
+    probe.playing[1] = 0;
+    CHECK(!gun_run(0, &probe, probe.start, player, dt, 0));
+    probe = *owner;
+    probe.ticked = 0;
+    CHECK(!gun_seek(&probe, player, dt));
+    probe = *owner;
+    knocked_down = 1;
+    CHECK(!gun_seek(&probe, player, dt));
+    knocked_down = 0;
+    CHECK(!memcmp(saved, actor + kPlaceOff, sizeof saved));
+}
+
+static void roll_exit_test(struct GunOwner* o, float dt, int wounded, int draw) {
+    float* model = (float*)(actor + kPlaceOff);
+    float z = model[11];
+    unsigned char lower[kChoiceBytes] = {0}, upper[kChoiceBytes] = {0}, copies[kChoiceBytes * 2];
+    void *lo = lower, *hi = upper;
+    // Recorded after pickup: 47/47 still selected, with no new hit.
+    // The upper layer may instead start a legitimate draw.
+    *(int*)(lower + kChoiceNumber) = *(int*)(lower + kChoiceMessageNumber) = wounded ? 117 : 47;
+    lower[kChoiceSpeaks] = 1;
+    memcpy(upper, lower, sizeof upper);
+    if (draw) {
+        lower[kChoiceStarts] = 1;
+        *(int*)(lower + kChoiceNumber) = *(int*)(lower + kChoiceMessageNumber) = 45;
+        *(int*)(upper + kChoiceNumber) = *(int*)(upper + kChoiceMessageNumber) = wounded ? 118 : 48;
+    }
+    CHECK(o->rollTail > 0 && o->playing[0] == kGunRoll && guns_actor(actor) == o);
+    gun_idle(image + 100, &lo, &hi, copies);
+    if (draw)
+        CHECK(lo == lower && lower[kChoiceStarts] && lower[kChoiceSpeaks]);
+    else {
+        CHECK(lo != lower && copies[kChoiceStarts] && !copies[kChoiceSpeaks]);
+        CHECK(*(int*)(copies + kChoiceNumber) == (wounded ? 117 : 47));
+        CHECK(fabsf(*(float*)(copies + kChoiceTime) - (1.f - 2.f / 30.f)) < .001f);
+    }
+    unsigned char* legs = copies + kChoiceBytes;
+    CHECK(hi != upper && legs[kChoiceStarts] && legs[kChoiceSpeaks]);
+    CHECK(*(int*)(legs + kChoiceMessageNumber) == 12 && *(int*)(legs + kChoiceNumber) == (wounded ? 117 : 47) + draw);
+    CHECK(fabsf(*(float*)(legs + kChoiceTime) - ((draw ? .75f : 1.f) - 2.f / 30.f)) < .001f);
+    CHECK(!o->playing[0] && !o->playing[1] && !o->unarmedAnims);
+    model[11] += 1.6f;
+    guns_finish_actor(o, actor);
+    CHECK(fabsf(model[11] - z) < .001f);
+    model[11] -= 3.5f; // late root displacement after CharacterTick
+    guns_frame(dt);
+    CHECK(!o->ticked && fabsf(model[11] - z) < .001f);
+    CHECK(guns_actor(actor) == o);
+    model[11] += .09f; // ordinary movement belongs to the game
+    guns_finish_actor(o, actor);
+    guns_frame(dt);
+    CHECK(fabsf(model[11] - z - .09f) < .001f);
+    for (int i = 0; i < 32 && o->rollTail > 0; ++i) {
+        guns_actor(actor);
+        guns_frame(dt);
+    }
+    CHECK(o->rollTail <= 0 && !gun_roll_busy(NULL));
+    // The draw can outlast the roll by one tick without blocking a
+    // different runner from rolling.
+    if (o->rootTail > 0) {
+        CHECK(guns_actor(actor) == o);
+        guns_frame(dt);
+    }
+    CHECK(o->rootTail <= 0 && !guns_actor(actor));
+}
+
+static float recovery_test(float from[3], float way[3], int foreign, int fps, int wounded, int allowRoll,
+                           int otherRolling) {
     const float dt = 1.f / fps;
     float* model = (float*)(actor + kPlaceOff);
-    int i, turned = 0, ran = 0, initial = consumed;
+    int i, turned = 0, ran = 0, rolled = 0, initial = consumed;
     unsigned char idle[kChoiceBytes] = {0}, copies[kChoiceBytes * 2];
     struct GunOwner* o;
     rooms_identity(model);
@@ -683,6 +776,17 @@ static void recovery_test(float from[3], float way[3], int foreign, int fps, int
     CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor));
     o = gun_lookup(123);
     CHECK(gun_claimed(&g_drop[0], 0));
+    if (!allowRoll && !otherRolling)
+        o->roll.serial = ~0u; // same trajectory, but the roll has already been used
+    struct GunOwner* other = &g_gun_owner[124 % kMen];
+    if (otherRolling) {
+        CHECK(other != o && !other->actor);
+        other->actor = image + 0x1000;
+        other->number = 124;
+        other->motion = kGunRoll;
+        other->goal = 2;
+        other->roll.serial = g_drop[0].serial + 1;
+    }
     if (foreign) {
         // Replace the target with a pistol from another enemy's death.
         g_drop[0].actor = image + 0x1000;
@@ -701,10 +805,30 @@ static void recovery_test(float from[3], float way[3], int foreign, int fps, int
             *(int*)(idle + kChoiceNumber) = i < fps ? 117 : 82;
             idle[kChoiceStarts] = i == 0;
         }
+        idle[kChoiceSpeaks] = previous == kGunRoll;
         gun_idle(image + 100, &lo, &hi, copies);
+        if (previous == kGunRoll) {
+            CHECK(allowRoll && o->roll.serial == g_drop[0].serial);
+            for (int layer = 0; layer < 2; ++layer) {
+                unsigned char* choice = copies + layer * kChoiceBytes;
+                CHECK(choice[kChoiceSpeaks] == (layer && !rolled) && choice[kChoiceStarts] == !rolled);
+                if (choice[kChoiceSpeaks])
+                    CHECK(*(int*)(choice + kChoiceMessageNumber) == 12);
+                if (!rolled)
+                    CHECK(*(float*)(choice + kChoiceTime) > .3f && *(float*)(choice + kChoiceTime) <= .70f);
+            }
+            if (!rolled) {
+                interrupt_roll_test(o, dt);
+                model[11] += 3.5f;
+                guns_finish_actor(o, actor);
+                CHECK(fabsf(model[11] - z) < .001f);
+            }
+            ++rolled;
+        }
         if (previous) {
-            CHECK(*(int*)((unsigned char*)lo + kChoiceNumber) == previous + 70 * wounded);
-            CHECK(*(int*)((unsigned char*)hi + kChoiceNumber) == previous + 70 * wounded);
+            int clip = previous == kGunRoll ? kGunRoll : previous + 70 * wounded;
+            CHECK(*(int*)((unsigned char*)lo + kChoiceNumber) == clip);
+            CHECK(*(int*)((unsigned char*)hi + kChoiceNumber) == clip);
         }
         // Combat targeting tries to face the player again on every tick.
         model[0] = model[8] = -1;
@@ -722,15 +846,21 @@ static void recovery_test(float from[3], float way[3], int foreign, int fps, int
             CHECK(weapon_grounded(0) && !o->goal && !turned && !ran);
             g_drop[0].ammo = 5;
         }
+        if (otherRolling)
+            other->seen = g_gun_frame;
         guns_frame(dt);
-        CHECK(fabsf(model[11] - z) <= dt * (wounded ? 2.53f : 3.f) + .001f);
+        if (o->motion == kGunRoll && previous != kGunRoll)
+            CHECK(!rolled && weapon_grounded(0));
+        CHECK(fabsf(model[11] - z) <= dt * (previous == kGunRoll ? 4.65f : wounded ? 2.53f : 3.f) + .001f);
+        if (previous == kGunRoll)
+            CHECK(model[8] > .9f && model[11] > z);
         if (wounded && (i + 1) * dt < .36f)
             CHECK(!o->motion);
         if (o->motion == 10 || o->motion == 11) {
             CHECK(fabsf(model[11] - z) < .001f);
             ++turned;
         } else if (o->motion == 2) {
-            CHECK(model[8] > .9f && model[11] > z);
+            CHECK(model[8] > .9f && (previous == 2 ? model[11] > z : model[11] == z));
             if (!ran) {
                 struct GunOwner probe = *o;
                 float current[3], threat[3] = {0, 0, -5}, saved[12];
@@ -754,6 +884,10 @@ static void recovery_test(float from[3], float way[3], int foreign, int fps, int
                 memcpy(probe.start, current, sizeof current);
                 probe.speed = 3.f;
                 CHECK(gun_run(0, &probe, current, threat, .20f, 0) == 2);
+                CHECK(model[11] == current[2]);
+                probe.playing[1] = 2;
+                probe.speed = 3.f;
+                CHECK(gun_run(0, &probe, current, threat, .20f, 0) == 2);
                 CHECK(model[11] > current[2] && model[11] - current[2] <= .121f);
                 memcpy(model, saved, sizeof saved);
             }
@@ -761,16 +895,43 @@ static void recovery_test(float from[3], float way[3], int foreign, int fps, int
         }
     }
     CHECK(turned * dt > .26f && turned * dt < .40f && ran * dt > .10f);
+    CHECK(allowRoll ? rolled * dt > .20f && rolled * dt < .70f : !rolled);
+    if (otherRolling) {
+        CHECK(gun_roll_busy(o));
+        other->motion = 0;
+        other->rollTail = .10f;
+        CHECK(gun_roll_busy(o));
+        other->rollTail = 0;
+        CHECK(!gun_roll_busy(o));
+    }
     CHECK(consumed == initial + 1 && !g_gun_count && game_weapon_id(actor) == (foreign ? 3 : 7));
     CHECK(gun_clip(arsenal, 0) == (foreign ? 5 : 2));
-    {
+    if (allowRoll)
+        roll_exit_test(o, dt, wounded, foreign);
+    else {
         void *lo = idle, *hi = idle;
+        float z = model[11];
+        CHECK(o->rootTail > 0 && !o->rollTail && !gun_roll_busy(other) && guns_actor(actor) == o);
         *(int*)(idle + kChoiceNumber) = 12;
         gun_idle(image + 100, &lo, &hi, copies);
         CHECK(((unsigned char*)lo)[kChoiceStarts] && *(int*)((unsigned char*)lo + kChoiceNumber) == 12);
         CHECK(!o->playing[0] && !o->playing[1] && !o->unarmedAnims);
+        guns_finish_actor(o, actor);
+        model[11] += 2.358f;
+        guns_frame(.008f);
+        CHECK(!o->ticked && fabsf(model[11] - z) < .001f);
+        CHECK(guns_actor(actor) == o);
+        model[11] += .09f;
+        guns_frame(dt);
+        CHECK(fabsf(model[11] - z - .09f) < .001f);
+        for (int j = 0; j < 32 && o->rootTail > 0; ++j) {
+            guns_actor(actor);
+            guns_frame(dt);
+        }
+        CHECK(o->rootTail <= 0 && !guns_actor(actor));
     }
     guns_clear();
+    return i * dt;
 }
 
 static void shotgun_idle_test(float from[3], float way[3]) {
@@ -956,11 +1117,19 @@ static void drop_test(void) {
     {
         const int fps[] = {25, 30, 60, 144};
         for (i = 0; i < sizeof fps / sizeof fps[0]; ++i) {
-            recovery_test(line, way, 0, fps[i], 0);
-            recovery_test(line, way, 1, fps[i], 0);
-            recovery_test(line, way, 0, fps[i], 1);
-            recovery_test(line, way, 1, fps[i], 1);
+            for (int foreign = 0; foreign <= 1; ++foreign)
+                for (int wounded = 0; wounded <= 1; ++wounded) {
+                    float run = recovery_test(line, way, foreign, fps[i], wounded, 0, 0);
+                    float roll = recovery_test(line, way, foreign, fps[i], wounded, 1, 0);
+                    if (wounded)
+                        CHECK(recovery_test(line, way, foreign, fps[i], wounded, 0, 1) == run);
+                    printf("recovery %d fps foreign %d wounded %d run %.3f roll %.3f s\n",
+                           fps[i], foreign, wounded, run, roll);
+                    CHECK(roll < run - .08f);
+                }
         }
+        if (!failed)
+            puts("roll exits, delayed 3.5 m displacement, native draw and concurrent runners ok");
     }
 }
 
@@ -984,6 +1153,88 @@ static void enemy_scene(int id) {
     if (weapon_single(id) != id)
         gun_load_clip(arsenal, 1, 7);
     *(int*)pocket[weapon_single(id)] = 22;
+}
+
+// DropOnDeath can issue the two projectiles in either order. The first
+// has to carry the magazine belonging to the hand beside it.
+static void __fastcall fake_death_drop(void* sys, void* edx, void* msg, unsigned owner, void* here,
+                                      const float* from, const float* at, const float* axes, void* extra) {
+    float m[12];
+    memcpy(m, axes, sizeof m);
+    gun_init(flying, NULL, owner, round_type, here, from, at, m);
+    if (weapon_single(game_weapon_id(actor)) != game_weapon_id(actor)) {
+        m[9] = -m[9];
+        gun_init(bullet, NULL, owner, round_type, here, from, at, m);
+    }
+}
+
+static void death_drop_test(void) {
+    unsigned char message[0x60] = {0};
+    float m[12], pose[12];
+    int start = consumed;
+    *(void**)message = image + kCreateMessageVtableRva;
+    rooms_identity(m);
+    m[10] = 1.2f;
+    firing_mask = 1;
+    for (int pair = 4; pair <= 9; pair += 5) {
+        int single = weapon_single(pair);
+        for (int left = 0; left < 2; ++left) {
+            enemy_scene(pair);
+            g_gun_create = fake_death_drop;
+            memset(round_type, 0, sizeof round_type);
+            strcpy_s((char*)message + kCreateName, 28, g_drop_type[pair]);
+            m[9] = left ? -.25f : .25f;
+            guns_death(actor);
+            gun_create(system_object, NULL, message, 123, room, m + 9, m + 9, m, NULL);
+            CHECK(g_gun_count == 2 && gun_in_flight(flying) && gun_in_flight(bullet));
+            CHECK(g_drop[0].hand == left && g_drop[0].ammo == (left ? 7 : 3));
+            CHECK(g_drop[1].hand == !left && g_drop[1].ammo == (left ? 3 : 7));
+            CHECK(!g_drop[0].recover && !g_drop[1].recover);
+            // Max already has the pair and a full reserve, including
+            // rounds in both active magazines. No pickup or duplicate.
+            *(void**)(image + kArsenal) = arsenal;
+            *(int*)(image + kWeaponOff) = pair;
+            *(float*)(image + kHealthOff) = 100;
+            *(void**)(image + kRoomOff) = room;
+            rooms_identity((float*)(image + kPlaceOff));
+            *(float*)(image + kPlaceOff + 40) = kStands;
+            flags[single] = 1;
+            *(int*)pocket[single] = 152;
+            gun_update(0, .016f);
+            CHECK(consumed == start && g_gun_count == 2 && weapon_pose(0, pose) && g_drop[0].blocked);
+            // Switching to just one pistol with full ammunition still
+            // permits the missing second gun. No rounds may be added.
+            flags[pair] = 0;
+            *(int*)(image + kWeaponOff) = single;
+            *(int*)pocket[single] = 159;
+            gun_update(0, .016f);
+            ++start;
+            CHECK(consumed == start && flags[pair] && *(int*)pocket[single] == 159);
+            CHECK(!weapon_pose(0, pose) && weapon_pose(1, pose) && g_gun_count == 1);
+            CHECK(!gun_in_flight(flying) && gun_in_flight(bullet));
+            guns_clear();
+            CHECK(!g_gun_count && !weapon_pose(1, pose));
+        }
+    }
+    // The launcher item and a live round have different lifetimes even
+    // if a reused pool entry reports the same owner.
+    enemy_scene(14);
+    g_gun_create = fake_death_drop;
+    strcpy_s((char*)message + kCreateName, 28, "enemy_m79");
+    guns_death(actor);
+    round_type[kTypeExplosionsOff] = 1;
+    gun_create(system_object, NULL, message, 123, room, m + 9, m + 9, m, NULL);
+    CHECK(!g_gun_count && !gun_in_flight(flying));
+    memset(round_type, 0, sizeof round_type);
+    gun_create(system_object, NULL, message, 123, room, m + 9, m + 9, m, NULL);
+    CHECK(g_gun_count == 1 && g_drop[0].id == 14 && gun_in_flight(flying));
+    gun_init(flying, NULL, 123, skin, room, m + 9, m + 9, m);
+    CHECK(!g_gun_count && !gun_in_flight(flying) && !weapon_pose(0, pose));
+    *(void**)(image + kArsenal) = NULL;
+    firing_mask = -1;
+    guns_clear();
+    if (!failed)
+        puts("death drop hand selection, magazine ownership, pickup and launcher identity ok");
 }
 
 enum { kFallbackFrames = 210 }; // 3.5 seconds at 60 fps
@@ -1013,9 +1264,17 @@ static void __fastcall free_actor_command(void* message, void* edx) {
     ai_pending = 0;
 }
 
+static void fallback_play(void) {
+    unsigned char action[kChoiceBytes] = {0}, legs[kChoiceBytes] = {0};
+    *(int*)(action + kChoiceNumber) = 310;
+    *(int*)(legs + kChoiceNumber) = 2;
+    play_detour(image + 100, NULL, action, legs, 0, 0);
+}
+
 static void fallback_frames(int count, int melee) {
     for (int i = 0; i < count; ++i) {
         guns_actor(actor);
+        fallback_play();
         guns_frame(1.f / 60.f);
     }
     CHECK(ai_sent == melee && !ai_pending);
@@ -1042,22 +1301,293 @@ static void fallback_scene(int id) {
 
 static void expect_melee(void) {
     int id;
-    fallback_frames(kFallbackFrames, 1);
+    for (int i = 0; i < kFallbackFrames && !ai_sent; ++i) {
+        guns_actor(actor);
+        fallback_play();
+        guns_frame(1.f / 60.f);
+    }
+    CHECK(ai_sent == 1 && !ai_pending);
     id = game_weapon_id(actor);
     CHECK((id == 1 || id == 2) && flags[id] && pocket[id][0x0c] == 1);
     CHECK(gun_clip(arsenal, 0) == 1);
-    fallback_frames(60, 1);
+    // Inside melee range there is no need to reissue the chase order.
+    *(float*)(image + kPlaceOff + 44) = *(float*)(actor + kPlaceOff + 44) + 1.f;
+    fallback_frames(kFallbackFrames, 1);
     CHECK(game_weapon_id(actor) == id);
+}
+
+#include "melee_test.inl"
+
+static void recovery_transition_test(void) {
+    float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
+    float* model = (float*)(actor + kPlaceOff);
+    unsigned char lower[kChoiceBytes] = {0}, upper[kChoiceBytes] = {0}, copies[kChoiceBytes * 2];
+    void *lo = lower, *hi = upper;
+    fallback_scene(3);
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && g_drop[0].recover);
+    struct GunOwner* o = gun_lookup(123);
+    // Discarding the lost Beretta may stay selected after the actual
+    // event. The active event must still reach the game exactly once.
+    *(int*)(lower + kChoiceNumber) = 403;
+    *(int*)(upper + kChoiceNumber) = 72;
+    lower[kChoiceStarts] = lower[kChoiceSpeaks] = 1;
+    gun_idle(image + 100, &lo, &hi, copies);
+    CHECK(o->busy && lo == lower && lower[kChoiceSpeaks]);
+    lower[kChoiceStarts] = lower[kChoiceSpeaks] = 0;
+    gun_idle(image + 100, &lo, &hi, copies);
+    CHECK(!o->busy);
+    fallback_frames(13, 0);
+    CHECK(o->goal == 1 && g_drop[0].runner == o);
+    // Replay the 310/5 -> 310/6 transition and the late root shift
+    // recorded during a run with no roll. Change weapon mid-tick too.
+    *(int*)(lower + kChoiceNumber) = 310;
+    for (int clip = 5; clip <= 6; ++clip) {
+        lo = lower;
+        hi = upper;
+        *(int*)(upper + kChoiceNumber) = clip;
+        o->motion = 2;
+        CHECK(guns_actor(actor) == o);
+        gun_idle(image + 100, &lo, &hi, copies);
+        CHECK(o->playing[0] == 2 && o->playing[1] == 2 && o->rootTail > 0 && !o->rollTail);
+    }
+    float z = model[11];
+    o->motion = 0;
+    lo = lower;
+    hi = upper;
+    gun_idle(image + 100, &lo, &hi, copies);
+    CHECK(!o->playing[0] && !o->playing[1]);
+    guns_finish_actor(o, actor);
+    flags[5] = 1;
+    *(int*)pocket[5] = 6;
+    CHECK(gun_equip(actor, 5) && gun_record(actor) == o && o->ticked && o->startRoom == room);
+    model[11] += 2.358f;
+    guns_frame(.008f);
+    CHECK(fabsf(model[11] - z) < .001f && game_weapon_id(actor) == 5 && !o->lostWeapon);
+    guns_clear();
+}
+
+static void reach_interruptions(void) {
+    float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
+    for (int action = 0; action < 4; ++action) {
+        fallback_scene(3);
+        *(float*)(image + kPlaceOff + 44) = -2.f;
+        gun_ray_begin(bullet, NULL, 1, line, way);
+        CHECK(gun_hit(actor, g_player, "Gun"));
+        fallback_frames(9, 0);
+        struct GunOwner* o = gun_lookup(123);
+        CHECK(!o->id && o->reachPhase == kReaching && o->reachElapsed > .1f && !flags[kPipe] && !flags[kBat]);
+        if (action == 0) {
+            knocked_down = 1;
+            fallback_frames(24, 0);
+            knocked_down = 0;
+            fallback_frames(1, 0);
+            CHECK(o->reachElapsed < .02f && meleePose[0][kChoiceStarts] && !game_weapon_id(actor));
+            fallback_frames(16, 1);
+        } else if (action == 1) {
+            flags[5] = 1;
+            *(int*)pocket[5] = 5;
+            CHECK(gun_equip(actor, 5));
+            fallback_frames(30, 0);
+            CHECK(!o->reachPhase && !o->lostWeapon && game_weapon_id(actor) == 5 && !flags[kPipe] && !flags[kBat]);
+        } else if (action == 2) {
+            *(float*)(actor + kHealthOff) = 0;
+            guns_death(actor);
+            fallback_frames(30, 0);
+            CHECK(!o->reachPhase && !game_weapon_id(actor) && !flags[kPipe] && !flags[kBat]);
+        } else {
+            firing_mask = 0;
+            fallback_frames(2, 0);
+            firing_mask = -1;
+            // Bullet time advances only when game time advances.
+            for (int i = 0; i < 50; ++i) {
+                guns_actor(actor);
+                fallback_play();
+                guns_frame(.004f);
+            }
+            CHECK(!ai_sent && !game_weapon_id(actor) && o->reachElapsed < kReachDuration);
+            fallback_frames(3, 1);
+            CHECK(o->reachPhase == kDrawMelee);
+            unsigned char draw[kChoiceBytes] = {0}, legs[kChoiceBytes] = {0};
+            gun_start_clip(draw, 45, 0, .08f);
+            gun_start_messages(draw, 45);
+            *(int*)(legs + kChoiceNumber) = 2;
+            play_detour(image + 100, NULL, draw, legs, 0, 0);
+            CHECK(!memcmp(meleePose[0], draw, sizeof draw) && !memcmp(meleePose[1], legs, sizeof legs));
+            CHECK(!o->reachPhase && !o->draw);
+        }
+    }
 }
 
 static void melee_fallback_test(void) {
     float line[] = {0, 1.2f, -1}, way[] = {0, 0, 1};
+    PlayFn play = g_play;
+    g_play = melee_capture;
     ParseActorMessageFn parse = g_parse_actor;
     DispatchMessageFn send = g_send_pickup;
     ThisFn release = g_free_pickup;
     g_parse_actor = parse_actor_command;
     g_send_pickup = send_actor_command;
     g_free_pickup = free_actor_command;
+    recovery_transition_test();
+    reach_interruptions();
+
+    // At arm's length the dropped gun stays available to Max. Even a
+    // loaded spare must not delay the first safe melee tick.
+    for (int i = 0; i < 4; ++i) {
+        const int rates[] = {25, 30, 60, 144};
+        fallback_scene(7);
+        *(float*)(image + kPlaceOff + 44) = i ? -3.f : -1.f;
+        if (i & 1) {
+            flags[5] = 1;
+            *(int*)pocket[5] = 6;
+        }
+        gun_ray_begin(bullet, NULL, 1, line, way);
+        CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor));
+        CHECK(g_gun_count == 1 && !g_drop[0].recover && !gun_claimed(&g_drop[0], 0) && !ai_sent);
+        guns_actor(actor);
+        guns_frame(1.f / rates[i]);
+        CHECK(!ai_sent && !game_weapon_id(actor) && gun_lookup(123)->reachPhase == kReachRequested);
+        // A tick with no playback does not start the reach timer.
+        guns_actor(actor);
+        guns_frame(.04f);
+        CHECK(!ai_sent && !game_weapon_id(actor) && !gun_lookup(123)->reachElapsed);
+        int frames = 0;
+        while (!ai_sent && frames < rates[i]) {
+            guns_actor(actor);
+            fallback_play();
+            CHECK(*(int*)(meleePose[0] + kChoiceNumber) == 46);
+            CHECK(meleePose[0][kChoiceStarts] == !frames && !meleePose[0][kChoiceSpeaks]);
+            CHECK(*(int*)(meleePose[1] + kChoiceNumber) == 2);
+            CHECK(!game_weapon_id(actor) && !flags[kPipe] && !flags[kBat]);
+            guns_frame(1.f / rates[i]);
+            ++frames;
+        }
+        CHECK((float)(frames - 1) / rates[i] >= kReachDuration && (float)(frames - 2) / rates[i] <= kReachDuration);
+        CHECK(ai_sent == 1 && !ai_pending && !gun_lookup(123)->lostWeapon && !g_drop[0].runner);
+        CHECK(game_weapon_id(actor) == kPipe || game_weapon_id(actor) == kBat);
+        fallback_frames(1, 1);
+        CHECK(*(int*)(meleePose[0] + kChoiceNumber) == 45 && meleePose[0][kChoiceStarts]);
+        CHECK(*(int*)(meleePose[0] + kChoiceMessageNumber) == 45 && meleePose[0][kChoiceSpeaks]);
+        CHECK(!gun_lookup(123)->reachPhase && !gun_lookup(123)->draw);
+        CHECK(g_gun_count == 1 && g_drop[0].ammo == 3 && gun_in_flight(flying));
+        if (i & 1)
+            CHECK(flags[5] && *(int*)pocket[5] == 6);
+        fallback_frames(10, 1);
+    }
+
+    // Max may take the dropped gun before the enemy can draw the bat.
+    {
+        int before = consumed;
+        ParseMessageFn parsePickup = g_parse_pickup;
+        fallback_scene(7);
+        *(float*)(image + kPlaceOff + 44) = -.5f;
+        gun_ray_begin(bullet, NULL, 1, line, way);
+        CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor));
+        *(void**)(image + kArsenal) = arsenal;
+        g_parse_pickup = NULL; // The test sender accepts AI messages only.
+        guns_frame(1.f / 60.f);
+        CHECK(!ai_sent && consumed == before + 1 && !g_gun_count && flags[7] && *(int*)pocket[7] == 25);
+        *(void**)(image + kArsenal) = NULL;
+        g_parse_pickup = parsePickup;
+        fallback_frames(18, 1);
+        CHECK(consumed == before + 1 && !g_gun_count);
+    }
+
+    // The enemy can be knocked away or Max can move while his wound
+    // reaction is playing. Preserve the choice from the moment of loss.
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -2.f;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    gun_arm_wound(actor, g_player, "Hand-R", 5);
+    CHECK(g_gun_count == 1 && !game_weapon_id(actor) && !g_drop[0].recover);
+    *(float*)(image + kPlaceOff + 44) = -6.f;
+    firing_mask = 0;
+    fallback_frames(10, 0);
+    firing_mask = -1;
+    knocked_down = 1;
+    fallback_frames(10, 0);
+    knocked_down = 0;
+    fallback_frames(18, 1);
+
+    // A distant disarm starts a search. Moving into close range during
+    // the approach must cancel the search, even while the actor is hurt.
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -3.01f;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && g_drop[0].recover && gun_claimed(&g_drop[0], 0));
+    fallback_frames(13, 0);
+    CHECK(gun_lookup(123)->goal == 1 && g_drop[0].runner == gun_lookup(123));
+    *(float*)(image + kPlaceOff + 44) = -2.f;
+    firing_mask = 0;
+    fallback_frames(1, 0);
+    CHECK(gun_lookup(123)->closeDisarm && !gun_lookup(123)->goal && !g_drop[0].runner && !g_drop[0].recover);
+    firing_mask = -1;
+    fallback_frames(18, 1);
+    CHECK(game_weapon_id(actor) == kPipe || game_weapon_id(actor) == kBat);
+
+    // The extended hand is close even though the actor's centre isn't.
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -3.4f;
+    struct GunOwner* owner = gun_lookup(123);
+    rooms_identity(owner->mount[0]);
+    owner->mount[0][10] = 1.2f;
+    owner->mount[0][11] = -.55f;
+    owner->attached[0] = g_gun_frame + 1;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && owner->closeDisarm && !g_drop[0].recover);
+    wrong_target = 2;
+    fallback_frames(17, 0);
+    CHECK(owner->closeDisarm && !owner->goal && !g_drop[0].runner && !game_weapon_id(actor));
+    wrong_target = 0;
+    fallback_frames(38, 1);
+
+    // Closing the distance during the initial delay also takes priority.
+    fallback_scene(7);
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && g_drop[0].recover);
+    *(float*)(image + kPlaceOff + 44) = -1.5f;
+    fallback_frames(18, 1);
+    CHECK(!g_drop[0].recover && !g_drop[0].runner);
+
+    // Matching horizontal coordinates on another floor are not a close hit.
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -1.5f;
+    *(float*)(image + kPlaceOff + 40) += 3.f;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && g_drop[0].recover);
+    fallback_frames(13, 0);
+    CHECK(gun_lookup(123)->goal == 1 && g_drop[0].runner == gun_lookup(123));
+
+    // A surviving second pistol, or an empty magazine without a
+    // disarm, must not trigger the close-range rule.
+    fallback_scene(4);
+    *(float*)(image + kPlaceOff + 44) = -2.f;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && game_weapon_id(actor) == 3);
+    fallback_frames(12, 0);
+    CHECK(game_weapon_id(actor) == 3 && !gun_lookup(123)->lostWeapon);
+
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -2.f;
+    *(int*)pocket[7] = 0;
+    gun_load_clip(arsenal, 0, 0);
+    fallback_frames(36, 0);
+    CHECK(gun_lookup(123)->lostWeapon && !gun_lookup(123)->closeDisarm);
+    expect_melee();
+
+    // A skin rejecting the melee command can still use its spare.
+    fallback_scene(7);
+    *(float*)(image + kPlaceOff + 44) = -2.f;
+    wrong_target = 1;
+    flags[5] = 1;
+    *(int*)pocket[5] = 6;
+    gun_ray_begin(bullet, NULL, 1, line, way);
+    CHECK(gun_hit(actor, g_player, "Gun") && !game_weapon_id(actor));
+    fallback_frames(18, 0);
+    CHECK(game_weapon_id(actor) == 5 && !flags[kPipe] && !flags[kBat]);
+    if (!failed)
+        puts("close disarm at 25/30/60/144 FPS, delayed recovery, distant search and spare fallback ok");
 
     fallback_scene(7);
     flags[10] = 1; // an empty spare cannot help
@@ -1110,6 +1640,7 @@ static void melee_fallback_test(void) {
     gun_load_clip(arsenal, 0, 0);
     for (int i = 0; i < 300 && g_gun_count; ++i) {
         guns_actor(actor);
+        fallback_play();
         ragdoll_advance(1.f / 60);
         CHECK(gun_in_flight(flying));
         guns_frame(1.f / 60);
@@ -1173,12 +1704,16 @@ static void melee_fallback_test(void) {
     knocked_down = 0;
     expect_melee();
     guns_clear();
+    g_play = play;
     g_parse_actor = parse;
     g_send_pickup = send;
     g_free_pickup = release;
     if (!failed)
         puts("melee fallback after disarm or empty guns and spare weapon priority ok");
 }
+
+#include "chase_ammo_test.inl"
+#include "chase_test.inl"
 
 static void enemy_landing_test(void) {
     float from[] = {0, 7.5f, 0}, to[] = {0, 0, 2}, wrong[] = {0, 7, 0};
@@ -1241,6 +1776,7 @@ static void explosive_disarm_test(void) {
         db[kTypeExplosionsOff + 1] = kind == 2;
         named_impact = kind == 3;
         fake_init(bullet, NULL, *(unsigned*)(image + kIdOff), db, room, at, at, relative);
+        CHECK(near_round(bullet) == !kind);
         memcpy(bullet + kShotPosOff, at, sizeof at);
         *(float*)(bullet + kShotWayOff) = 20;
         flight_calls = blast_calls = stopped_shots = 0;
@@ -1280,8 +1816,8 @@ static void disarm_filter_test(void) {
         "bullet_sniper2x", "bullet_sniper4x",
         "bullet_shotgun_straight", "bullet_pumpshotgun", "bullet_pumpshotgun_group",
         "bullet_sawedshotgun", "bullet_sawedshotgun_group", "bullet_jackhammer", "bullet_jackhammer_group",
-        "bullet_ingram", "bullet_ingram_noeffects", "bullet_mp5", "bullet_m79", "grenade",
-        "bullet_sniper_custom", "bullet_beretta_extra", NULL
+        "bullet_ingram", "bullet_ingram_noeffects", "bullet_mp5", "bullet_sniper_custom", "bullet_beretta_extra",
+        "bullet_m79", "grenade", "enemy_m79", "bullet_m79_alt", "molotov", NULL
     };
     for (int boss = 0; boss <= 1; ++boss) {
         for (size_t i = 0; i < sizeof rounds / sizeof rounds[0]; ++i) {
@@ -1289,6 +1825,7 @@ static void disarm_filter_test(void) {
             for (int hand = 0; hand <= 1; ++hand) {
                 enemy_scene(7);
                 *(const char**)(round_type + kTypeName) = rounds[i];
+                CHECK(near_round(bullet) == (i < 18));
                 if (boss)
                     *(const char**)(skin + kSkinName) = "gognitti_vinnie";
                 hit_arm(hand ? "Hand-R" : "Gun", 10, 0);
@@ -1617,12 +2154,12 @@ int main(void) {
             *(int*)pocket[id - 1] = 22;
             gun_load_clip(arsenal, 0, 3);
             gun_load_clip(arsenal, 1, 7);
-            CHECK(gun_switch(&owner, left, &next));
+            CHECK(gun_switch(&owner, left, 0, &next));
             CHECK(next == id - 1 && flags[next] && !flags[id]);
             CHECK(game_weapon_id(actor) == next && gun_clip(arsenal, 0) == (left ? 3 : 7));
             CHECK(*(int*)pocket[id - 1] == 22);
             owner.id = id - 1;
-            CHECK(gun_switch(&owner, 0, &next) && !next && !flags[id - 1]);
+            CHECK(gun_switch(&owner, 0, 0, &next) && !next && !flags[id - 1]);
             CHECK(gun_clip(arsenal, 0) == 0);
             item.id = id - 1;
             item.ammo = left ? 7 : 3;
@@ -1634,7 +2171,7 @@ int main(void) {
     flags[5] = 1;
     *(int*)pocket[5] = 6;
     owner.id = 10;
-    CHECK(gun_switch(&owner, 0, &next) && next == 5 && !flags[10] && flags[5]);
+    CHECK(gun_switch(&owner, 0, 0, &next) && next == 5 && !flags[10] && flags[5]);
     setup(10);
     g_player = actor;
     g_parse_pickup = test_parse;
@@ -1668,8 +2205,12 @@ int main(void) {
     config_load(ini);
     DeleteFileW(ini);
     CHECK(config_enemy_reactions());
+    death_drop_test();
     disarm_filter_test();
     melee_fallback_test();
+    melee_guard_test();
+    chase_ammo_test();
+    chase_test();
     enemy_landing_test();
     hurt_animation_test();
     injury_test();

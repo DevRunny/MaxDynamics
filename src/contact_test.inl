@@ -126,6 +126,23 @@ static void check_contacts(const wchar_t* path) {
         printf("wall %d reach %d real contact %d\n", wall, reaching, touch);
         check(wall ? reaching && touch : !reaching && !touch, "only an actual reachable wall can brace the arm");
     }
+    for (float wall : {-.42f, -2.0f}) {
+        g_wall_z = wall;
+        start(false, 0, 0);
+        check(ragdoll_react(&a, kTorso, nullptr, back, 21.25f, 9, 3), "fatal torso hit beside wall");
+        a.alive_dead = true;
+        check(ragdoll_spawn(&a, 0), "death before the first balance step");
+        bool reached = false, touch = false;
+        for (int j = 0; j < frames(1.0f); ++j) {
+            reaction_frame(1, dt);
+            check(ragdoll_state(&a, &body) && !body.protecting, "fatal reach never resumes living protection");
+            reached |= body.support_hand >= 0;
+            touch |= body.support_touch != 0;
+        }
+        printf("fatal wall %.2f reach %d contact %d released %d\n", wall, reached, touch, body.support_hand < 0);
+        check(wall > -.5f ? reached && touch : !reached && !touch, "only a nearby wall can sustain a dying arm");
+        check(body.support_hand < 0 && !ragdoll_reaction_count(), "a dead hand slips from the wall");
+    }
     g_wall_z = 0;
     auto oldMesh = g_profile_triangles;
     g_profile_triangles = [](void*, float* out, int capacity) {

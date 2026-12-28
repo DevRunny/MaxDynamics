@@ -1,15 +1,30 @@
 /* Part of ragdoll.cpp. Use the same Jolt clock, broad phase and level coordinates
    as the character solver, even when no character has fallen yet. */
 namespace {
+// A weak grip drives the existing drop, never an extra copy or a
+// kinematic version of the character's hand.
+struct DeathGrip {
+    Doll* owner = nullptr;
+    unsigned born = 0;
+    int hand = -1;
+    bool longGun = false, supporting = false;
+    Vec3 local, expected;
+    Quat turn;
+};
 struct LooseGun {
     BodyID body, level;
     Vec3 scan, path[kMaxSteps + 1], extent, launch, origin;
     float mass = 1;
     int steps = 0, scans = 0;
     bool separated = false, collect = false;
+    void* droppedBy = nullptr;
+    int id = 0;
+    DeathGrip grip;
 };
 LooseGun guns[WEAPON_SLOTS];
-int movingGuns, pendingGunMeshes;
+int movingGuns, pendingGunMeshes, heldGuns;
+
+bool gunDoorBlocked(Vec3Arg from, Vec3Arg way, Vec3Arg padding);
 
 Vec3 gunVec(const float* v) {
     return Vec3(v[0], v[1], v[2]);
@@ -115,10 +130,173 @@ float gunIntersection(Vec3Arg p, Vec3Arg v, Vec3Arg half, float range = 1) {
     }
     return lo;
 }
+
+constexpr float kGripTime = .34f;
+int gripBit(int hand) { return hand == kHandR ? 1 : 2; }
+
+void letGo(LooseGun& gun, const char* reason) {
+    DeathGrip& grip = gun.grip;
+    if (!grip.owner)
+        return;
+    Doll& d = *grip.owner;
+    if (d.born == grip.born) {
+        d.reaction.fatalArms &= ~gripBit(grip.hand);
+        game_log("weapon release %d hand %d after %.3f s: %s", int(&gun - guns), grip.hand,
+            d.age - d.reaction.deathAge, reason);
+    }
+    // Nothing changes the item's velocity or its swept path on release.
+    grip.owner = nullptr;
+    --heldGuns;
+}
+
+float gripPower(const Doll& d, int hand) {
+    const Reaction& r = d.reaction;
+    if (!(r.fatalArms & gripBit(hand)) || r.injury.loss[hand] >= .12f ||
+        (d.support.hand == hand && d.support.palm))
+        return 0;
+    float strength = max(0.f, 1.f - r.injury.loss[hand - 1] * 1.15f - r.injury.loss[hand - 2] * .68f);
+    float remaining = kGripTime * strength - (d.age - r.deathAge);
+    return strength * r.fatalPower * smooth(remaining / .11f);
+}
+
+bool foreEndHeld(const Doll& d, Mat44Arg m) {
+    const Reaction& r = d.reaction;
+    if (d.body[kHandL].IsInvalid() || d.support.hand == kHandL ||
+        (r.arms.hand == kHandL && r.arms.weight > .05f) || r.injury.loss[kHandL] >= .12f ||
+        r.injury.loss[kLoArmL] >= .30f || r.injury.loss[kUpArmL] >= .35f)
+        return false;
+    Vec3 p = m.InversedRotationTranslation() * part_position(d, kHandL);
+    return (p - Vec3(0, 0, Clamp(p.GetZ(), .11f, .52f))).LengthSq() < Square(.14f);
+}
+
+Vec3 limitGrip(Vec3Arg v, float maximum) {
+    return v.LengthSq() > Square(maximum) ? v * (maximum / v.Length()) : v;
+}
 } // namespace
+
+extern "C" int weapon_gripped(int slot) {
+    return unsigned(slot) < WEAPON_SLOTS && guns[slot].grip.owner != nullptr;
+}
+
+extern "C" void weapon_release(int slot) {
+    if (unsigned(slot) < WEAPON_SLOTS)
+        letGo(guns[slot], "pickup");
+}
+
+extern "C" void weapon_forget_owner(void* owner) {
+    if (!movingGuns)
+        return;
+    for (auto& gun : guns) {
+        if (gun.droppedBy == owner)
+            gun.droppedBy = nullptr;
+        if (gun.grip.owner && gun.grip.owner->character == owner)
+            letGo(gun, "owner gone");
+    }
+}
+
+extern "C" int weapon_grip(int slot, void* owner, int held, int side) {
+    if (!config_hold_weapon_on_death() || unsigned(slot) >= WEAPON_SLOTS || !owner ||
+        unsigned(side) > 1 || (side && held == weapon_single(held)) ||
+        !(one_handed(weapon_single(held)) || long_gun(held)))
+        return 0;
+    LooseGun& gun = guns[slot];
+    if (gun.body.IsInvalid() || gun.droppedBy != owner || gun.id != weapon_single(held))
+        return 0;
+    gun.droppedBy = nullptr;
+    int index = find(owner);
+    if (index < 0)
+        return 0;
+    Doll& d = g_doll[index];
+    int hand = side ? kHandL : kHandR;
+    if (d.down || !d.built || d.body[hand].IsInvalid() || d.reaction.fatalHeld != held ||
+        !game_skeleton_matches(owner, &d.skel))
+        return 0;
+    for (const auto& other : guns)
+        if (other.grip.owner == &d && other.grip.hand == hand)
+            return 0;
+    Mat44 wrist = body_matrix(d.body[hand]), model = body_matrix(gun.body);
+    Vec3 local = wrist.InversedRotationTranslation() * model.GetTranslation();
+    float elapsed = d.age - d.reaction.deathAge;
+    float power = gripPower(d, hand);
+    // A native drop can arrive between views. If its floor is not ready,
+    // retain the normal delayed launch instead of issuing a second push.
+    bool attach = !gun.level.IsInvalid() && elapsed >= 0 && elapsed <= .18f &&
+        power > .15f && local.LengthSq() < Square(.23f);
+    game_log("weapon grip %d id %d hand %d t %.3f gap %.3f power %.2f attached %d",
+        slot, held, hand, elapsed, local.Length(), power, attach);
+    if (!attach) {
+        d.reaction.fatalArms &= ~gripBit(hand);
+        return 0;
+    }
+    DeathGrip& grip = gun.grip;
+    grip.owner = &d;
+    grip.born = d.born;
+    grip.hand = hand;
+    grip.longGun = long_gun(held);
+    grip.supporting = grip.longGun && foreEndHeld(d, model);
+    grip.local = limitGrip(local, .11f);
+    grip.turn = wrist.GetQuaternion().Conjugated() * model.GetQuaternion();
+    ++heldGuns;
+    // The game's ejection velocity is for a loose gun. Start a retained
+    // one at the hand's velocity, without pulling its position backwards.
+    BodyInterface& bi = g_world->GetBodyInterface();
+    grip.expected = bi.GetPointVelocity(d.body[hand], RVec3(wrist * grip.local));
+    bi.SetLinearAndAngularVelocity(gun.body, grip.expected, bi.GetAngularVelocity(d.body[hand]));
+    return 1;
+}
+
+extern "C" void weapon_grip_step() {
+    if (!heldGuns)
+        return;
+    BodyInterface& bi = g_world->GetBodyInterface();
+    for (auto& gun : guns) {
+        DeathGrip& grip = gun.grip;
+        if (!grip.owner)
+            continue;
+        Doll& d = *grip.owner;
+        float power = gripPower(d, grip.hand);
+        if (!d.live || d.born != grip.born || d.down || power < .075f) {
+            letGo(gun, "relaxed");
+            continue;
+        }
+        BodyID hand = d.body[grip.hand];
+        Mat44 wrist = body_matrix(hand), item = body_matrix(gun.body);
+        Vec3 point = wrist * grip.local;
+        Vec3 gap = point - item.GetTranslation();
+        Vec3 velocity = bi.GetLinearVelocity(gun.body);
+        Vec3 relative = bi.GetPointVelocity(hand, RVec3(point)) - velocity;
+        if (gap.LengthSq() > Square(.135f) || relative.LengthSq() > Square(5.5f)) {
+            letGo(gun, "separated");
+            continue;
+        }
+        // A damped spring at the wrist. Limit the load on the small hand
+        // body, without turning a weapon impact into a second death impulse.
+        Vec3 gravity = g_world->GetGravity();
+        Vec3 force = (gap * 1080.f + relative * 44.f - gravity) * gun.mass;
+        force = limitGrip(force, 96.f * power);
+        bi.AddForce(gun.body, force);
+        bi.AddForce(hand, -limitGrip(force, 8.f * power));
+        grip.expected = velocity + (gravity + force / gun.mass) * kStep;
+
+        // The drop's origin is the grip. Once the left palm leaves the
+        // fore-end, the weight of the barrel turns the gun about that grip.
+        if (grip.supporting && !foreEndHeld(d, item))
+            grip.supporting = false;
+        bool hanging = grip.longGun && !grip.supporting;
+        Quat target = wrist.GetQuaternion() * grip.turn;
+        Vec3 turn = (target * item.GetQuaternion().Conjugated()).GetAngularVelocity(1.f);
+        Vec3 spin = bi.GetAngularVelocity(gun.body);
+        Vec3 rate = bi.GetAngularVelocity(hand) - spin;
+        Vec3 change = hanging ? item.GetAxisZ().Cross(gravity) * 2.5f - spin * 3.f :
+            (turn * 300.f + rate * 28.f) * power;
+        bi.SetAngularVelocity(gun.body, spin + limitGrip(change, 90.f) * kStep);
+    }
+}
 
 extern "C" void weapon_retire(int slot) {
     LooseGun& gun = guns[slot];
+    letGo(gun, "removed");
+    gun.droppedBy = nullptr;
     if (gun.collect) {
         gun.collect = false;
         --pendingGunMeshes;
@@ -155,6 +333,8 @@ extern "C" int weapon_spawn(int slot, int id, const float pose[12], const float 
     // then. Keep the projectile at the hand until the first populated view.
     gun.scan = at;
     gun.launch = gunVec(velocity);
+    gun.droppedBy = fallen_owner;
+    gun.id = id;
     gun.origin = at;
     gun.separated = false;
     gun.scans = 0;
@@ -239,9 +419,17 @@ extern "C" void weapon_start_frame() {
 extern "C" void weapon_sample_step() {
     if (!movingGuns)
         return;
-    for (auto& gun : guns)
-        if (!gun.body.IsInvalid() && gun.steps < kMaxSteps)
-            gun.path[++gun.steps] = Vec3(g_world->GetBodyInterface().GetPosition(gun.body));
+    for (auto& gun : guns) {
+        if (!gun.body.IsInvalid() && gun.steps < kMaxSteps) {
+            const Body* item = read_part(gun.body);
+            if (!item)
+                continue;
+            Vec3 position(item->GetPosition());
+            if (gun.grip.owner && (item->GetLinearVelocity() - gun.grip.expected).LengthSq() > Square(1.05f))
+                letGo(gun, "collision");
+            gun.path[++gun.steps] = position;
+        }
+    }
 }
 
 extern "C" int weapon_pose(int slot, float pose[12]) {
@@ -258,7 +446,7 @@ extern "C" int weapon_supported(int slot) {
 
 extern "C" int weapon_grounded(int slot) {
     const LooseGun& g = guns[slot];
-    if (g.level.IsInvalid() || g.body.IsInvalid() ||
+    if (g.grip.owner || g.level.IsInvalid() || g.body.IsInvalid() ||
         g_world->GetBodyInterface().GetLinearVelocity(g.body).LengthSq() > 1.f)
         return 0;
     Vec3 p = g.path[g.steps];
@@ -344,6 +532,7 @@ extern "C" int weapon_strike(const float from[3], const float to[3], float impul
     }
     if (slot >= 0) {
         LooseGun& gun = guns[slot];
+        letGo(gun, "struck");
         BodyInterface& bi = g_world->GetBodyInterface();
         Vec3 at = Vec3(bi.GetPosition(gun.body)), direction = d.Normalized();
         // A downward shot on a supported gun used to spend nearly the entire
@@ -394,7 +583,8 @@ extern "C" float weapon_reach(int slot, int owner, const float before[3], const 
                 continue;
         }
         Vec3 point = p + w * t, reach = base + v * (t / n);
-        if (!gunBlocked(g, reach + Vec3(0, .88f, 0), point))
+        Vec3 chest = reach + Vec3(0, .88f, 0);
+        if (!gunBlocked(g, chest, point) && !gunDoorBlocked(chest, point - chest, Vec3::sZero()))
             return (i + t) / n;
     }
     return 2;
@@ -426,7 +616,8 @@ extern "C" int weapon_route(int slot, const float start[3], const float threat[3
                 gunBlocked(g, p - Vec3(0, .67f, 0), p - Vec3(0, .67f, 0) + dir * .55f))
                 clear = false;
         }
-        if (!clear || !gunBlocked(g, feet + dir * .35f + Vec3(0, .22f, 0), feet + dir * .35f - Vec3(0, .25f, 0)))
+        if (!clear || gunDoorBlocked(at, dir * .14f, Vec3(.24f, .67f, .24f)) ||
+            !gunBlocked(g, feet + dir * .35f + Vec3(0, .22f, 0), feet + dir * .35f - Vec3(0, .25f, 0)))
             continue;
         float score = dir.Dot(wish) + (retreat && gunBlocked(g, eye, at + dir * 1.6f) ? 2.f : 0.f);
         if (score > best) {

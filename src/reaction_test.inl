@@ -258,6 +258,86 @@ static void check_boss_reactions(float dt) {
 
 #include "step_test.inl"
 
+static void check_fatal_motion(const wchar_t* path, float dt) {
+    Actor& a = g_actor[1];
+    const float back[] = {0, 0, -1};
+    struct Finish {
+        float duration = 0, drop = 0;
+        int steps = 0;
+    };
+    auto finish = [&](int part, float speed, bool walking = false) {
+        ragdoll_drop_all();
+        upright(a);
+        ReactionState pose{};
+        if (walking) {
+            check(ragdoll_react(&a, kTorso, nullptr, back, 21.25f, 6, 3), "take a step before the fatal hit");
+            for (int j = 0; j < frames(.35f); ++j) {
+                reaction_frame(1, dt);
+                if (ragdoll_reaction_state(&a, &pose) && (pose.contacts == 1 || pose.contacts == 2))
+                    break;
+            }
+            check(pose.contacts == 1 || pose.contacts == 2, "one supporting foot before death");
+        }
+        check(ragdoll_react(&a, part, nullptr, back, speed, 8, 3), "fatal round starts a reaction");
+        RagdollState first{}, body{};
+        ragdoll_state(&a, &first);
+        a.alive_dead = true;
+        check(ragdoll_spawn(&a, 0) && ragdoll_state(&a, &body) &&
+            fabsf(first.max_speed - body.max_speed) < .001f, "a fatal round imparts its momentum once");
+        int oldSteps = pose.steps;
+        Finish result;
+        for (int j = 0; j < frames(1.0f); ++j) {
+            if (!ragdoll_reaction_state(&a, &pose))
+                break;
+            check(pose.dying && !pose.firing && !ragdoll_reacting(&a) && !ragdoll_downed(&a),
+                "residual motion cannot fire or return to living recovery");
+            result.steps = pose.steps - oldSteps;
+            result.duration = (j + 1) * dt;
+            reaction_frame(1, dt);
+            check(ragdoll_state(&a, &body) && isfinite(body.max_speed) && body.max_gap < .055f,
+                "bounded joints during the last step");
+            result.drop = fmaxf(result.drop, first.pelvis[1] - body.pelvis[1]);
+        }
+        printf("fatal %d speed %.2f walking %d steps %d drive %.3f s drop %.3f m\n",
+            part, speed, walking, result.steps, result.duration, result.drop);
+        check(!ragdoll_reaction_count() && ragdoll_has(&a), "muscle effort ends without losing the corpse");
+        return result;
+    };
+    check(config_fatal_reactions(), "existing EnemyReactions users get fatal reactions by default");
+    Finish chest = finish(kTorso, 21.25f);
+    Finish pelvis = finish(kPelvis, 21.25f);
+    Finish moving = finish(kTorso, 5, true);
+    check(chest.steps == 1 && moving.steps == 1, "a supported enemy can finish exactly one catch step");
+    check(pelvis.drop > .06f && pelvis.duration > chest.duration, "a pelvic wound lets the knees yield");
+    check(finish(kTorso, 34).duration < chest.duration, "higher impact leaves less usable effort");
+    check(finish(kTorso, 36).duration == 0 && finish(kHead, 5).duration == 0,
+          "a heavy blow or head shot immediately cuts all effort");
+
+    ragdoll_drop_all();
+    g_platform = true;
+    upright(a, 0, 3.8f);
+    a.top[10] += g_platformHeight;
+    check(ragdoll_react(&a, kTorso, nullptr, back, 21.25f, 8, 3), "fatal torso hit in midair");
+    a.alive_dead = true;
+    check(ragdoll_spawn(&a, 0), "death above the lower floor");
+    ReactionState falling{};
+    RagdollState fall{};
+    for (int j = 0; j < frames(1.0f); ++j) {
+        reaction_frame(1, dt);
+        if (ragdoll_reaction_state(&a, &falling))
+            check(!falling.contacts && !falling.steps && falling.elapsed < .13f, "no support or step in midair");
+    }
+    check(!ragdoll_reaction_count() && ragdoll_state(&a, &fall) && fall.pelvis[1] < kFloor + 1,
+        "an unsupported body falls to the floor below");
+    g_platform = false;
+
+    write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\nFatalReactions=0\r\n");
+    config_load(path);
+    Finish legacy = finish(kTorso, 21.25f);
+    check(!config_fatal_reactions() && fabsf(legacy.duration - .55f) < dt + .02f,
+        "opt-out retains the 1.7.0 chest fade");
+}
+
 static void check_reactions(const wchar_t* path) {
     int saved = g_weapon;
     bool level = g_level_on, quiet = g_quiet;
@@ -455,6 +535,7 @@ static void check_reactions(const wchar_t* path) {
     g_edge_z = 60.0f;
     for (int count : {1, 2, 6, 24})
         reaction_cost(count, dt);
+    check_fatal_motion(path, dt);
     ragdoll_drop_all();
     check(!ragdoll_reaction_count(), "level reset releases all muscle controllers");
     g_level_on = level;

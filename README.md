@@ -27,12 +27,14 @@ These options are off by default. Edit the file and restart the game.
 | Section | Setting | Effect |
 | --- | --- | --- |
 | `[EnemyReactions]` | `Enabled=1` | Enemies can brace against walls, catch a fall, cover wounds and return fire. Opening a door can push them back. |
-| `[WeaponPhysics]` | `Enabled=1` | Max can shoot a gun out of an enemy’s hand and catch it in midair. Enemies who can’t find a loaded gun charge Max with a pipe or a bat. |
+| `[WeaponPhysics]` | `Enabled=1` | Max can shoot a gun out of an enemy’s hand and catch it in midair. Disarmed enemies within 3 m charge with a pipe or bat. Farther away, they look for a gun first. |
 | `[ShootDodge]` | `ProneFire=1` | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
 | `[Knockdown]` | `Enabled=1` | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |
 
-The full guide covers blast reactions, wall collisions, jump height,
-weapon force and gravity.
+With enemy reactions on, enemies duck when bullets pass close by.
+After a fatal hit they can finish a step or brace against a wall.
+Enable weapon physics too and Max can pick up a gun while the falling
+enemy still holds it.
 
 [All settings](docs/settings.md) · [Все настройки](docs/settings.ru.md)
 

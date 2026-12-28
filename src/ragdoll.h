@@ -10,6 +10,13 @@ int ragdoll_has(void* character);
 /* Bullet reactions use the level frame. A successful call consumes the
    impulse, including when the game reports death during this same shot. */
 void ragdoll_observe(void* character);
+/* Visual reactions do not enter the physical hit or firing paths. */
+void ragdoll_near_flight(const float from[3], const float to[3], unsigned owner);
+void ragdoll_near_hit(void* character);
+void ragdoll_near_draw(void* top);
+void ragdoll_near_restore(const void* top);
+void ragdoll_near_reset(void);
+float ragdoll_near_state(void* actor, float* side);
 int ragdoll_react(void* character, int part, const float* point, const float dir[3],
     float speed, float damage, int weapon);
 int ragdoll_reacting(void* character);
