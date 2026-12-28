@@ -130,12 +130,46 @@ static void prone_gate(unsigned char* evaluator, void* edx, unsigned char* props
         wr(dodge + kStateDone, &done, 1);
 }
 
+/* The dodge clears temporary invulnerability just before CanGetUp.
+   The get-up unblocks bullet time on its last frame. Let the engine
+   deliver both messages under the ragdoll, even with ProneFire off. */
+static void interrupted_dodge_evaluate(unsigned char* evaluator, void* edx, unsigned char* props) {
+    unsigned char *dodge = evaluator + kDodgeState, *shoot = evaluator + 9;
+    unsigned char active, done, ready, fire, no = 0;
+    int clip;
+    if (rd_ptr(dodge, 0) != g_base + kDodgeVtable || rd_ptr(dodge, 0x10) != props ||
+        rd_ptr(dodge, 0x15) != shoot || !rd(dodge + kStateActive, &active, 1) || !active ||
+        !rd(dodge + kStateClip, &clip, 4) || clip < 26 || clip > 37 ||
+        !rd(dodge + kStateDone, &done, 1) || !rd(props + kCanGetUp, &ready, 1) ||
+        !rd(shoot + 0x0a, &fire, 1)) {
+        ragdoll_dodge_progress(g_interrupted_dodge, 0);
+        g_prone_evaluate(evaluator, edx);
+        return;
+    }
+    if (fire)
+        wr(shoot + 0x0a, &no, 1);
+    if (clip < 34 && ready && !done)
+        prone_gate(evaluator, edx, props, clip, ready, done, 0);
+    else
+        g_prone_evaluate(evaluator, edx);
+    if (fire)
+        wr(shoot + 0x0a, &fire, 1);
+    if (!rd(dodge + kStateActive, &active, 1) || !active || !rd(dodge + kStateClip, &clip, 4))
+        clip = 0;
+    ragdoll_dodge_progress(g_interrupted_dodge, clip);
+}
+
 static void __fastcall prone_evaluate(void* controller, void* edx) {
     unsigned char *evaluator = controller, *dodge = evaluator + kDodgeState;
     unsigned char *props, *input, *arsenal, active, done, air, ready;
     unsigned number;
     int clip, weapon, right, left, fire, moves, target, reload, landed;
     float angle = 0;
+    if (g_interrupted_dodge && g_interrupted_dodge == g_player &&
+        rd_ptr(evaluator, 5) == (unsigned char*)g_player + kActorProperties) {
+        interrupted_dodge_evaluate(evaluator, edx, (unsigned char*)g_player + kActorProperties);
+        return;
+    }
     /* A queued reload or weapon switch belongs to the current get-up. */
     if ((!g_prone_enabled && g_prone.phase != ProneExit && g_prone.phase != ProneRise) ||
         !g_player || rd_ptr(evaluator, 5) != (unsigned char*)g_player + kActorProperties)

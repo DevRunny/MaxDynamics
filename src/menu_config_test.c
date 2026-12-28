@@ -84,6 +84,16 @@ static const struct SettingCase {
     { MENU_BOSS_FALLS, "Bosses", "BulletKnockdowns", 0, "1" },
     { MENU_BOSS_DISARM, "Bosses", "Disarm", 0, "1" },
     { MENU_BOSS_BLAST, "Bosses", "BlastKnockdowns", 1, "0" },
+    { MENU_DISARM_BERETTA, "DisarmWeapons", "Beretta", 1, "0" },
+    { MENU_DISARM_DUAL_BERETTA, "DisarmWeapons", "DualBeretta", 1, "0" },
+    { MENU_DISARM_EAGLE, "DisarmWeapons", "DesertEagle", 1, "0" },
+    { MENU_DISARM_SAWED, "DisarmWeapons", "SawedOff", 0, "1" },
+    { MENU_DISARM_PUMP, "DisarmWeapons", "PumpShotgun", 0, "1" },
+    { MENU_DISARM_INGRAM, "DisarmWeapons", "Ingram", 0, "1" },
+    { MENU_DISARM_DUAL_INGRAM, "DisarmWeapons", "DualIngram", 0, "1" },
+    { MENU_DISARM_COLT, "DisarmWeapons", "ColtCommando", 0, "1" },
+    { MENU_DISARM_JACKHAMMER, "DisarmWeapons", "Jackhammer", 0, "1" },
+    { MENU_DISARM_SNIPER, "DisarmWeapons", "Sniper", 1, "0" },
 };
 
 static int all_settings(void) {
@@ -101,6 +111,8 @@ static int all_settings(void) {
     for (id = MENU_FIRST; id < MENU_END; ++id) {
         const struct SettingCase* entry = &cases[id - MENU_FIRST];
         CHECK(id == entry->id && config_menu_get(id) == entry->initial);
+        if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER)
+            CHECK(GetPrivateProfileIntW(L"DisarmWeapons", menu_setting(id)->key, -1, path) == (UINT)entry->initial);
     }
     for (id = MENU_FIRST; id < MENU_END; ++id) {
         const struct SettingCase* entry = &cases[id - MENU_FIRST];
@@ -177,6 +189,38 @@ static int impulse_settings(void) {
     CHECK(config_menu_impulse() == 1.25f && !config_push(13));
     CHECK(config_menu_set(MENU_IMPULSE_ENABLED, 1) && config_push(13) == 2.5f);
     CHECK(config_menu_set_impulse(0) && config_menu_get(MENU_IMPULSE_ENABLED) && !config_push(13));
+    return 1;
+done:
+    return 0;
+}
+
+static int disarm_settings(void) {
+    /* A 1.9.0 INI has the same weapon names in Impulse but no DisarmWeapons. */
+    const char original[] = "[WeaponPhysics]\nEnabled=1\n[Impulse]\nBeretta=0\nDualBeretta=0.5\n"
+                            "PumpShotgun=1\nSniper=0\n";
+    static const int weapons[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 15};
+    PUT(original);
+    config_load(path);
+    for (int w = -1; w <= 16; ++w)
+        CHECK(config_disarm_weapon(w) == (w == 3 || w == 4 || w == 5 || w == 15));
+    EXPECT(original);
+
+    /* Select one gun at a time, including single and paired variants. */
+    for (int id = MENU_DISARM_BERETTA; id <= MENU_DISARM_SNIPER; ++id)
+        CHECK(config_menu_set(id, 0));
+    for (int w = -1; w <= 16; ++w)
+        CHECK(!config_disarm_weapon(w));
+    CHECK(config_menu_set(MENU_IMPULSE_ENABLED, 0));
+    for (int id = MENU_DISARM_BERETTA; id <= MENU_DISARM_SNIPER; ++id) {
+        int selected = weapons[id - MENU_DISARM_BERETTA];
+        CHECK(config_menu_set(id, 1) && config_disarm_weapon(selected));
+        config_load(path);
+        for (int w = -1; w <= 16; ++w)
+            CHECK(config_disarm_weapon(w) == (w == selected));
+        CHECK(config_menu_set(id, 0));
+    }
+    CHECK(config_menu_set(MENU_IMPULSE_ENABLED, 1));
+    CHECK(!config_push(3) && config_push(4) == 1.25f && config_push(7) == 2.5f && !config_push(15));
     return 1;
 done:
     return 0;
@@ -303,6 +347,7 @@ int main(void) {
         return 1;
     CHECK(all_settings());
     CHECK(impulse_settings());
+    CHECK(disarm_settings());
     CHECK(dependencies());
     CHECK(boss_settings());
     CHECK(limits());

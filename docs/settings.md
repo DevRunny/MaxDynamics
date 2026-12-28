@@ -2,13 +2,14 @@
 
 [Русский](settings.ru.md)
 
-Pause the game and open **Options > MaxDynamics**. All 44 settings are
+Pause the game and open **Options > MaxDynamics**. All 54 settings are
 built into the game's menu. Changes take effect without a restart and
 save automatically to `MaxDynamics.ini` next to `maxpayne.exe`.
 
 | Page | Settings |
 | --- | --- |
 | Enemies | Turn on Hit reactions for Near misses and Fatal hits. Death grip requires both Hit reactions and Weapon physics. |
+| Enemies > Disarm weapons | Choose which guns Max can use to disarm enemies. Requires Weapon physics. |
 | Bosses | Bullet knockdown requires Hit reactions. Blast knockdown uses Blasts vs foes and Props vs foes. Disarm requires Weapon physics. |
 | Shoot dodge | Turn on Wall impacts for Active ragdoll. Dive height and Prone fire work independently. |
 | Knockdowns | The Knockdowns switch controls all six options. Grenade hit requires Body contact. Blasts vs foes, Blasts vs Max, Props vs foes and Props vs Max work independently of Body contact. |
@@ -41,6 +42,7 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. |
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Max can shoot guns out of enemies’ hands. |
 | `[WeaponPhysics]` | `HoldWeaponOnDeath` | `1` | 0 or 1 | Enemies can briefly hold on to a gun after death. Requires `WeaponPhysics` and `EnemyReactions`. |
+| `[DisarmWeapons]` | [Gun name](#disarm-weapons) | Varies | 0 or 1 | Shots from this gun can disarm enemies. Requires `WeaponPhysics`. |
 | `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits and moving doors. |
 | `[EnemyReactions]` | `NearMissReactions` | `1` | 0 or 1 | Enemies duck when a bullet passes close by. Requires `Enabled=1`. |
 | `[EnemyReactions]` | `FatalReactions` | `1` | 0 or 1 | A dying enemy can finish a step or brace against a wall. Requires `Enabled=1`. |
@@ -100,10 +102,37 @@ controls grenades and M79 rounds. **Props vs foes** controls exploding objects.
 Turn off **Blast knockdown** to exclude bosses from both. Damage and direct
 grenade hits before detonation stay the same.
 
-With `[WeaponPhysics]` enabled, shoot an enemy’s gun to knock it loose.
-Only the Beretta (single or dual), Desert Eagle and sniper rifle can
-disarm enemies. Turn on **Bosses > Disarm** to allow the same shots against
-bosses. Arm hits also require **Hit reactions**.
+### Disarm weapons
+
+Turn on **Enemies > Weapon physics** and open **Enemies > Disarm weapons**.
+Choose which guns Max can fire to knock a weapon out of an enemy’s hand.
+Each switch applies to direct hits on the gun and shots to the arm.
+Arm hits also require **Hit reactions**. For bosses, turn on **Bosses > Disarm**.
+
+| Menu | Key in `[DisarmWeapons]` | Default |
+| --- | --- | --- |
+| Beretta | `Beretta` | `1` |
+| Dual Berettas | `DualBeretta` | `1` |
+| Desert Eagle | `DesertEagle` | `1` |
+| Sawed-off | `SawedOff` | `0` |
+| Pump shotgun | `PumpShotgun` | `0` |
+| Ingram | `Ingram` | `0` |
+| Dual Ingrams | `DualIngram` | `0` |
+| Colt Commando | `ColtCommando` | `0` |
+| Jackhammer | `Jackhammer` | `0` |
+| Sniper rifle | `Sniper` | `1` |
+
+If your INI has no `[DisarmWeapons]` section, these defaults keep the previous
+behaviour. Turn off all ten switches to disable disarming while keeping
+weapon physics, pickups and drops on death.
+
+Hits from selected guns to the same arm within 0.12 seconds count together.
+
+- Hand holding the gun — one hit breaks the grip.
+- Forearm — 8 points of damage.
+- Upper arm — 12 points of damage.
+
+### Weapon drops and pickups
 
 A boss can keep shooting with a second pistol or a spare gun. Otherwise,
 he tries to pick up a gun even at close range. If he can’t find one,
@@ -112,7 +141,7 @@ he draws a pipe or bat.
 A hit on the gun alone deals no damage. Max can catch it in midair.
 Dropped guns keep the rounds left in the magazine.
 
-With both sections enabled, Max can pick up a gun while the dead enemy
+With **Death grip** on, Max can pick up a gun while the dead enemy
 still holds it. An injured arm lets go sooner. Each hand can release
 its pistol separately. The right hand holds on to a rifle or shotgun.
 This also works with `FatalReactions=0`.
@@ -137,13 +166,6 @@ When Max is at least 6 m away, the enemy draws the gun and resumes firing.
 
 Enemies swing only at Max and wait for allies to move out of the way.
 They swing a pipe within 1.6 m and a bat within 1.9 m.
-
-Enable both features to disarm an enemy with a shot to the arm.
-Hits to the same arm within 0.12 seconds count together.
-
-- Hand holding the gun — one hit breaks the grip.
-- Forearm — 8 points of damage.
-- Upper arm — 12 points of damage.
 
 ## Prone fire
 

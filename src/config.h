@@ -25,6 +25,8 @@ int config_menu_set_impulse(float value);
 /* Whether the log file is wanted. Off until a file turns it on. */
 int config_log(void);
 int config_weapon_physics(void);
+/* The firing weapon's WEAPONID. Single and paired guns have separate switches. */
+int config_disarm_weapon(int weapon);
 /* Physical reactions to bullets for enemies, independent of Max's dive. */
 int config_enemy_reactions(void);
 int config_boss_falls(void);

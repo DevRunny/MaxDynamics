@@ -5,6 +5,8 @@
 #define ragdoll_reaction_aim test_aim
 #define ragdoll_reacting test_reacting
 #define ragdoll_downed test_down
+#define ragdoll_dodge_pending test_dodge_pending
+#define ragdoll_dodge_progress test_dodge_progress
 #define policy_on_death test_physical_death
 #include "game.c"
 #undef policy_on_death
@@ -13,6 +15,8 @@
 #undef ragdoll_reaction_aim
 #undef ragdoll_reacting
 #undef ragdoll_downed
+#undef ragdoll_dodge_pending
+#undef ragdoll_dodge_progress
 
 static unsigned char actor[0x800], arsenal[64], hands[kHandBytes * 2], pocket[16][32], flags[16];
 static unsigned char image[0x500000];
@@ -341,6 +345,8 @@ static void __fastcall fake_place(void* placed, void* edx, void* r, const float*
     memcpy(flying + kShotPosOff, at, 12);
 }
 static void __fastcall fake_refresh(void* placed, void* edx) {}
+
+#include "dodge_blast_test.inl"
 
 static int script_deaths, physical_deaths;
 void test_physical_death(void* who) {
@@ -1866,6 +1872,7 @@ static void disarm_filter_test(void) {
         puts("disarm filters for gun hits, arm wounds, pellets, bosses and synchronous shots ok");
 }
 
+#include "disarm_weapons_test.inl"
 #include "boss_disarm_test.inl"
 
 static int playback;
@@ -2139,6 +2146,7 @@ int main(void) {
     door_game_test();
     scene_test();
     prone_test();
+    interrupted_dodge_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
         return 1;
     CHECK(WritePrivateProfileStringW(L"WeaponPhysics", L"Enabled", L"1", ini));
@@ -2219,6 +2227,7 @@ int main(void) {
     CHECK(config_enemy_reactions());
     death_drop_test();
     disarm_filter_test();
+    disarm_weapons_test();
     boss_disarm_test();
     melee_fallback_test();
     melee_guard_test();

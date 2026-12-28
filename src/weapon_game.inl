@@ -313,6 +313,80 @@ static struct GunOwner* gun_lookup(unsigned number) {
     return NULL;
 }
 
+// Both Ingrams share their rounds. All three shotguns fire the same
+// centre pellet. Only the weapon at launch can distinguish these cases.
+enum { kIngramRound = -1, kStraightPellet = -2 };
+
+static int gun_round_weapon(const unsigned char* type) {
+    static const struct { const char* name; int id; } rounds[] = {
+        {"beretta", 3}, {"berettadual", 4}, {"deserteagle", 5},
+        {"sniper", 15}, {"sniper2x", 15}, {"sniper4x", 15},
+        {"ingram", kIngramRound}, {"ingram_noeffects", kIngramRound}, {"mp5", 10},
+        {"shotgun_straight", kStraightPellet},
+        {"sawedshotgun", 6}, {"sawedshotgun_group", 6},
+        {"pumpshotgun", 7}, {"pumpshotgun_group", 7},
+        {"jackhammer", 11}, {"jackhammer_group", 11}
+    };
+    const char* name = (const char*)rd_ptr(type, kTypeName);
+    __try {
+        if (name && !_strnicmp(name, "bullet_", 7))
+            for (size_t i = 0; i < sizeof rounds / sizeof rounds[0]; ++i)
+                if (!_stricmp(name + 7, rounds[i].name))
+                    return rounds[i].id;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
+// Bound the work per flight even in a burst. Store the source, never the
+// switch value: a change on the pause screen applies to the next impact.
+static struct GunRound {
+    void *shot, *type;
+    int weapon;
+} g_rounds[256];
+
+static struct GunRound* gun_round_slot(void* shot) {
+    unsigned key = PtrToUlong(shot) >> 4;
+    struct GunRound* freeSlot = NULL;
+    for (unsigned i = 0; i < 8; ++i) {
+        struct GunRound* r = &g_rounds[((key ^ (key >> 8)) + i) & 255];
+        if (r->shot == shot)
+            return r;
+        if (!r->shot && !freeSlot)
+            freeSlot = r;
+    }
+    return freeSlot;
+}
+
+static void gun_track_round(void* shot, unsigned owner) {
+    struct GunRound* r = gun_round_slot(shot);
+    unsigned char harms, *type = rd_ptr(shot, kShotTypeOff);
+    if (!r)
+        return;
+    r->shot = NULL; // the pool can reinitialise a live address in place
+    if (!type || !rd(type + kTypeHarmsOff, &harms, 1) || !harms)
+        return;
+    int weapon = gun_round_weapon(type);
+    if (!weapon)
+        return;
+    if (weapon < 0) {
+        unsigned player;
+        int id;
+        if (gun_number(g_player, &player) && player == owner)
+            id = game_weapon_id(g_player);
+        else {
+            struct GunOwner* o = gun_lookup(owner);
+            id = o ? o->id : 0;
+        }
+        if (weapon == kIngramRound ? (id == 8 || id == 9) : (id == 6 || id == 7 || id == 11))
+            weapon = id;
+    }
+    r->shot = shot;
+    r->type = type;
+    r->weapon = weapon;
+}
+
 static void gun_start_clip(unsigned char* choice, int clip, float time, float blend);
 #include "melee_game.inl"
 
@@ -340,6 +414,7 @@ static void guns_settings_changed(int enabled) {
         return;
     }
     g_gun_finishing = !enabled;
+    memset(g_rounds, 0, sizeof g_rounds);
     memset(g_gun_contacts, 0, sizeof g_gun_contacts);
     memset(&g_gun_ray, 0, sizeof g_gun_ray);
     for (int i = 0; i < kMen; ++i) {
@@ -676,6 +751,7 @@ static void guns_clear(void) {
     weapon_reset();
     memset(g_drop, 0, sizeof g_drop);
     memset(g_gun_owner, 0, sizeof g_gun_owner);
+    memset(g_rounds, 0, sizeof g_rounds);
     memset(g_gun_contacts, 0, sizeof g_gun_contacts);
     g_gun_count = 0;
     g_gun_finishing = 0;
@@ -697,6 +773,11 @@ static void gun_forget(int i) {
 
 static void __fastcall gun_destroy(void* shot, void* edx) {
     int i;
+    if (g_weapon_enabled) {
+        struct GunRound* r = gun_round_slot(shot);
+        if (r && r->shot == shot)
+            r->shot = NULL;
+    }
     melee_forget(shot);
     if (g_gun_count)
         for (i = 0; i < WEAPON_SLOTS; i++) {
@@ -874,9 +955,10 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
                 slot = i;
         }
     g_gun_init(shot, edx, owner, manager, room, from, at, axes);
-    if (g_weapon_enabled)
+    if (g_weapon_enabled) {
+        gun_track_round(shot, owner);
         melee_track(shot, owner);
-    else if (g_swingCount)
+    } else if (g_swingCount)
         melee_forget(shot);
     if (q && q->aiming) {
         unsigned source;
@@ -1122,23 +1204,21 @@ static int gun_explosive(void* shot) {
 /* During flight the projectile identifies the weapon even after a switch.
    Only a synchronous hit outside a flight uses the shooter's current gun. */
 static int gun_disarming_round(void* shooter) {
-    const char* name;
-    if (!g_gun_ray.inFlight) {
-        int id = weapon_single(game_weapon_id(shooter));
-        return id == 3 || id == 5 || id == 15;
-    }
-    if (!g_gun_ray.shot || gun_explosive(g_gun_ray.shot) != 0)
+    void* shot = g_gun_ray.shot;
+    if (!g_gun_ray.inFlight)
+        return config_disarm_weapon(game_weapon_id(shooter));
+    if (!shot || gun_explosive(shot) != 0)
         return 0;
-    name = (const char*)rd_ptr(rd_ptr(g_gun_ray.shot, kShotTypeOff), kTypeName);
-    if (!name)
-        return 0;
-    __try {
-        return !_stricmp(name, "bullet_beretta") || !_stricmp(name, "bullet_berettadual") ||
-               !_stricmp(name, "bullet_deserteagle") || !_stricmp(name, "bullet_sniper") ||
-               !_stricmp(name, "bullet_sniper2x") || !_stricmp(name, "bullet_sniper4x");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    unsigned char* type = rd_ptr(shot, kShotTypeOff);
+    const struct GunRound* r = gun_round_slot(shot);
+    int weapon = r && r->shot == shot && r->type == type ? r->weapon : gun_round_weapon(type);
+    // A round restored from a save may have no launch record. Never
+    // guess from the gun held now when the possible sources differ.
+    if (weapon == kIngramRound)
+        return config_disarm_weapon(8) && config_disarm_weapon(9);
+    if (weapon == kStraightPellet)
+        return config_disarm_weapon(6) && config_disarm_weapon(7) && config_disarm_weapon(11);
+    return config_disarm_weapon(weapon);
 }
 
 static int gun_contacted(void* shot) {

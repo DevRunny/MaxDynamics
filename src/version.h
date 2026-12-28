@@ -3,7 +3,7 @@
 
 /* The version of the mod: the DLL, its log and the release archive take it
    from here. Change both lines together. */
-#define MAXDYNAMICS_VERSION_NUMBERS 1, 9, 0, 0
-#define MAXDYNAMICS_VERSION "1.9.0"
+#define MAXDYNAMICS_VERSION_NUMBERS 1, 9, 1, 0
+#define MAXDYNAMICS_VERSION "1.9.1"
 
 #endif

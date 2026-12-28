@@ -35,14 +35,18 @@ static int consume(const char** cursor, const char* end, const char* expected) {
     return 1;
 }
 
-/* Check the native order and the extra Back from More weapons to Impulse. */
+/* Check the native order and the Back buttons for both nested weapon lists. */
 static void check_pages(const char* text, unsigned bytes) {
     static const char* const names[] = {
-        "MaxDynamics", "Enemies", "Bosses", "Shoot dodge", "Knockdowns", "Bodies", "Impulse", "More weapons", "General"
+        "MaxDynamics", "Enemies", "Disarm weapons", "Bosses", "Shoot dodge", "Knockdowns", "Bodies",
+        "Impulse", "More weapons", "General"
     };
     static const int controls[][11] = {
         { 0 },
         { MENU_ENEMIES, MENU_NEAR_ID, MENU_FATAL, MENU_WEAPONS, MENU_HOLD },
+        { MENU_DISARM_BERETTA, MENU_DISARM_DUAL_BERETTA, MENU_DISARM_EAGLE, MENU_DISARM_SAWED,
+          MENU_DISARM_PUMP, MENU_DISARM_INGRAM, MENU_DISARM_DUAL_INGRAM, MENU_DISARM_COLT,
+          MENU_DISARM_JACKHAMMER, MENU_DISARM_SNIPER },
         { MENU_BOSS_FALLS, MENU_BOSS_BLAST, MENU_BOSS_DISARM },
         { MENU_DODGE, MENU_ACTIVE, MENU_DODGE_HEIGHT, MENU_PRONE },
         { MENU_KNOCK_MASTER, MENU_KNOCK, MENU_GRENADE_HIT, MENU_BLAST_ENEMIES, MENU_BLAST_PLAYER,
@@ -77,6 +81,10 @@ static void check_pages(const char* text, unsigned bytes) {
             CHECK(s && s->label && s->tip);
             if (!s || !s->label || !s->tip) return;
             CHECK(*s->label && *s->tip && !strchr(s->label, '"') && !strchr(s->tip, '"'));
+            if (!strcmp(names[page], "Disarm weapons")) {
+                int impulse = id == MENU_DISARM_SNIPER ? MENU_SNIPER : MENU_BERETTA + (id - MENU_DISARM_BERETTA);
+                CHECK(!s->ticks && !strcmp(s->label, menu_setting(impulse)->label));
+            }
             ++seen[id - MENU_FIRST];
             int n = sprintf_s(expected, sizeof expected,
                 "[%s]\r\nName = \"%s\";\r\nToolTip = \"%s\";\r\nID = %d;\r\n",
@@ -85,12 +93,13 @@ static void check_pages(const char* text, unsigned bytes) {
                 sprintf_s(expected + n, sizeof expected - n, "Ticks = %d;\r\n", s->ticks);
             if (!consume(&text, end, expected)) return;
         }
-        if (!strcmp(names[page], "Impulse")) continue;
+        if (!strcmp(names[page], "Enemies") || !strcmp(names[page], "Impulse")) continue;
         if (!consume(&text, end, back)) return;
-        if (!strcmp(names[page], "More weapons") && !consume(&text, end, back)) return;
+        if ((!strcmp(names[page], "Disarm weapons") || !strcmp(names[page], "More weapons")) &&
+            !consume(&text, end, back)) return;
     }
     CHECK(consume(&text, end, back) && text == end);
-    CHECK(MENU_END - MENU_FIRST == 44);
+    CHECK(MENU_END - MENU_FIRST == 54);
     for (int id = MENU_FIRST; id < MENU_END; ++id)
         CHECK(seen[id - MENU_FIRST] == 1);
 }

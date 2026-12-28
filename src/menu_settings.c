@@ -2,6 +2,7 @@
 
 #define SWITCH(section, key, initial, label, tip) { L##section, L##key, 0, 1, initial, 0, label, tip }
 #define FORCE(key, label) { L"Impulse", L##key, 0, 5, 1, 51, label, "Multiplies All weapons (0 to 5). Default 1. Requires Impulse." }
+#define DISARM(key, initial, label) SWITCH("DisarmWeapons", key, initial, label, "Allow shots from this weapon to disarm enemies. Requires Weapon physics.")
 
 /* Keep the order of enum MenuSetting. Ticks only affect the UI. Loading
    an INI or visiting a page preserves intermediate hand-edited values. */
@@ -49,7 +50,17 @@ static const MenuSettingInfo settings[] = {
     SWITCH("Knockdown", "MasterEnabled", 1, "Knockdowns", "Turn this page on or off. Keeps the individual settings."),
     SWITCH("Bosses", "BulletKnockdowns", 0, "Bullet knockdown", "Bullets can knock bosses down. Requires Hit reactions."),
     SWITCH("Bosses", "Disarm", 0, "Disarm", "Shoot weapons out of bosses' hands. Requires Weapon physics."),
-    SWITCH("Bosses", "BlastKnockdowns", 1, "Blast knockdown", "Allow Blasts vs foes and Props vs foes to affect bosses.")
+    SWITCH("Bosses", "BlastKnockdowns", 1, "Blast knockdown", "Allow Blasts vs foes and Props vs foes to affect bosses."),
+    DISARM("Beretta", 1, "Beretta"),
+    DISARM("DualBeretta", 1, "Dual Berettas"),
+    DISARM("DesertEagle", 1, "Desert Eagle"),
+    DISARM("SawedOff", 0, "Sawed-off"),
+    DISARM("PumpShotgun", 0, "Pump shotgun"),
+    DISARM("Ingram", 0, "Ingram"),
+    DISARM("DualIngram", 0, "Dual Ingrams"),
+    DISARM("ColtCommando", 0, "Colt Commando"),
+    DISARM("Jackhammer", 0, "Jackhammer"),
+    DISARM("Sniper", 1, "Sniper rifle")
 };
 
 typedef char CheckMenuCount[sizeof settings / sizeof *settings == MENU_END - MENU_FIRST ? 1 : -1];

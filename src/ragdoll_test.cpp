@@ -3496,6 +3496,93 @@ void shared_rise(const wchar_t* path) {
     g_level_on = level;
 }
 
+void dodge_blast(const wchar_t* path) {
+    bool level = g_level_on;
+    g_level_on = true;
+    Actor& player = g_actor[0];
+    g_test_player = &player;
+    write_ini(path, "[Knockdown]\r\nGrenadeBlastPlayer=1\r\n");
+    config_load(path);
+    const float dt = 1.0f / g_fps;
+    const float distant[] = {0, kFloor, -15}, source[] = {0, kFloor + 0.06f, -1};
+    enum Scene { Air, Rising, Jump, Load };
+    for (Scene scene : {Air, Rising, Jump, Load}) {
+        ragdoll_drop_all();
+        make_actor(player);
+        player.alive_dead = false;
+        placement_at(0, 0, kFloor, 0, player.top);
+        ragdoll_rise_animation(&player, scene == Air ? 28 : 168);
+        if (scene == Jump || scene == Load) {
+            if (scene == Jump)
+                ragdoll_rise_animation(&player, 39);
+            else
+                ragdoll_release_down();
+            player.node[0].local[10] += 0.1f;
+        }
+        float target[12];
+        memcpy(target, player.node[0].local, sizeof target);
+        if (scene == Air || scene == Rising) {
+            const float prone[] = {1,0,0, 0,0,1, 0,-1,0, 0,0.38f,-0.90f};
+            mul(prone, target, player.node[0].local);
+            ragdoll_rise_animation(&player, -1);
+            ragdoll_rise_animation(&player, 168); // reselected in the air
+            if (scene == Air)
+                player.top[10] += 0.3f;
+            else
+                ragdoll_rise_animation(&player, 177); // native get-up has started
+            check(!ragdoll_blast_knock(&player, distant, 2.5f), "a rejected blast leaves the dive alone");
+        }
+        float home[12], before[12], head[12];
+        world_of(player, node_index("Head"), before);
+        check(ragdoll_blast_knock(&player, source, 2.5f), "a close blast interrupts the player");
+        check(!!ragdoll_dodge_pending(&player) == (scene == Air || scene == Rising),
+            "only an interrupted shoot dodge needs native animation updates");
+        memcpy(home, player.top, sizeof home);
+        draw(0, home);
+        world_of(player, node_index("Head"), head);
+        check(dist(before + 9, head + 9) < 0.005f, "physics starts from the actual pose at impact");
+        memcpy(player.top, home, sizeof home);
+        if (scene == Jump || scene == Load) {
+            ragdoll_release_down();
+        } else {
+            if (scene == Air) {
+                player.top[10] = kFloor;
+                const float at[] = {0, kFloor + 0.975f, 0};
+                ragdoll_landing(&player, at);
+            }
+            for (int i = 0; i < frames(6) && ragdoll_downed(&player); ++i) {
+                if (scene == Air && i < frames(1.6f))
+                    ragdoll_dodge_progress(&player, 28);
+                else if (i < frames(scene == Air ? 2.3f : 0.7f))
+                    ragdoll_dodge_progress(&player, 37);
+                else if (ragdoll_dodge_pending(&player))
+                    ragdoll_dodge_progress(&player, 0);
+                if (scene == Rising && i == frames(1.5f)) {
+                    check(ragdoll_blast_knock(&player, source, 2.5f), "a second blast interrupts recovery");
+                    check(!ragdoll_dodge_pending(&player), "a second blast cannot restart the finished dive");
+                }
+                ragdoll_advance(dt);
+                if (scene == Air && i < frames(2.3f))
+                    check(ragdoll_dodge_pending(&player), "a long dive finishes before handoff");
+                if (!ragdoll_downed(&player))
+                    break;
+                memcpy(home, player.top, sizeof home);
+                draw(0, home);
+                world_of(player, node_index("Head"), head);
+                memcpy(player.top, home, sizeof home);
+            }
+            check(!ragdoll_downed(&player) && head[10] > kFloor + 1.3f,
+                "the last physical get-up frame is upright before control returns");
+        }
+        check(!memcmp(target, player.node[0].local, sizeof target),
+            "release restores the pre-dive stance only for an interrupted shoot dodge");
+        check(!ragdoll_dodge_pending(&player), "no interrupted dive survives a release");
+    }
+    ragdoll_drop_all();
+    g_test_player = &g_player_object;
+    g_level_on = level;
+}
+
 void settings() {
     printf("settings\n");
     wchar_t path[MAX_PATH], folder[MAX_PATH];
@@ -3570,6 +3657,7 @@ void settings() {
     surviving_blast(path);
     getup_track();
     shared_rise(path);
+    dodge_blast(path);
     jump_heights(path);
     jump_timing();
     write_ini(path, "[PhysicsFixes]\r\nJumpHeight=1.0\r\nShootDodgeHeight=1.0\r\n");

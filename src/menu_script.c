@@ -18,9 +18,16 @@ static const MenuPage more_weapons = {
     { MENU_INGRAM, MENU_DUAL_INGRAM, MENU_COLT, MENU_SNIPER, MENU_GRENADE, MENU_M79, MENU_MOLOTOV }, NULL
 };
 
+static const MenuPage disarm_weapons = {
+    "Disarm weapons", "Choose which guns can disarm enemies. Requires Weapon physics.",
+    { MENU_DISARM_BERETTA, MENU_DISARM_DUAL_BERETTA, MENU_DISARM_EAGLE, MENU_DISARM_SAWED,
+      MENU_DISARM_PUMP, MENU_DISARM_INGRAM, MENU_DISARM_DUAL_INGRAM, MENU_DISARM_COLT,
+      MENU_DISARM_JACKHAMMER, MENU_DISARM_SNIPER }, NULL
+};
+
 static const MenuPage pages[] = {
     { "Enemies", "Hit reactions, disarming and weapon pickups.",
-      { MENU_ENEMIES, MENU_NEAR_ID, MENU_FATAL, MENU_WEAPONS, MENU_HOLD }, NULL },
+      { MENU_ENEMIES, MENU_NEAR_ID, MENU_FATAL, MENU_WEAPONS, MENU_HOLD }, &disarm_weapons },
     { "Bosses", "Knock bosses down with bullets or explosions, or disarm them.",
       { MENU_BOSS_FALLS, MENU_BOSS_BLAST, MENU_BOSS_DISARM }, NULL },
     { "Shoot dodge", "How Max jumps, hits walls and fires from the ground.",

@@ -29,6 +29,19 @@ static const char kDefaults[] =
     "; Allow a brief grip after death. Also requires EnemyReactions.\r\n"
     "HoldWeaponOnDeath=1\r\n"
     "\r\n"
+    "[DisarmWeapons]\r\n"
+    "; Guns that can disarm enemies. Requires WeaponPhysics. Arm hits also need EnemyReactions.\r\n"
+    "Beretta=1\r\n"
+    "DualBeretta=1\r\n"
+    "DesertEagle=1\r\n"
+    "SawedOff=0\r\n"
+    "PumpShotgun=0\r\n"
+    "Ingram=0\r\n"
+    "DualIngram=0\r\n"
+    "ColtCommando=0\r\n"
+    "Jackhammer=0\r\n"
+    "Sniper=1\r\n"
+    "\r\n"
     "[EnemyReactions]\r\n"
     "; 1 enables physical hit reactions, balance and wound guarding for enemies.\r\n"
     "Enabled=0\r\n"
@@ -380,6 +393,8 @@ float config_jump_height(int shoot_dodge) {
 }
 
 int config_switch_available(int id) {
+    if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER)
+        return config_weapon_physics();
     switch (id) {
     case MENU_ACTIVE:
         return config_shoot_dodge();
@@ -435,6 +450,14 @@ float config_blast_time(void) { return config_menu_get(MENU_EXPLOSION_TIME); }
 float config_burn_time(void) { return config_menu_get(MENU_MOLOTOV_TIME); }
 
 int config_weapon_physics(void) { return (int)config_menu_get(MENU_WEAPONS); }
+
+int config_disarm_weapon(int weapon) {
+    // WEAPONID 3..11 are the pistols, shotguns, Ingrams and Colt. Skip explosives.
+    if (weapon == 15)
+        return switch_on(MENU_DISARM_SNIPER);
+    return weapon >= 3 && weapon <= 11 && switch_on(MENU_DISARM_BERETTA + weapon - 3);
+}
+
 int config_enemy_reactions(void) { return (int)config_menu_get(MENU_ENEMIES); }
 int config_boss_falls(void) { return switch_on(MENU_BOSS_FALLS); }
 int config_boss_blast(void) { return switch_on(MENU_BOSS_BLAST); }

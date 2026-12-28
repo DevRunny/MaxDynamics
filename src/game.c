@@ -37,6 +37,7 @@
 
 static int g_weapon_enabled;
 static int g_prone_enabled;
+static void* g_interrupted_dodge;
 static int guns_running(void);
 static void guns_settings_changed(int enabled);
 static void prone_reset(void);
@@ -2273,6 +2274,9 @@ static void __fastcall jump_detour(void* actor, void* edx, void* message) {
     float before, after, adjusted, height;
     unsigned char* velocity;
     enum JumpKind kind = JumpNone;
+    // An early blast may precede the dive's timed C_Jump message.
+    if (actor && actor == g_interrupted_dodge)
+        return;
     if (actor && actor == g_player && actor == g_jump_player) {
         kind = g_jump_kind;
         g_jump_player = NULL;
@@ -2357,15 +2361,11 @@ static void jump_after_move(const unsigned char* actor) {
     }
 }
 
-/* CharacterTick owns firing and ammunition, but also advances the AI's
-   movement. Keep the controller at the start of the fall until Jolt finds
-   a landing. Leave room changes, scripted moves and death alone. */
-static int falling_fire_tick(void* actor, struct GunOwner* aiming, void* edx, void* time) {
-    unsigned char *room, *after;
-    float start[12], place[12];
-    if (!g_set_place || !g_refresh || !read_place(actor, &room, start) || !room_holds(room, start + 9))
-        return 0;
-    gun_reaction_tick(aiming, edx, time);
+/* Keep native animation movement from displacing the physics landing.
+   Leave room changes, scripted moves and death alone. */
+static void undo_fall_movement(void* actor, unsigned char* room, const float start[12]) {
+    unsigned char* after;
+    float place[12];
     if (g_set_place && g_refresh && ragdoll_downed(actor) && !game_is_dead(actor) &&
         read_place(actor, &after, place) && room == after) {
         float x = place[9] - start[9], y = place[10] - start[10], z = place[11] - start[11];
@@ -2373,7 +2373,27 @@ static int falling_fire_tick(void* actor, struct GunOwner* aiming, void* edx, vo
         if (drift > 1.e-10f && drift <= .50f * .50f)
             set_place(actor, room, start + 9, place);
     }
+}
+
+static int falling_fire_tick(void* actor, struct GunOwner* aiming, void* edx, void* time) {
+    unsigned char* room;
+    float start[12];
+    if (!g_set_place || !g_refresh || !read_place(actor, &room, start) || !room_holds(room, start + 9))
+        return 0;
+    gun_reaction_tick(aiming, edx, time);
+    undo_fall_movement(actor, room, start);
     return 1;
+}
+
+static void interrupted_dodge_tick(void* actor, void* edx, void* time, int airborne) {
+    unsigned char* room;
+    float start[12];
+    int pin = !airborne && read_place(actor, &room, start);
+    g_interrupted_dodge = actor;
+    g_character_tick(actor, edx, time);
+    g_interrupted_dodge = NULL;
+    if (pin)
+        undo_fall_movement(actor, room, start);
 }
 
 /* Suspend only the affected character's actions. Damage, death, the camera
@@ -2395,10 +2415,15 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
             return;
         if (actor == g_player) {
             float place[12];
+            int airborne = character_place(actor, place) && ragdoll_landing(actor, place + 9);
             prone_reset();
             g_jump_player = NULL;
             g_jump.actor = NULL;
-            if (character_place(actor, place) && ragdoll_landing(actor, place + 9)) {
+            if (g_ready.prone && ragdoll_dodge_pending(actor) && !game_is_dead(actor)) {
+                interrupted_dodge_tick(actor, edx, time, airborne);
+                return;
+            }
+            if (airborne) {
                 g_character_tick(actor, edx, time);
                 return;
             }
@@ -2674,7 +2699,7 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
         trace_dive_play(anims, lower, upper, any, a, b);
     if ((g_dive_enabled || g_knock_enabled || g_jump_start) && any && g_player && anims &&
         rd_ptr(g_player, kAnimsOff) == anims && !prone_repeat(a, b)) {
-        if (g_jump_start && a >= 0) {
+        if (g_jump_start && a >= 0 && !g_interrupted_dodge) {
             g_jump_kind = jump_kind(a);
             g_jump_player = g_jump_kind != JumpNone ? g_player : NULL;
         }
@@ -3176,6 +3201,10 @@ static int wants_knock(void) {
 /* The native Options callbacks run on the game thread while simulation
    is paused. Never reinstall hooks, recreate the world or reset a level. */
 static void game_menu_changed(int id) {
+    // Partial forearm hits must not add up across two different disarm rules.
+    if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER && !config_menu_get(id))
+        for (int i = 0; i < kMen; ++i)
+            gun_reset_grip_damage(&g_gun_owner[i]);
     switch (id) {
     case MENU_LOG:
         stats_reset();

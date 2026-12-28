@@ -52,7 +52,7 @@ MaxDynamics.ini and any graphics wrapper backups in place.
 
 SETTINGS
 
-Pause the game and open Options > MaxDynamics. All 44 settings are part
+Pause the game and open Options > MaxDynamics. All 54 settings are part
 of the game's own menu. Changes take effect without a restart and save
 automatically to MaxDynamics.ini. The menu is in English.
 
@@ -171,10 +171,28 @@ Set HoldWeaponOnDeath=0 for an immediate drop.
 
 Set Enabled=0 in this section to restore the game's weapon handling.
 
-Shoot an enemy's gun to knock it loose. Only the Beretta (single or
-dual), Desert Eagle and sniper rifle can disarm enemies.
+With Weapon physics on, open Enemies > Disarm weapons to choose which
+guns Max can use to disarm enemies. For bosses, turn on Bosses > Disarm
+as well. Turn off all ten switches in Disarm weapons to disable disarming
+while keeping weapon physics, pickups and drops on death.
 
-With EnemyReactions also enabled, shots to the arm can disarm enemies.
+If your INI has no [DisarmWeapons] section, these defaults keep the
+previous behaviour.
+
+[DisarmWeapons]
+Beretta=1
+DualBeretta=1
+DesertEagle=1
+SawedOff=0
+PumpShotgun=0
+Ingram=0
+DualIngram=0
+ColtCommando=0
+Jackhammer=0
+Sniper=1
+
+Shoot the enemy's gun to knock it loose. Shots to the arm from a
+selected gun can also disarm enemies if Hit reactions is on.
 One hit to the hand holding the gun is enough. The damage threshold is
 8 for the forearm and 12 for the upper arm. Hits to the same arm within
 0.12 seconds count together. A fall alone cannot disarm an enemy.

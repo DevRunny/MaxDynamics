@@ -169,7 +169,31 @@ static int check_controls(void) {
         }
         ++sliders;
     }
-    CHECK(calls == forwarded && sliders == 23 && toggles == 21);
+    CHECK(calls == forwarded && sliders == 23 && toggles == 31);
+    return 1;
+done:
+    return 0;
+}
+
+static int check_disarm_controls(const wchar_t* path) {
+    /* A disabled parent masks each choice without saving the displayed Off. */
+    menu_set_toggle(NULL, NULL, MENU_DISARM_BERETTA, 0);
+    menu_set_toggle(NULL, NULL, MENU_DISARM_PUMP, 1);
+    CHECK(!config_disarm_weapon(3) && config_disarm_weapon(4) && config_disarm_weapon(7));
+    menu_set_toggle(NULL, NULL, MENU_WEAPONS, 0);
+    unsigned before = changes;
+    for (int id = MENU_DISARM_BERETTA; id <= MENU_DISARM_SNIPER; ++id) {
+        CHECK(!menu_get_toggle(NULL, NULL, id));
+        menu_set_toggle(NULL, NULL, id, !config_menu_get(id));
+    }
+    CHECK(changes == before && !config_disarm_weapon(4) && !config_disarm_weapon(7));
+    config_load(path);
+    CHECK(!config_weapon_physics() && !config_disarm_weapon(4) && !config_disarm_weapon(7));
+    menu_set_toggle(NULL, NULL, MENU_WEAPONS, 1);
+    CHECK(!menu_get_toggle(NULL, NULL, MENU_DISARM_BERETTA));
+    CHECK(menu_get_toggle(NULL, NULL, MENU_DISARM_DUAL_BERETTA));
+    CHECK(menu_get_toggle(NULL, NULL, MENU_DISARM_PUMP));
+    CHECK(!config_disarm_weapon(3) && config_disarm_weapon(4) && config_disarm_weapon(7));
     return 1;
 done:
     return 0;
@@ -231,6 +255,7 @@ int main(void) {
     CloseHandle(lock);
     lock = INVALID_HANDLE_VALUE;
     CHECK(check_controls());
+    CHECK(check_disarm_controls(path));
     unsigned last_seen = seen, last_changed = changes;
     /* A replacement menu of the same size as the expanded script must
        neither receive the old script nor route its IDs to our controls. */

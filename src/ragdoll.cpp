@@ -54,6 +54,7 @@ extern "C" {
 }
 #include "config.h"
 #include "active.h"
+#include "jump.h"
 #include "level_index.h"
 #include "stats.h"
 #include "rise_file.h"
@@ -427,6 +428,14 @@ struct RiseCapture {
     RiseClip clip;
 } g_capture;
 
+// A blast can interrupt a dive or its native get-up. Keep the stance
+// from before the dive, in bone locals so it follows the new landing.
+struct DodgeStance {
+    void* player = nullptr;
+    GameSkeleton skel;
+    Mat44 local[RAG_MAX_NODES];
+} g_dodgeStance;
+
 struct Rise {
     const RiseClip* clip = nullptr;
     float yaw = 0;
@@ -443,7 +452,7 @@ struct Rise {
     float over = 0;
     int worst = 0;
     bool ready = false, checked = false, landed = false;
-    bool player = false, blast = false, airborne = false;
+    bool player = false, blast = false, airborne = false, dodgePending = false;
     float delay = 0, quiet = 0, nextLanding = 0, shownAt = -1;
     float fallingTime = 0, fallSpeed = 0, nextDrawDrop = 3;
     float blockedAt = -1;
@@ -464,7 +473,7 @@ struct Support {
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
-    Mat44 frozen[RAG_MAX_NODES];   /* bone locals at the moment of death */
+    Mat44 frozen[RAG_MAX_NODES];   /* bone locals at death or the target of a get-up */
     int part_of_node[RAG_MAX_NODES];
     Ref<Ragdoll> ragdoll;
     char name[RAG_MAX_NODES][24];
@@ -726,10 +735,14 @@ bool valid_owner(const Doll& d) {
     return game_skeleton_alive(d.character, &d.skel) != 0;
 }
 
+bool same_skeleton(const GameSkeleton& a, const GameSkeleton& b) {
+    return a.top == b.top && a.count == b.count && !memcmp(a.node, b.node, a.count * sizeof(void*));
+}
+
 void resume_animation(Doll& d) {
     GameSkeleton now;
     if (!d.drawn || !valid_owner(d) || !game_skeleton(d.character, &now) ||
-        now.count != d.skel.count || memcmp(now.node, d.skel.node, now.count * sizeof(void*)))
+        !same_skeleton(now, d.skel))
         return;
     for (int n = 0; n < now.count; ++n) {
         float m[12];
@@ -3459,6 +3472,22 @@ extern "C" void ragdoll_rise_animation(void* player, int lower) {
     load_getups();
     RiseCapture& c = g_capture;
     int id = lower % 70;
+    bool getup = id >= 34 && id <= 37 && lower <= 247;
+    bool dodge = jump_kind(lower) == JumpShootDodge;
+    DodgeStance& stance = g_dodgeStance;
+    if (player != stance.player || (!dodge && !getup))
+        stance.player = nullptr;
+    // Called before the engine starts the lower track. Re-selecting a
+    // direction during the same dive must not replace the standing pose.
+    if (dodge && player && !stance.player && config_any_blast(1) &&
+        !game_is_dead(player) && game_skeleton(player, &stance.skel)) {
+        stance.player = player;
+        for (int n = 0; n < stance.skel.count; ++n) {
+            float m[12];
+            game_read_local(stance.skel.node[n], m);
+            stance.local[n] = load(m);
+        }
+    }
     if (c.player && c.player == player && c.clip.id == id)
         return;
     if (c.player && c.player == player && c.clip.count >= 5 && !game_is_dead(player)) {
@@ -3477,7 +3506,7 @@ extern "C" void ragdoll_rise_animation(void* player, int lower) {
     }
     c.player = nullptr;
     // Four landing directions in each of the player's weapon sets.
-    if (id < 34 || id > 37 || lower > 247 || g_rises[id - 34].count ||
+    if (!getup || g_rises[id - 34].count ||
         !player || game_is_dead(player) || !game_skeleton(player, &c.skel))
         return;
     c.player = player;
@@ -3530,6 +3559,7 @@ extern "C" void ragdoll_drop_all(void) {
     weapon_reset();
     ragdoll_camera_done();
     g_capture.player = nullptr;
+    g_dodgeStance.player = nullptr;
     g_player_walk.known = false;
     for (Doll& d : g_doll)
         destroy(d);
@@ -3631,6 +3661,30 @@ extern "C" int ragdoll_landing(void* player, const float controller[3]) {
     return r.airborne;
 }
 
+extern "C" int ragdoll_dodge_pending(void* player) {
+    int slot = find(player);
+    return slot >= 0 && g_doll[slot].down && g_doll[slot].rise.dodgePending;
+}
+
+extern "C" void ragdoll_dodge_progress(void* player, int clip) {
+    int slot = find(player);
+    if (slot < 0)
+        return;
+    Doll& d = g_doll[slot];
+    Rise& r = d.rise;
+    if (!d.down || !r.dodgePending)
+        return;
+    if (clip < 26 || clip > 37) {
+        r.dodgePending = false;
+        game_log("knock player shoot dodge finished %p", player);
+    } else if (clip < 34 && !r.landed && !r.ready) {
+        // A very early blast can leave most of the dive to play. The
+        // native get-up (0.67 s) fits inside the physical one. Allow
+        // time for it to start, but never wait forever on a custom clip.
+        r.delay = max(r.delay, min(1.25f, d.age + 0.16f - kRiseAt));
+    }
+}
+
 extern "C" void ragdoll_release_down(void) {
     // The next sample after a load or pause is a pose, not a sweep.
     forget_doors();
@@ -3638,6 +3692,7 @@ extern "C" void ragdoll_release_down(void) {
     forget_misses();
     ragdoll_camera_done();
     g_capture.player = nullptr;
+    g_dodgeStance.player = nullptr;
     for (Doll& d : g_doll)
         if (d.live && d.down)
             destroy(d);
@@ -3730,6 +3785,7 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.character = character;
     d.live = true;
     d.down = down;
+    d.rise.dodgePending = false;
     d.reaction = Reaction();
     reset_support(d);
     if (reacting) {
@@ -3921,6 +3977,16 @@ extern "C" int ragdoll_blast_knock(void* character, const float center[3], float
         interrupt_rise(d);
         d.age = 0;
         d.next_log = 0.5f;
+    } else if (player && g_dodgeStance.player == character) {
+        // Jolt already built the bodies in the actual dive pose. Change
+        // only the recovery target, once, after the blast passed cover.
+        d.rise.dodgePending = true;
+        if (same_skeleton(d.skel, g_dodgeStance.skel)) {
+            std::copy_n(g_dodgeStance.local, d.skel.count, d.frozen);
+            game_log("knock blast interrupted shoot dodge %p", character);
+        }
+        g_dodgeStance.player = nullptr;
+        g_capture.player = nullptr;
     }
     away.SetY(0);
     // The full corpse wave can send a body across the room. Keep living
@@ -4330,6 +4396,9 @@ extern "C" void ragdoll_advance(float seconds) {
         man.impact.speed = 0;
     if (g_capture.player && seconds > 0 && (g_capture.age += seconds) > 2.1f)
         g_capture.player = nullptr;
+    if (g_dodgeStance.player && (game_player() != g_dodgeStance.player ||
+        !config_any_blast(1) || game_is_dead(g_dodgeStance.player)))
+        g_dodgeStance.player = nullptr;
     if (seconds > 0 && (g_world || game_reactions_ready()))
         sample_doors(seconds);
     if (!g_world || !(seconds > 0.0f))

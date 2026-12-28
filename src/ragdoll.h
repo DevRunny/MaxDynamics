@@ -49,6 +49,9 @@ int ragdoll_camera_landed(void* player);
 void ragdoll_camera_done(void);
 int ragdoll_camera_clear(void* player, const float eye[3], float to[3]);
 int ragdoll_landing(void* player, const float controller[3]);
+/* Finish the interrupted dodge's timed messages under the physical pose. */
+int ragdoll_dodge_pending(void* player);
+void ragdoll_dodge_progress(void* player, int clip);
 int ragdoll_downed(void* character);
 /* Keep updating current falls and reactions after their triggers are off. */
 int ragdoll_has_falls(void);
