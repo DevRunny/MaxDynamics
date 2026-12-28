@@ -160,7 +160,7 @@ void inherit_motion(Doll& d, Mat44Arg top) {
 // only. A side contact, a speculative contact across a gap, and the catch
 // plane below the level must never masquerade as a supporting foot.
 void support_contact(const Body& a, const Body& b, const ContactManifold& m) {
-    bool first = a.IsStatic();
+    bool first = !a.IsDynamic();
     const Body& foot = first ? b : a;
     const Body& ground = first ? a : b;
     float up = first ? m.mWorldSpaceNormal.GetY() : -m.mWorldSpaceNormal.GetY();
@@ -237,6 +237,8 @@ void reaction_com(Doll& d) {
     }
     r.center /= mass;
     r.velocity /= mass;
+    if (d.cab.key)
+        r.velocity -= d.cab.velocity;
 }
 
 void balance_start(Doll& d) {
@@ -664,7 +666,10 @@ void balance_step(Doll& d) {
             goal[root + 2] = Quat::sRotation(r.right, f.slope) * goal[root + 2];
         if (swing) {
             BodyInterface& bi = g_world->GetBodyInterface();
-            Vec3 drive = (ankle - f.ankle) * 2400.0f - bi.GetLinearVelocity(d.body[root + 2]) * 90.0f;
+            Vec3 speed = bi.GetLinearVelocity(d.body[root + 2]);
+            if (d.cab.key)
+                speed -= d.cab.velocity;
+            Vec3 drive = (ankle - f.ankle) * 2400.0f - speed * 90.0f;
             if (drive.Length() > 385.0f)
                 drive *= 385.0f / drive.Length();
             bi.AddForce(d.body[root + 2], drive * power, RVec3(f.ankle));
@@ -778,7 +783,7 @@ void balance_result(Doll& d) {
     // Keep the last safe landing for the existing knockdown solver. Its
     // edge protection must not pull a swinging foot back under the body.
     d.last = hips;
-    if (!d.level.IsInvalid() && over_floor(d, d.last))
+    if (!d.cab.key && !d.level.IsInvalid() && over_floor(d, d.last))
         d.over = d.last;
     if (r.contacts)
         r.stanceHeight = max(r.stanceHeight, min(elevation, r.height));
@@ -806,12 +811,13 @@ void balance_result(Doll& d) {
     }
 }
 
-void reaction_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* world) {
-    float w = smooth(d.reaction.blend);
+void blend_to_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* world, float w) {
     if (w > 0) {
         Mat44 original[RAG_MAX_NODES];
         frozen_world(d, anchor, original);
         for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+            if (d.skel.part[i] < 0 || d.body[i].IsInvalid())
+                continue;
             Mat44 target = original[d.skel.part[i]];
             Vec3 pos = desired[i].GetTranslation();
             Quat q = rotation_of(desired[i]);
@@ -823,6 +829,10 @@ void reaction_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* 
         }
     }
     pose(d, anchor, desired, write, world, nullptr, nullptr);
+}
+
+void reaction_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* world) {
+    blend_to_pose(d, anchor, desired, write, world, smooth(d.reaction.blend));
 }
 
 void follow_reaction(Doll& d, float seconds) {

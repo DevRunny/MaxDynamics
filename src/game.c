@@ -190,6 +190,8 @@ enum {
     kGravityY = 0x05,
     kVelocityY = 0x11,
     kIdOff = 0x198,       /* the number projectiles know their shooter by */
+    kCharacterTable = 0x4B84CD, kCharacterCapacity = 0x4B84D1,
+    kCharacterStride = 13, kCharacterName = 4, kCharacterOccupied = 12,
     kParticlesOff = 0x15B, /* X_Character's particle receiver */
     kParticlesHead = 0x04, /* its most recently attached particle system */
     kParticleManager = 0x16,
@@ -712,6 +714,34 @@ static int scripted_bed_pose(const void* actor) {
     int mode;
     return actor && actor != g_player && rd((const unsigned char*)actor + kDeathMode, &mode, sizeof mode) &&
         mode == kCustomDeath1 && michelle_skin(rd_ptr(actor, kSkinOff));
+}
+
+/* The two container handlers carry their drivers as part of the level
+   script. The second driver's death also animates the machinery.
+   Steam 1.05 looks up the character and its full level name at 00459550
+   and 00459590. Free slots contain list links. Recheck ownership on load. */
+static int scripted_driver(const void* actor) {
+    unsigned id, capacity;
+    unsigned char *table, *slot, occupied;
+    const char* name;
+    if (!actor || actor == g_player || !g_base ||
+        !rd((const unsigned char*)actor + kIdOff, &id, sizeof id) ||
+        !rd(g_base + kCharacterCapacity, &capacity, sizeof capacity) ||
+        id >= capacity || id > 0xffff || !(table = rd_ptr(g_base, kCharacterTable)))
+        return 0;
+    slot = table + id * kCharacterStride;
+    if (!rd(slot + kCharacterOccupied, &occupied, 1) || occupied != 1 || rd_ptr(slot, 0) != actor)
+        return 0;
+    name = (const char*)rd_ptr(slot, kCharacterName);
+    __try {
+        if (name && name[0] == ':' && name[1] == ':' && name[2] == '1') {
+            if (!_stricmp(name, "::10_Containers1::truck01::enemy01")) return 1;
+            if (!_stricmp(name, "::11_Containers2::truck01::enemy01")) return 2;
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 int game_skeleton_matches(void* character, const struct GameSkeleton* skel) {
@@ -2178,7 +2208,7 @@ static void player_dive(float dt, int slow) {
 int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
     unsigned char *room, *there;
-    if (!g_knock_enabled || !g_set_place || !g_refresh ||
+    if (!g_knock_enabled || !g_set_place || !g_refresh || scripted_driver(actor) ||
         (actor == g_player && !config_any_blast(1) && !ragdoll_downed(actor)) ||
         !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor) ||
         !read_place(actor, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, back))
@@ -2402,6 +2432,14 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     float radius, at[3];
     struct GunOwner *runner = NULL, *aiming = NULL;
     int down = g_knock_enabled && ragdoll_downed(actor);
+    /* A driver's controller follows its parent even while the skeleton is
+       simulated. Never undo that movement or suspend the level's events. */
+    if ((down || (ragdoll_reaction_count() && ragdoll_reacting(actor))) && scripted_driver(actor)) {
+        if (guns_running())
+            guns_actor(actor);
+        g_character_tick(actor, edx, time);
+        return;
+    }
     int pause = g_knock_enabled && actor != g_player && (down || config_enemy_reactions() || ragdoll_reaction_count()) &&
         gun_pause_reaction(actor, &aiming);
     if (guns_running() && actor != g_player && !pause && !aiming)

@@ -4,6 +4,7 @@
    into the render root. Read the same pair directly, so an offscreen leaf
    still moves. The engine owns all of this memory. */
 #include "door.h"
+#include "cab_shape.h"
 
 enum {
     kDoorMap = 0x4B5BA0, kDoorNil = 0x4B5BDC,
@@ -24,6 +25,7 @@ static struct {
     unsigned char *root, *head;
     int size, leaves, sampled;
     struct DoorLeaf leaf[kDoorCandidates];
+    struct DoorLeaf cab[2];
     const void* published[MAX_DOORS];
     /* Reject almost all static scene nodes with one table lookup. */
     unsigned char bucket[256];
@@ -145,6 +147,23 @@ static int door_shape(struct DoorLeaf* d) {
     return 1;
 }
 
+/* Match the carrier itself. Its lift, stop triggers and moving load have
+   the same prefix but their local poses are relative to the carrier. */
+static int cab_carrier(const struct DoorLeaf* d) {
+    const char* name = (const char*)rd_ptr(d->object, kDoorName);
+    __try {
+        if (name && name[0] == ':' && name[1] == ':' && name[2] == '1') {
+            if (!_stricmp(name, "::10_Containers1::truck01.DO") || !_stricmp(name, "::10_Containers1::truck01"))
+                return 1;
+            if (!_stricmp(name, "::11_Containers2::truck01.DO") || !_stricmp(name, "::11_Containers2::truck01"))
+                return 2;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
 /* Walk the bounded tree once on level load or when its membership changes.
    Never decode a mesh per actor, per solver step or per draw call. */
 static void door_index(unsigned char* head, unsigned char* root, int count) {
@@ -155,13 +174,14 @@ static void door_index(unsigned char* head, unsigned char* root, int count) {
     g_doors.head = head;
     g_doors.size = count;
     g_doors.leaves = 0;
+    memset(g_doors.cab, 0, sizeof g_doors.cab);
     if (!nil || root == head || root == nil)
         return;
     stack[top++] = root;
     while (top && visited < count) {
-        struct DoorLeaf* d = g_doors.leaf + g_doors.leaves;
+        struct DoorLeaf candidate = {0};
         unsigned char* node = stack[--top];
-        int i;
+        int i, driver;
         ++visited;
         for (i = 0; i <= 8; i += 8) {
             unsigned char* child = rd_ptr(node, i);
@@ -169,28 +189,33 @@ static void door_index(unsigned char* head, unsigned char* root, int count) {
                 rd_ptr(child, 4) == node)
                 stack[top++] = child;
         }
-        if (g_doors.leaves == kDoorCandidates)
+        candidate.entry = node;
+        candidate.object = rd_ptr(node, 0x10);
+        candidate.description = rd_ptr(node, 0x0C);
+        candidate.render = rd_ptr(candidate.object, kDoorRender);
+        if (!candidate.object || !candidate.description || !candidate.render || !door_identity(&candidate))
             continue;
-        d->entry = node;
-        d->object = rd_ptr(node, 0x10);
-        d->description = rd_ptr(node, 0x0C);
-        d->render = rd_ptr(d->object, kDoorRender);
-        if (d->object && d->description && d->render && door_identity(d) && door_shape(d))
-            ++g_doors.leaves;
+        driver = cab_carrier(&candidate);
+        if (driver)
+            g_doors.cab[driver - 1] = candidate;
+        else if (g_doors.leaves < kDoorCandidates && door_shape(&candidate))
+            g_doors.leaf[g_doors.leaves++] = candidate;
     }
     if (top || visited != count) {
         /* Incomplete registry. Leave the original level geometry in place. */
         g_doors.leaves = 0;
+        memset(g_doors.cab, 0, sizeof g_doors.cab);
         return;
     }
     game_log("door index %d panels from %d dynamic objects, limit %d",
         g_doors.leaves, visited, MAX_DOORS);
+    if (g_doors.cab[0].object || g_doors.cab[1].object)
+        game_log("cab carriers %p %p", g_doors.cab[0].object, g_doors.cab[1].object);
 }
 
-static int door_sample(struct DoorLeaf* d, DoorSample* sample) {
+static int door_pose(struct DoorLeaf* d, float m[12]) {
     unsigned char *room, hidden;
     float local[12], frame[12], place[12];
-    float* m = sample->world;
     int i;
     if (!door_identity(d) || !rd(d->object + kDoorHidden, &hidden, 1) || hidden)
         return 0;
@@ -208,43 +233,45 @@ static int door_sample(struct DoorLeaf* d, DoorSample* sample) {
         return 0;
     rooms_compose(frame, local, place);
     rooms_compose(g_rooms.frame[d->room], place, m);
-    rooms_point(m, d->center, m + 9);
-    if (!matrix_ok(m) || fabsf(m[3*d->up+1]) < 0.95f)
-        return 0;
-    rooms_direction(m, d->across, m);
+    return 1;
+}
+
+static int door_upright(float m[12]) {
     /* Keep a proper orthonormal rotation, even when the game interpolates
        two keyframes. Do not feed a skewed basis to Jolt. */
-    {
-        float l = m[0] * m[0] + m[2] * m[2];
-        if (!(l > 0.90f && l < 1.10f))
-            return 0;
-        l = 1.0f / sqrtf(l);
-        m[0] *= l;
-        m[2] *= l;
-        m[4] = 1;
-        m[1] = m[3] = m[5] = m[7] = 0;
-        m[6] = -m[2];
-        m[8] = m[0];
-    }
+    float l = m[0] * m[0] + m[2] * m[2];
+    if (!(l > 0.90f && l < 1.10f))
+        return 0;
+    l = 1.0f / sqrtf(l);
+    m[0] *= l;
+    m[2] *= l;
+    m[4] = 1;
+    m[1] = m[3] = m[5] = m[7] = 0;
+    m[6] = -m[2];
+    m[8] = m[0];
+    return 1;
+}
+
+static int door_sample(struct DoorLeaf* d, DoorSample* sample) {
+    float* m = sample->world;
+    if (!door_pose(d, m) || fabsf(m[3*d->up+1]) < 0.95f)
+        return 0;
+    rooms_point(m, d->center, m + 9);
+    rooms_direction(m, d->across, m);
+    if (!matrix_ok(m) || !door_upright(m))
+        return 0;
     sample->key = d->object;
     memcpy(sample->half, d->half, sizeof sample->half);
     return 1;
 }
 
-int game_doors(DoorSample* out, int capacity) {
+static int door_registry(void) {
     unsigned char *head, *root;
-    int size, n = 0, i, nearPlayer = 0;
-    float player[12], distance[MAX_DOORS];
-    g_doors.sampled = 1;
-    memset(g_doors.bucket, 0, sizeof g_doors.bucket);
-    if (!out || capacity < 1)
-        return 0;
+    int size;
     if (!g_base || !g_rooms.count || rd_ptr(g_base, kDoorPlacedTable + 12) != g_base + kDoorDraw) {
         g_doors.root = NULL;
         return 0;
     }
-    if (capacity > MAX_DOORS)
-        capacity = MAX_DOORS;
     head = rd_ptr(g_base, kDoorMap + 4);
     root = rd_ptr(head, 4);
     if (!head || !root || !rd(g_base + kDoorMap + 12, &size, 4) || size < 1 || size > 4096) {
@@ -253,6 +280,44 @@ int game_doors(DoorSample* out, int capacity) {
     }
     if (root != g_doors.root || head != g_doors.head || size != g_doors.size)
         door_index(head, root, size);
+    return 1;
+}
+
+int game_cab(void* actor, CabSample* out) {
+    /* From the second truck's mesh axes into the first one's Z-up mesh.
+       Both campaign animations only translate the vehicle in its room. */
+    static const float zUp[12] = {0,1,0, 0,0,1, 1,0,0, -2.50897455f,0,1.25f};
+    int driver = scripted_driver(actor);
+    struct DoorLeaf* cab;
+    float* m;
+    if (!driver)
+        return 0;
+    if (!out || driver < 1 || driver > 2 || !door_registry())
+        return -1;
+    cab = &g_doors.cab[driver - 1];
+    m = out->world;
+    if (!cab->object || !door_pose(cab, m) || cab_carrier(cab) != driver)
+        return -1;
+    if (driver == 1)
+        rooms_compose(m, zUp, m);
+    rooms_point(m, kCabFeet[driver - 1], m + 9);
+    if (!matrix_ok(m) || fabsf(m[4] - 1) > .05f || fabsf(m[1]) > .05f || fabsf(m[7]) > .05f ||
+        fabsf(m[6] + m[2]) > .05f || fabsf(m[8] - m[0]) > .05f || !door_upright(m))
+        return -1;
+    out->key = cab->object;
+    cab_shape(driver, out);
+    return 1;
+}
+
+int game_doors(DoorSample* out, int capacity) {
+    int n = 0, i, nearPlayer = 0;
+    float player[12], distance[MAX_DOORS];
+    g_doors.sampled = 1;
+    memset(g_doors.bucket, 0, sizeof g_doors.bucket);
+    if (!out || capacity < 1 || !door_registry())
+        return 0;
+    if (capacity > MAX_DOORS)
+        capacity = MAX_DOORS;
     if (g_doors.leaves > capacity)
         nearPlayer = g_player && character_place(g_player, player);
     for (i = 0; i < g_doors.leaves; ++i) {

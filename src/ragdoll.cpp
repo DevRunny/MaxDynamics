@@ -33,6 +33,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
 #include <Jolt/Skeleton/Skeleton.h>
@@ -311,7 +312,7 @@ public:
     // Player impacts can involve many different pairs, so their steps
     // run on the game thread. Never call the game from a Jolt callback.
     void OnContactAdded(const Body& a, const Body& b, const ContactManifold& m, ContactSettings&) override {
-        if (g_balancing && (a.IsStatic() || b.IsStatic())) {
+        if (g_balancing && (!a.IsDynamic() || !b.IsDynamic())) {
             support_contact(a, b, m);
             brace_contact(a, b, m);
         }
@@ -470,6 +471,14 @@ struct Support {
     bool touching() const { return palm || forearm || elbow; }
 };
 
+struct Cab {
+    const void* key = nullptr;
+    Ref<TwoBodyConstraint> restraint;
+    Vec3 current = Vec3::sZero(), target = Vec3::sZero(), velocity = Vec3::sZero();
+    Quat turn = Quat::sIdentity();
+    bool starting = true;
+};
+
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
@@ -478,7 +487,8 @@ struct Doll {
     Ref<Ragdoll> ragdoll;
     char name[RAG_MAX_NODES][24];
     BodyID floor;                  /* slab; a safety net once there is a level */
-    BodyID level;                  /* real triangles around the corpse */
+    Cab cab;                       /* a moving shell replaces the slab for the two drivers */
+    BodyID level;                  /* nearby triangles or the driver's kinematic cab */
     RefConst<MeshShape> level_shape;
     bool scanned = false;          /* level geometry looked up */
     Vec3 scan_at = Vec3::sZero();  /* where it was last looked up */
@@ -767,6 +777,9 @@ void destroy(Doll& d) {
         --g_balancing;
     }
     d.down = false;
+    if (d.cab.restraint)
+        g_world->RemoveConstraint(d.cab.restraint);
+    d.cab = Cab();
     if (d.ragdoll != nullptr) {
         d.ragdoll->RemoveFromPhysicsSystem();
         d.ragdoll = nullptr;
@@ -1729,10 +1742,23 @@ Mat44 body_root(Mat44Arg placement, Vec3Arg pelvis) {
     return root;
 }
 
+void blend_to_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* world, float w);
+
 // Both the renderer and equipment queries sample this exact animation.
-void down_pose(Doll& d, Mat44Arg placement, const Mat44* desired, bool write, Mat44* world) {
+void down_pose(Doll& d, Mat44Arg placement, Mat44* desired, bool write, Mat44* world) {
     Rise& r = d.rise;
     float elapsed = d.age - g_ahead - kRiseAt - r.delay;
+    if (d.cab.key) {
+        // Return to the scripted crouch in the moving frame. A standing
+        // recovery would put the head through the roof and move the feet.
+        blend_to_pose(d, placement, desired, write, world, smooth(elapsed / kRiseTime));
+        if (write && elapsed > 0) {
+            r.ready = true;
+            sample_motion(d, world, r.shownAt < 0 ? -1 : elapsed - r.shownAt, 10.0f);
+            r.shownAt = elapsed;
+        }
+        return;
+    }
     Mat44 top = placement;
     if (!r.landed && elapsed <= 0 &&
         (r.player || desired[kPelvis].GetTranslation().GetY() < r.feet.GetY() - 0.5f)) {
@@ -1894,7 +1920,7 @@ void down_pose(Doll& d, Mat44Arg placement, const Mat44* desired, bool write, Ma
     }
 }
 
-// These casts only accept one static mesh. Use the same transformed
+// These casts only accept the owner's level geometry. Use the same transformed
 // shape as NarrowPhaseQuery without searching the other bodies in the world.
 TransformedShape level_for_cast(BodyID id) {
     const Body* level = id.IsInvalid() ? nullptr : read_part(id);
@@ -1908,7 +1934,7 @@ bool first_surface(const TransformedShape& level, Vec3Arg from, Vec3Arg way, flo
     if (!level.CastRay(RRayCast(RVec3(from), way), hit) || !(hit.mFraction <= 1.0f))
         return false;
     fraction = hit.mFraction;
-    normal = level.mShape->GetSurfaceNormal(hit.mSubShapeID2, from + way * fraction);
+    normal = level.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, from + way * fraction);
     return true;
 }
 
@@ -1947,7 +1973,7 @@ float floor_below(const Doll& d, Vec3Arg at, float depth) {
         float below = hit.mFraction * depth;
         if (below > underside + kUnderside && std::abs(at.GetY() - below - d.ground) > kSameFloor)
             continue;
-        if (level.mShape->GetSurfaceNormal(hit.mSubShapeID2, at + down * hit.mFraction).GetY() > 0.0f)
+        if (level.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, at + down * hit.mFraction).GetY() > 0.0f)
             return below;
     }
     return -1.0f;
@@ -2497,6 +2523,8 @@ void cache_level(const float* raw, int count, const MeshShape* shape) {
    are there: something roughly level must lie under the body. The slab moves
    down and stays, so a hole in the mesh cannot swallow the body. */
 void add_level(Doll& d, Vec3Arg at) {
+    if (d.cab.key)
+        return;
     Timed timed(STAT_LEVEL);
     static float raw[kMaxTriangles * 9];
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
@@ -3033,7 +3061,7 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
         part.mPosition = RVec3(origin[i]);
         part.mRotation = q;
         part.mMotionType = EMotionType::Dynamic;
-        part.mMotionQuality = driven ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
+        part.mMotionQuality = driven && !d.cab.key ? EMotionQuality::Discrete : EMotionQuality::LinearCast;
         part.mObjectLayer = d.layer | kMove;
         part.mFriction = d.reaction.active && (i == kFootR || i == kFootL) ? 1.15f : 0.8f;
         part.mRestitution = 0.0f;
@@ -3146,6 +3174,8 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
     return count;
 }
 
+#include "cab_physics.inl"
+
 bool build(Doll& d, const float placement[12]) {
     Mat44 world[RAG_MAX_NODES];
     Mat44 top = load(placement);
@@ -3178,7 +3208,10 @@ bool build(Doll& d, const float placement[12]) {
 
     d.last = d.over = origin[kPelvis];
     d.lost = 0;
-    if (d.floor.IsInvalid())
+    if (d.cab.key) {
+        if (!restrain_driver(d))
+            return false;
+    } else if (d.floor.IsInvalid())
         add_floor(d, origin[kPelvis]);
     d.built = true;
 
@@ -3245,7 +3278,13 @@ void measure(const Doll& d, RagdollState& s, bool detailed = true) {
         if (d.body[i].IsInvalid())
             continue;
         Mat44 body = body_matrix(d.body[i]);
-        s.lowest = min(s.lowest, float(bi.GetCenterOfMassPosition(d.body[i]).GetY()) - d.floor_y);
+        Vec3 center(bi.GetCenterOfMassPosition(d.body[i]));
+        s.lowest = min(s.lowest, center.GetY() - d.floor_y);
+        if (detailed && d.cab.key) {
+            Vec3 local = d.cab.turn.Conjugated() * (center - d.cab.current);
+            for (int axis = 0; axis < 3; ++axis)
+                s.cab_local[i][axis] = local[axis];
+        }
         for (int k = i + 1; detailed && k < RAGDOLL_PARTS; k++) {
             if (d.body[k].IsInvalid() || joined(i, k))
                 continue;
@@ -3824,7 +3863,13 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     /* The model origin is between the feet, so it is the floor under the corpse. */
     if (known)
         d.floor_y = placement[10];
-    if (known && reacting)
+    if (!attach_cab(d, known ? placement : nullptr)) {
+        destroy(d);
+        return 0;
+    }
+    if (d.cab.key)
+        d.follow = follow = 0.0f;
+    if (known && reacting && !d.cab.key)
         inherit_motion(d, load(placement));
     if (known && follow > 0.0f)
         watch_animation(d, placement);
@@ -4196,7 +4241,8 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         Vec3 moved = now - d.scan_at;
         if (!d.down || (!d.rise.player && moved.GetY() > 0))
             moved.SetY(0.0f);
-        if (!d.scanned || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) || (d.look && moved.Length() > 0.5f))
+        if (!d.cab.key && (!d.scanned || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) ||
+            (d.look && moved.Length() > 0.5f)))
             add_level(d, now);
         d.look = false;
         Mat44 world[RAG_MAX_NODES];
@@ -4407,7 +4453,7 @@ extern "C" void ragdoll_advance(float seconds) {
     /* The game revives the dead, and a level change or a loaded save frees the
        characters we hold. */
     for (Doll& d : g_doll) {
-        if (d.live && !valid_owner(d)) {
+        if (d.live && (!valid_owner(d) || (d.cab.key && !sample_cab(d, seconds)))) {
             game_log("rag %p gone: %s", d.character, why_gone(d));
             destroy(d);
         }
@@ -4440,6 +4486,8 @@ extern "C" void ragdoll_advance(float seconds) {
         for (Doll& d : g_doll)
             if (d.live && d.built) {
                 remember(d);
+                if (d.cab.key)
+                    step_cab(d, min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - .0001f) / kStep)))));
                 if (d.support.protecting)
                     protect_fall(d);
             }
@@ -4481,7 +4529,7 @@ extern "C" void ragdoll_advance(float seconds) {
         weapon_sample_step();
         g_ahead += kStep;
         for (Doll& d : g_doll)
-            if (d.live && d.built && !d.reaction.active && d.ragdoll->IsActive())
+            if (d.live && d.built && !d.cab.key && !d.reaction.active && d.ragdoll->IsActive())
                 hold_inside(d);
         for (Doll& d : g_doll) {
             if (!d.live || !d.built)
@@ -4498,7 +4546,7 @@ extern "C" void ragdoll_advance(float seconds) {
                 balance_result(d);
                 continue;
             }
-            if (d.down && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
+            if (d.down && !d.cab.key && !d.rise.ready && !d.rise.landed && d.age >= 0.5f &&
                 d.age < kRiseAt + d.rise.delay &&
                 (d.rise.player || d.ground < d.rise.feet.GetY() - 0.18f ||
                  part_position(d, kPelvis).GetY() < d.rise.feet.GetY())) {
@@ -4561,6 +4609,10 @@ extern "C" void ragdoll_advance(float seconds) {
     /* Too slow a machine falls behind: that time is given up. */
     g_ahead = max(g_ahead, 0.0f);
     for (Doll& d : g_doll) {
+        // The script owns the driver's controller and the cab owns its floor.
+        // Never seek a lower landing or park the corpse at yard level.
+        if (d.cab.key)
+            continue;
         if (d.live && d.down && d.built && d.reaction.active) {
             follow_reaction(d, seconds);
             continue;

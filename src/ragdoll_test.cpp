@@ -21,6 +21,7 @@
 extern "C" {
 #include "bones.h"
 #include "door.h"
+#include "cab_shape.h"
 #include "config.h"
 #include "dive.h"
 #include "jump.h"
@@ -76,6 +77,12 @@ struct Actor {
 };
 
 Actor g_actor[24];
+struct TestCab {
+    Actor* driver;
+    CabSample sample;
+    int scans, shifts, follows, reads;
+};
+TestCab g_cab;
 /* The frame rate the scenes are played at; the first argument changes it. */
 float g_fps = 60.0f;
 
@@ -420,6 +427,17 @@ void game_write_top(void* node, const float m[12]) {
 
 void game_invalidate(void*) {}
 
+int game_cab(void* actor, CabSample* out) {
+    if (!actor || actor != g_cab.driver)
+        return 0;
+    ++g_cab.reads;
+    if (!g_cab.sample.key)
+        return -1;
+    if (out)
+        *out = g_cab.sample;
+    return 1;
+}
+
 static DoorSample testDoor;
 static int backgroundDoors;
 int game_doors(DoorSample* out, int capacity) {
@@ -453,6 +471,8 @@ int game_shot_owner(void* actor, unsigned owner) {
 }
 
 int game_level_triangles(void* character, const float* body, int points, const float*, float, float* out, int capacity) {
+    if (character && character == g_cab.driver)
+        ++g_cab.scans;
     if (g_profile_triangles)
         return g_profile_triangles(character, out, capacity);
     const float y = kFloor, w = g_wall_z ? g_wall_z : g_shelter_z, r = 60.0f, e = g_edge_z;
@@ -589,12 +609,16 @@ int game_level_triangles(void* character, const float* body, int points, const f
     return count;
 }
 
-void game_follow(void*, const float at[3], float) {
+void game_follow(void* actor, const float at[3], float) {
+    if (actor && actor == g_cab.driver)
+        ++g_cab.follows;
     memcpy(g_followed, at, sizeof g_followed);
     g_follows++;
 }
 
 int game_knock_shift(void* actor, const float from[3], const float to[3]) {
+    if (actor && actor == g_cab.driver)
+        ++g_cab.shifts;
     Actor& a = *(Actor*)actor;
     if (g_holdLanding && to[1] < from[1]) {
         g_heldLanding = true;
@@ -4479,6 +4503,7 @@ static void check_weapons(const wchar_t* path) {
 #include "reaction_policy_test.inl"
 #include "reaction_test.inl"
 #include "contact_test.inl"
+#include "cab_test.inl"
 #include "blast_profile.inl"
 #include "near_pose_test.inl"
 #include "near_miss_test.inl"
@@ -4497,6 +4522,11 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "cabs")) {
+        check_cabs(base, true);
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "live-settings")) {
         live_settings(base);
         dive_knock_settings(base);
@@ -4599,6 +4629,7 @@ int main(int argc, char** argv) {
     thrown_player(base);
     enemy_lower_landing(base);
     high_blast(base);
+    check_cabs(base, false);
     DeleteFileW(base);
 
     if (g_failures) {

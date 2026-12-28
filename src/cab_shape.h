@@ -1,0 +1,57 @@
+#ifndef MAXDYNAMICS_CAB_SHAPE_H
+#define MAXDYNAMICS_CAB_SHAPE_H
+
+#include "door.h"
+#include <string.h>
+
+/* The two container handlers share a cab, but the first mesh is Z-up
+   and has a different pivot. Express both in the second mesh's axes.
+   The script places each driver a little differently on the same floor. */
+static const float kCabFeet[2][3] = {
+    {-.125f, 4.0625f, 3.15625f},
+    {-.19415283f, 4.0625f, 3.33477402f}
+};
+
+static __inline void cab_shape(int driver, CabSample* out) {
+    /* Boxes fitted to the inside faces of the campaign meshes, with Y
+       relative to the floor. Keep the windshield opening and the exit
+       to the left step clear. No mesh extraction during a hit. */
+    static const CabPanel shell[] = {
+        {{-.15625f, -.03125f, 3.125f},   {.59375f, .03125f, .5f}, 0},       /* floor */
+        {{-.125f, 2.15625f, 3.0f},       {.625f, .03125f, .75f}, 0},        /* roof */
+        {{-.125f, 1.1875f, 2.28125f},    {.625f, .9375f, .03125f}, 0},      /* back */
+        {{-.125f, .134153f, 2.446653f},  {.625f, .220971f, .03125f}, -.785398f},
+        {{.46875f, 1.0625f, 3.0f},       {.03125f, 1.125f, .75f}, 0},       /* right side */
+        {{-1.25f, -.0625f, 3.09375f},    {.5f, .03125f, .46875f}, 0},       /* left step */
+        {{-.71875f, 1.0625f, 3.6875f},   {.03125f, 1.0625f, .0625f}, 0},    /* posts */
+        {{-.71875f, .893436f, 3.7924f},  {.03125f, .8113f, .1f}, -.174533f},
+        {{.46875f, .893436f, 3.7924f},   {.03125f, .8113f, .1f}, -.174533f},
+        {{-.125f, 1.910126f, 3.691165f}, {.5625f, .220452f, .03125f}, -.124355f} /* visor */
+    };
+    /* The footwells have different slopes. The lower front panel leans
+       back by five degrees on the first truck and ten on the second. */
+    static const CabPanel front[2][2] = {
+        {
+            {{-.125f, .042255f, 3.773245f}, {.5625f, .03125f, .150948f}, -.48181f},
+            {{-.125f, .405534f, 3.884972f}, {.5625f, .265288f, .015625f}, -.0872665f}
+        },
+        {
+            {{-.125f, .06253f, 3.818659f}, {.5625f, .03125f, .20109f}, -.466488f},
+            {{-.125f, .475627f, 3.948102f}, {.5625f, .296538f, .015625f}, -.174533f}
+        }
+    };
+    enum { shellCount = sizeof shell / sizeof shell[0] };
+    int i;
+    out->count = 0;
+    if (driver < 1 || driver > 2 || shellCount + 2 > MAX_CAB_PANELS)
+        return;
+    memcpy(out->panel, shell, sizeof shell);
+    memcpy(out->panel + shellCount, front[driver - 1], sizeof front[0]);
+    out->count = shellCount + 2;
+    for (i = 0; i < out->count; ++i) {
+        out->panel[i].center[0] -= kCabFeet[driver - 1][0];
+        out->panel[i].center[2] -= kCabFeet[driver - 1][2];
+    }
+}
+
+#endif

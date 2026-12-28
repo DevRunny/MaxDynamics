@@ -1,3 +1,62 @@
+/* Campaign placements in the two different mesh bases, with the room
+   origin moved away from zero. The first shot can precede game_doors. */
+static void cab_game_test(unsigned char object[][0x4D0]) {
+    static const float truck[2][12] = {
+        {1,0,0, 0,0,-1, 0,1,0, 7.008975f,-7.25f,-.5f},
+        {0,0,1, 0,1,0, -1,0,0, 33.866024f,-4.5f,.491028f}
+    };
+    unsigned char passenger[kIdOff + 8] = {0}, slot[kCharacterStride] = {0};
+    float m[12];
+    CabSample sample;
+    DoorSample leaf;
+    door_reset();
+    *(void**)(image + kCharacterTable) = slot;
+    *(unsigned*)(image + kCharacterCapacity) = 1;
+    *(void**)slot = passenger;
+    slot[kCharacterOccupied] = 1;
+    *(const char**)(slot + kCharacterName) = "::10_Containers1::truck01::enemy01";
+    *(const char**)(object[0] + kDoorName) = "::10_Containers1::truck01.DO";
+    *(const char**)(object[1] + kDoorName) = "::11_Containers2::TRUCK01";
+    g_rooms.frame[0][10] = 3;
+    rooms_identity(m);
+    for (int i = 0; i < 2; ++i) {
+        memcpy(object[i] + kDoorLocal, truck[i], sizeof m);
+        memcpy(object[i] + kDoorFrame, m, sizeof m);
+    }
+    CHECK(game_cab(passenger, &sample) == 1 && sample.key == object[0]);
+    CHECK(sample.world[2] == -1 && sample.world[4] == 1 && sample.world[6] == 1);
+    CHECK(fabsf(sample.world[9] - 57.65625f) < .001f && fabsf(sample.world[10] - 1.0625f) < .001f &&
+        fabsf(sample.world[11] + .375f) < .001f);
+    CHECK(sample.count > 5 && sample.count <= MAX_CAB_PANELS);
+    CHECK(sample.panel[0].center[1] + sample.panel[0].half[1] == 0);
+    *(float*)(object[0] + kDoorLocal + 36) -= 20;
+    CHECK(game_cab(passenger, &sample) == 1 && fabsf(sample.world[9] - 37.65625f) < .001f);
+    CHECK(game_doors(&leaf, 1) == 0);
+    *(const char**)(slot + kCharacterName) = "::11_Containers2::truck01::enemy01";
+    CHECK(game_cab(passenger, &sample) == 1 && sample.key == object[1]);
+    CHECK(sample.world[2] == 1 && sample.world[4] == 1 && sample.world[6] == -1);
+    CHECK(fabsf(sample.world[9] - 80.53125f) < .001f && fabsf(sample.world[10] - 2.5625f) < .001f &&
+        fabsf(sample.world[11] - .296875f) < .001f);
+    *(float*)(object[1] + kDoorFrame + 36) -= 13;
+    CHECK(game_cab(passenger, &sample) == 1 && fabsf(sample.world[9] - 67.53125f) < .001f);
+    object[1][kDoorHidden] = 1;
+    CHECK(game_cab(passenger, &sample) == -1);
+    object[1][kDoorHidden] = 0;
+    *(float*)(object[1] + kDoorLocal + 16) = -1;
+    CHECK(game_cab(passenger, &sample) == -1);
+    *(float*)(object[1] + kDoorLocal + 16) = 1;
+    *(const char**)(object[1] + kDoorName) = "::11_Containers2::truck01::truck02.DO";
+    CHECK(game_cab(passenger, &sample) == -1);
+    door_reset();
+    CHECK(game_cab(passenger, &sample) == -1);
+    *(const char**)(slot + kCharacterName) = "::11_Containers2::enemy02";
+    CHECK(game_cab(passenger, &sample) == 0);
+    *(void**)(image + kCharacterTable) = NULL;
+    *(unsigned*)(image + kCharacterCapacity) = 0;
+    if (!failed)
+        puts("container cab poses, scripted motion, hidden and reused carriers ok");
+}
+
 /* The room transform, the door pivot and the shape's own center are three
    different quantities. Exercise all three without a renderer or a game. */
 static void door_game_test(void) {
@@ -108,6 +167,8 @@ static void door_game_test(void) {
     *(void**)(mesh + kDoorEnd) = vertices + 1;
     door_reset();
     CHECK(game_doors(leaf, 2) == 0 && !door_dynamic(render[0]));
+    *(void**)(object[1] + kDoorDescription) = db[1];
+    cab_game_test(object);
     door_reset();
     memset(image + kDoorMap, 0, 16);
     memset(image + kDoorNil, 0, 4);

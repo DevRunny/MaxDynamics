@@ -86,7 +86,7 @@ struct BlastTimes {
     }
 };
 
-static void blast_scene(int count, int variants) {
+static void blast_scene(int count, int variants, bool movingCab = false) {
     ragdoll_drop_all();
     blastVariants = variants;
     blastScans = 0;
@@ -98,6 +98,15 @@ static void blast_scene(int count, int variants) {
         make_actor(g_actor[k]);
         placement_at(yaw, 2.45f * sinf(yaw), kFloor, 2.45f * cosf(yaw), home[k]);
         memcpy(g_actor[k].top, home[k], sizeof home[k]);
+    }
+    if (movingCab) {
+        g_cab = {};
+        g_cab.driver = &g_actor[count - 1];
+        g_cab.sample.key = &g_cab;
+        cab_shape(1, &g_cab.sample);
+        placement_at(1.57079633f, 10, kFloor + 7.075f, 0, home[count - 1]);
+        memcpy(g_cab.driver->top, home[count - 1], 48);
+        memcpy(g_cab.sample.world, home[count - 1], 48);
     }
     LARGE_INTEGER hz;
     QueryPerformanceFrequency(&hz);
@@ -119,7 +128,7 @@ static void blast_scene(int count, int variants) {
     for (int k = 1; k < count; ++k)
         draw(k, home[k]);
     double ready = now();
-    check(blastScans == count, "every body requests its room on first draw");
+    check(blastScans == count - int(movingCab), "only bodies on the ground request a level mesh");
     printf("blast %d bodies, %d meshes x %d triangles: spawn %.3f ms, first draw %.3f ms "
         "(cold %.3f, remaining %.3f)\n", count, variants, int(blastRooms[0].triangles.size() / 9),
         spawned - start, ready - spawned, cold - spawned, ready - cold);
@@ -144,6 +153,10 @@ static void blast_scene(int count, int variants) {
                 int weapon = policy_before_explosion(BLAST_EXPLOSION, nullptr);
                 policy_after_explosion(BLAST_EXPLOSION, weapon, center, radius);
             }
+        }
+        if (movingCab) {
+            float t = (std::min)(1.0f, (frame + 1) / (5 * g_fps));
+            home[count - 1][9] = g_cab.sample.world[9] = 10 - 20 * t*t*(3 - 2*t);
         }
         double step = fire ? now() : before;
         ragdoll_advance(1 / g_fps);
@@ -173,7 +186,14 @@ static void blast_scene(int count, int variants) {
     printf("  scans %d, asleep at %.3f s, %d moving, pose check %08x\n",
         blastScans, sleepAt / g_fps, moving, poseChecksum);
     check(!moving && !asleep.samples.empty(), "the blast scene reaches sleep");
-    for (int k = 0; k < count; ++k) {
+    if (movingCab) {
+        RagdollState driver{};
+        check(!g_cab.scans && !g_cab.follows && !g_cab.shifts &&
+            ragdoll_state(g_cab.driver, &driver) && driver.pelvis[1] > kFloor + 7 &&
+            fabsf(driver.pelvis[0] + 10) < 1, "the moving cab stays independent during crowd explosions");
+        g_cab = {};
+    }
+    for (int k = 0; k < count - int(movingCab); ++k) {
         RagdollState state{};
         check(ragdoll_state(&g_actor[k], &state) && state.built && state.lowest > -.10f &&
             state.pelvis[1] < kFloor + 1 && state.max_gap < .05f, "blast survivors stay on the mesh and intact");
@@ -187,6 +207,8 @@ static void blast_profile() {
     for (int count : {6, 14, 24})
         for (int variants : {1, 3, count})
             blast_scene(count, variants);
+    puts("blast with moving cab");
+    blast_scene(24, 3, true);
     g_profile_triangles = nullptr;
 }
 } // namespace

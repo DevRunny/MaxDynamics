@@ -1,8 +1,8 @@
 // A reach is only a target for the arm drives. The hand has to get
 // there, make contact and carry the load through a yielding elbow.
 void brace_contact(const Body& a, const Body& b, const ContactManifold& m) {
-    const Body& part = a.IsStatic() ? b : a;
-    const Body& surface = a.IsStatic() ? a : b;
+    const Body& part = a.IsDynamic() ? a : b;
+    const Body& surface = a.IsDynamic() ? b : a;
     ObjectLayer layer = part.GetObjectLayer();
     if (layer < kDollLayers || layer >= kGunLayers || !(layer & 1) || m.mPenetrationDepth < -0.003f)
         return;
@@ -10,7 +10,7 @@ void brace_contact(const Body& a, const Body& b, const ContactManifold& m) {
     Support& s = d.support;
     if (s.hand < 0 || !d.reaction.active || surface.GetID() != d.level || d.born != part.GetUserData())
         return;
-    Vec3 normal = a.IsStatic() ? m.mWorldSpaceNormal : -m.mWorldSpaceNormal;
+    Vec3 normal = a.IsDynamic() ? -m.mWorldSpaceNormal : m.mWorldSpaceNormal;
     if (normal.Dot(s.normal) < 0.6f)
         return;
     // Each flag has one writer (one body pair) during the parallel solve.
@@ -154,7 +154,10 @@ void reach_support(Doll& d, Quat* goal, int held) {
         // Sliding over the surface must come entirely from contact.
         BodyInterface& bi = g_world->GetBodyInterface();
         Vec3 at = reaction_at(d, s.hand);
-        Vec3 force = (wrist - at) * 1450.0f - bi.GetLinearVelocity(d.body[s.hand]) * 60.0f;
+        Vec3 speed = bi.GetLinearVelocity(d.body[s.hand]);
+        if (d.cab.key)
+            speed -= d.cab.velocity;
+        Vec3 force = (wrist - at) * 1450.0f - speed * 60.0f;
         if (contact)
             force = s.normal * min(0.0f, force.Dot(s.normal));
         float cap = 152.0f * muscle_strength(d, s.hand - 2) * (s.hold > 0 ? 1.0f : s.reach);
@@ -208,6 +211,8 @@ void protect_fall(Doll& d) {
     Vec3 head = reaction_at(d, kHead);
     Vec3 hips = reaction_at(d, kPelvis);
     Vec3 travel = g_world->GetBodyInterface().GetLinearVelocity(d.body[kTorso]);
+    if (d.cab.key)
+        travel -= d.cab.velocity;
     Vec3 direction = horizontal(head - hips + travel * .17f)
         .NormalizedOr(d.reaction.forward);
     Vec3 right = (reaction_at(d, kUpArmR) - reaction_at(d, kUpArmL)).NormalizedOr(d.reaction.right);

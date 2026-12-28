@@ -1161,6 +1161,77 @@ static void enemy_scene(int id) {
     *(int*)pocket[weapon_single(id)] = 22;
 }
 
+static void __fastcall cab_native_tick(void* who, void* edx, void* time) {
+    CHECK(who == actor);
+    *(float*)(actor + kPlaceOff + 36) -= 12;
+}
+
+static void scripted_driver_test(void) {
+    static const char* const names[] = {
+        "::10_Containers1::truck01::enemy01", "::11_Containers2::truck01::enemy01"
+    };
+    unsigned char table[7 * 13] = {0}, *entry = table + 6 * 13, bone[8] = {0};
+    int was_knock = g_knock_enabled, native = script_deaths, physical = physical_deaths;
+    float at[3], radius;
+    enemy_scene(7);
+    g_knock_enabled = 1;
+    g_die = test_native_death;
+    *(const char**)(skin + kSkinName) = "C4_Out_Jamn";
+    *(unsigned*)(actor + kIdOff) = 6;
+    *(void**)(image + 0x4B84CD) = table;
+    *(unsigned*)(image + 0x4B84D1) = 7;
+    *(void**)entry = actor;
+    entry[12] = 1;
+    for (int i = 0; i < 2; ++i) {
+        *(const char**)(entry + 4) = names[i];
+        actor[kDeadOff] = 0;
+        *(float*)(actor + kHealthOff) = 61;
+        *(const char**)(bone + 4) = "Head";
+        CHECK(scripted_driver(actor) == i + 1);
+        CHECK(game_knock_target(actor, at, &radius) && gun_record(actor));
+        CHECK(bullet_detour(actor, NULL, 25, 0, image, bone) == 17);
+        /* The script keeps translating the cab between hits. */
+        g_character_tick = cab_native_tick;
+        knocked_down = 1;
+        character_tick_detour(actor, NULL, NULL);
+        knocked_down = 0;
+        g_character_tick = NULL;
+        CHECK(*(float*)(actor + kPlaceOff + 36) == -12 * (i + 1));
+        *(const char**)(bone + 4) = "LoArm-L";
+        CHECK(bullet_detour(actor, NULL, 25, 0, image, bone) == 17);
+        CHECK(damages == i * 3 + 2 && *(float*)(actor + kHealthOff) == 11);
+        CHECK(game_knock_target(actor, at, &radius) && game_weapon_id(actor) == 7);
+        CHECK(bullet_detour(actor, NULL, 11, 4, image, NULL) == 17);
+        die_detour(actor, NULL);
+        CHECK(script_deaths == native + i + 1 && physical_deaths == physical + i + 1);
+    }
+    /* A reused slot or a guard with the same skin still gets normal physics. */
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 61;
+    entry[12] = 0;
+    CHECK(!scripted_driver(actor) && game_knock_target(actor, at, &radius));
+    entry[12] = 1;
+    *(void**)entry = image;
+    CHECK(!scripted_driver(actor) && game_knock_target(actor, at, &radius));
+    *(void**)entry = actor;
+    *(unsigned*)(image + kCharacterCapacity) = 6;
+    CHECK(!scripted_driver(actor) && game_knock_target(actor, at, &radius));
+    *(unsigned*)(image + kCharacterCapacity) = 7;
+    *(const char**)(entry + 4) = "::11_Containers2::truck01::enemy010";
+    CHECK(!scripted_driver(actor) && game_knock_target(actor, at, &radius));
+    *(const char**)(entry + 4) = "::11_Containers2::enemy02";
+    CHECK(game_knock_target(actor, at, &radius) && gun_record(actor));
+    *(void**)(image + kCharacterTable) = NULL;
+    *(unsigned*)(image + kCharacterCapacity) = 0;
+    g_knock_enabled = was_knock;
+    g_die = NULL;
+    guns_clear();
+    if (!failed)
+        puts("container cab drivers: moving hits, blast, scripted death and slot reuse ok");
+}
+
+#include "cab_weapon_test.inl"
+
 // DropOnDeath can issue the two projectiles in either order. The first
 // has to carry the magazine belonging to the hand beside it.
 static void __fastcall fake_death_drop(void* sys, void* edx, void* msg, unsigned owner, void* here,
@@ -2319,6 +2390,8 @@ int main(void) {
     CHECK(WritePrivateProfileStringW(L"EnemyReactions", L"Enabled", L"1", ini));
     config_load(ini);
     CHECK(config_enemy_reactions());
+    scripted_driver_test();
+    cab_weapon_test();
     death_drop_test();
     disarm_filter_test();
     disarm_weapons_test();

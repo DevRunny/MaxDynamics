@@ -173,9 +173,9 @@ static int gun_reserve(void* a, int id) {
 }
 
 static void gun_lost(struct GunOwner* o, int id, int reason) {
-    // A boss can holster or run dry during a scripted action. Only a
-    // confirmed disarm can put that actor into our recovery sequence.
-    if (reason == kEmptyGun && game_boss(o->actor)) {
+    // The cab script owns the driver's movement and combat state even
+    // after his last round. A boss can search only after a real disarm.
+    if (scripted_driver(o->actor) || (reason == kEmptyGun && game_boss(o->actor))) {
         o->hadAmmo = 0;
         o->empty = 0;
         return;
@@ -1080,6 +1080,9 @@ static void __fastcall gun_create(void* system, void* edx, void* message, unsign
             // A falling shooter can still aim after the balance motors stop.
             int mask = ragdoll_reaction_aim(o->actor, q.deviation);
             int pair = o->id != weapon_single(o->id), side = 0, certain = !pair;
+            // Drivers use the native firing tick, including ammunition.
+            if (mask >= 0 && scripted_driver(o->actor))
+                mask = -1;
             if (pair && from && (g_weapon_enabled || mask >= 0)) {
                 float frame[12], point[3], right, left;
                 if (room_frame(room, frame) && rd(from, point, sizeof point)) {
@@ -1165,7 +1168,7 @@ static int gun_equip(unsigned char* actor, int id) {
     return game_weapon_id(actor) == id;
 }
 
-static int gun_switch(struct GunOwner* o, int hand, int closeDisarm, int* replacement) {
+static int gun_switch(struct GunOwner* o, int hand, int skipSpare, int* replacement) {
     int pair = o->id != weapon_single(o->id), id = 0, saved = 0, reserve = 0;
     unsigned char* pocket = g_pocket(o->arsenal, NULL, o->id);
     if (!pocket || !gun_has(o->arsenal, o->id))
@@ -1175,7 +1178,7 @@ static int gun_switch(struct GunOwner* o, int hand, int closeDisarm, int* replac
         saved = o->ledger[1 - hand];
         if (saved < 0 || !rd(pocket, &reserve, 4))
             return 0;
-    } else if (!closeDisarm)
+    } else if (!skipSpare)
         id = gun_spare(o->arsenal, o->id);
     if (!g_definition(o->arsenal, NULL, id))
         return 0;
@@ -1286,7 +1289,7 @@ static int gun_release(void* actor, int side) {
     struct GunOwner* o;
     struct GunRequest q = {0};
     float feet[3], player[3];
-    int id, replacement = 0, closeDisarm, boss;
+    int id, replacement = 0, closeDisarm, boss, driver;
     if (!g_weapon_enabled || !config_weapon_physics() || g_gun_count >= WEAPON_SLOTS || !(o = gun_record(actor)))
         return 0;
     // CharacterHit, barrel traces and wounded hands share this gate.
@@ -1319,15 +1322,16 @@ static int gun_release(void* actor, int side) {
     // Remember close contact even if a stagger pushes the owner away.
     // A surviving pistol always stays in the hand.
     // Keep a boss in the scripted fight if a spare or pickup is available.
-    closeDisarm = !boss && id == o->id && gun_alive(actor, feet) && gun_alive(g_player, player) &&
+    driver = scripted_driver(actor) != 0;
+    closeDisarm = !driver && !boss && id == o->id && gun_alive(actor, feet) && gun_alive(g_player, player) &&
                   gun_close(feet, player, q.pose + 9);
-    if (!gun_switch(o, q.side, closeDisarm, &replacement)) {
+    if (!gun_switch(o, q.side, driver || closeDisarm, &replacement)) {
         g_expire(g_drop[q.created - 1].shot, NULL, 1);
         gun_forget(q.created - 1);
         return 0;
     }
-    // A close-range attacker must not catch the gun on its first bounce.
-    g_drop[q.created - 1].recover = !replacement && !closeDisarm;
+    // Owner pickup runs independently of the search and melee logic.
+    g_drop[q.created - 1].recover = !driver && !replacement && !closeDisarm;
     game_log("weapon disarm owner %u side %d remaining id %d", o->number, q.side, replacement);
     o = gun_record(actor);
     if (o && !replacement && !o->id) {
