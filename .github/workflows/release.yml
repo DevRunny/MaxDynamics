@@ -1,7 +1,7 @@
 name: build
 
 # Every push and pull request is built and tested. A tag like v1.0.0, matching
-# src/version.h, also publishes both archives and their checksums.
+# src/version.h, also publishes the archive and its checksum.
 on:
   push:
     branches: [main, master]
@@ -40,8 +40,6 @@ jobs:
           path: |
             dist/MaxDynamics-${{ steps.version.outputs.version }}.zip
             dist/MaxDynamics-${{ steps.version.outputs.version }}.zip.sha256
-            dist/WidescreenFix-${{ steps.version.outputs.version }}.zip
-            dist/WidescreenFix-${{ steps.version.outputs.version }}.zip.sha256
           if-no-files-found: error
 
   release:
@@ -64,8 +62,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           cd dist
-          sha256sum --check "MaxDynamics-$version.zip.sha256" "WidescreenFix-$version.zip.sha256"
+          sha256sum --check "MaxDynamics-$version.zip.sha256"
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             "MaxDynamics-$version.zip" "MaxDynamics-$version.zip.sha256" \
-            "WidescreenFix-$version.zip" "WidescreenFix-$version.zip.sha256" \
             --title "MaxDynamics $version" --notes-file ../release/notes.md

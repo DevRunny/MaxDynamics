@@ -1,4 +1,4 @@
-/* Shared by the two independent DLLs. Each module owns its own hook state. */
+/* Memory access and hook helpers for Max Payne 1.05. */
 typedef void (__fastcall *ThisFn)(void* object, void* edx);
 
 static unsigned char* g_base;

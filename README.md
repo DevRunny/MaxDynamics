@@ -19,24 +19,6 @@ Other mods that use `d3d8.dll` are incompatible. To update MaxDynamics,
 replace only its `d3d8.dll`. To uninstall it, delete that file and restore
 your graphics wrapper's original filename.
 
-## Optional Widescreen Fix
-
-MaxDynamics includes physics, combat, the high FPS fix and the JPEG fix.
-If you already use another widescreen fix, install only `MaxDynamics-*.zip`.
-
-The separate `WidescreenFix-*.zip` widens the view, moves health and ammo to
-the edges and fills a 16:9 screen with the menu and chapter loading screens.
-Comics keep their original proportions and controls.
-
-| Setup | Files next to `maxpayne.exe` |
-| --- | --- |
-| MaxDynamics only | `d3d8.dll` from MaxDynamics |
-| Both | `d3d8.dll` from MaxDynamics and `WidescreenFix.dll` from the same release |
-| Widescreen Fix only | Rename `WidescreenFix.dll` to `d3d8.dll`. Back up any existing DLL first. |
-
-Select a widescreen resolution in the launcher. Use one widescreen fix at
-a time. To switch off the optional fix, close the game and remove its DLL.
-
 ## In-game settings
 
 Pause the game and open **Options > MaxDynamics**. All 54 settings are
@@ -96,9 +78,9 @@ Use Visual Studio 2022 or newer with the x86 C++ tools.
 
 | Command | Result |
 | --- | --- |
-| `build.cmd` | Builds both DLLs and runs the tests. |
+| `build.cmd` | Builds `d3d8.dll` and runs the tests. |
 | `build.cmd all` | Rebuilds Jolt first. |
-| `.\package.ps1` | Builds and tests both DLLs. Writes two ZIP files and their checksums to `dist\`. |
+| `.\package.ps1` | Builds, tests and writes the ZIP and checksum to `dist\`. |
 
 `Install.cmd` installs your build and backs up the graphics wrapper.
 `Delete.cmd` removes the mod and restores the wrapper.

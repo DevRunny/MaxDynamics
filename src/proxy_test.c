@@ -38,9 +38,6 @@ int main(int argc, char** argv) {
     };
     int i;
 
-    const char* mode = argc == 2 ? argv[1] : "";
-    if (!strcmp(mode, "--external") && !LoadLibraryW(L".\\MaxPayne.WidescreenFix.asi"))
-        return fail("load test ASI");
     dll = LoadLibraryA("d3d8.dll");
     if (!dll)
         return fail("LoadLibrary");
@@ -51,15 +48,6 @@ int main(int argc, char** argv) {
     }
     create = (CreateFn)names[0];
     d3d = create(220);
-    {
-        int solo = !strcmp(mode, "--solo");
-        int pair = !strcmp(mode, "--pair");
-        HMODULE fix = GetModuleHandleW(L"WidescreenFix.dll");
-        if (!!GetProcAddress(dll, "MaxDynamicsWidescreenV1") != solo)
-            return fail("incorrect proxy export");
-        if (!!fix != pair || (fix && !GetProcAddress(fix, "MaxDynamicsWidescreenV1")))
-            return fail("incorrect companion selection");
-    }
     if (argc == 2 && !strcmp(argv[1], "--settings")) {
         /* The startup path runs before Direct3D initialization, even on headless CI. */
         if (d3d)
