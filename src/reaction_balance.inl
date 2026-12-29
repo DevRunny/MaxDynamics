@@ -174,7 +174,8 @@ void support_contact(const Body& a, const Body& b, const ContactManifold& m) {
         return;
     Doll& d = g_doll[(layer - kDollLayers) / 2];
     if (d.reaction.active && d.born == foot.GetUserData()) {
-        if (ground.GetID() != (d.level.IsInvalid() ? d.floor : d.level))
+        BodyID support = !d.rider.floor.IsInvalid() ? d.rider.floor : d.level.IsInvalid() ? d.floor : d.level;
+        if (ground.GetID() != support)
             return;
         int k = foot.GetID() == d.body[kFootR] ? 0 : foot.GetID() == d.body[kFootL] ? 1 : -1;
         if (k < 0)
@@ -182,7 +183,7 @@ void support_contact(const Body& a, const Body& b, const ContactManifold& m) {
         ReactionFoot& f = d.reaction.foot[k];
         for (uint j = 0; j < m.mRelativeContactPointsOn1.size(); ++j) {
             Vec3 p(first ? m.GetWorldSpaceContactPointOn1(j) : m.GetWorldSpaceContactPointOn2(j));
-            if (foot.GetPointVelocity(RVec3(p)).GetY() > 0.45f)
+            if ((foot.GetPointVelocity(RVec3(p)) - ground.GetPointVelocity(RVec3(p))).GetY() > 0.45f)
                 continue;
             f.contact += p;
             ++f.samples;
@@ -242,8 +243,7 @@ void reaction_com(Doll& d) {
     }
     r.center /= mass;
     r.velocity /= mass;
-    if (d.cab.key)
-        r.velocity -= d.cab.velocity;
+    r.velocity -= d.support_velocity();
 }
 
 void balance_start(Doll& d) {
@@ -672,8 +672,7 @@ void balance_step(Doll& d) {
         if (swing) {
             BodyInterface& bi = g_world->GetBodyInterface();
             Vec3 speed = bi.GetLinearVelocity(d.body[root + 2]);
-            if (d.cab.key)
-                speed -= d.cab.velocity;
+            speed -= d.support_velocity();
             Vec3 drive = (ankle - f.ankle) * 2400.0f - speed * 90.0f;
             if (drive.Length() > 385.0f)
                 drive *= 385.0f / drive.Length();

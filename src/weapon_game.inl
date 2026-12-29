@@ -20,6 +20,7 @@ static ThisFn g_free_pickup;
 static GunInitFn g_gun_init;
 static CreateProjectileFn g_gun_create;
 static int g_gun_fire_ready;
+static int g_gun_clip_clock;
 static PocketFn g_pocket, g_definition;
 static OwnsFn g_owned;
 static GiveFn g_give;
@@ -579,17 +580,46 @@ static void gun_start_messages(unsigned char* choice, int clip) {
     choice[kChoiceSpeaks] = 1;
 }
 
+// Play reads the duration from the model on each track. A fixed start
+// time can lie past the end of a shorter skin's clip. CharacterTick then
+// subtracts a negative interval from its frame budget indefinitely.
+static float gun_clip_start(void* anims, int layer, int clip, float requested) {
+    typedef float (__fastcall *DurationFn)(void* model, void* edx, int clip);
+    if (!g_gun_clip_clock)
+        return 0;
+    unsigned char* track = rd_ptr(rd_ptr(anims, 0x25), 4 * layer);
+    unsigned char* model = rd_ptr(track, 0x22);
+    DurationFn duration = (DurationFn)rd_ptr(rd_ptr(model, 0), 0x78);
+    if (!duration)
+        return 0;
+    float length;
+    __try {
+        length = duration(model, NULL, clip);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (!isfinite(length) || length <= kHurtTail)
+        return 0;
+    float latest = length - kHurtTail;
+    if (hurt_clip(clip))
+        return latest;
+    return requested > 0 && isfinite(requested) ? fminf(requested, latest) : 0;
+}
+
 // Only start the substitute once. On exit the game may still think it is
 // playing the old idle, so explicitly return control to the selected clip.
-static int gun_idle_layer(void** layer, unsigned char* copy, int number, int motion, int* playing, int disarmed) {
+static int gun_idle_layer(void* anims, int index, void** layer, unsigned char* copy, int number, int motion,
+                          int* playing, int disarmed) {
     int event, want = motion ? motion : (disarmed && gun_chair(number) ? 12 : number);
+    int finishing = 0;
     float start = 0;
     // Let the damage state finish in the last 67 ms of its own clip.
     // The long idle can leave the actor sliding until the next action.
     if (*playing && !motion && !copy[kChoiceStarts] && (hurt_clip(number) || gun_chair(number))) {
-        if (hurt_clip(number))
-            start = (number % 70 == 47 ? 1.f : .75f) - kHurtTail;
-        else
+        if (hurt_clip(number)) {
+            finishing = 1;
+            start = gun_clip_start(anims, index, number, 0);
+        } else
             want = 12;
         memcpy(&event, copy + kChoiceMessageNumber, 4);
         if (hurt_clip(event) || gun_chair(event))
@@ -601,18 +631,18 @@ static int gun_idle_layer(void** layer, unsigned char* copy, int number, int mot
     if (!motion && !*playing && (!copy[kChoiceStarts] || number == want))
         return 0;
     if (motion != *playing)
-        gun_start_clip(copy, want, start, start > 0 ? .045f : .10f);
+        gun_start_clip(copy, want, start, finishing ? .045f : .10f);
     else if (motion)
         copy[kChoiceStarts] = 0;
     *playing = motion;
     memcpy(copy + kChoiceNumber, &want, 4);
     memcpy(&event, copy + kChoiceMessageNumber, 4);
-    if ((motion || start > 0) && (gun_locomotion(event) || hurt_clip(event)))
+    if ((motion || finishing) && (gun_locomotion(event) || hurt_clip(event)))
         copy[kChoiceSpeaks] = 0;
     else if (copy[kChoiceSpeaks] && gun_locomotion(event))
         memcpy(copy + kChoiceMessageNumber, &want, 4);
     *layer = copy;
-    return start > 0;
+    return finishing;
 }
 
 // The first Play argument carries the weapon action (45/2 on a running
@@ -695,8 +725,9 @@ static int gun_idle(void* anims, void** action, void** movement, unsigned char* 
             motion += 70;
         started = copies[kChoiceStarts] || copies[kChoiceBytes + kChoiceStarts] || motion != o->playing[0];
         previous = o->playing[1];
-        int finishingHit = gun_idle_layer(action, copies, lo, motion, &o->playing[0], o->lostWeapon);
-        finishingHit |= gun_idle_layer(movement, copies + kChoiceBytes, hi, motion, &o->playing[1], o->lostWeapon);
+        int finishingHit = gun_idle_layer(anims, 0, action, copies, lo, motion, &o->playing[0], o->lostWeapon);
+        finishingHit |= gun_idle_layer(anims, 1, movement, copies + kChoiceBytes, hi, motion,
+                                        &o->playing[1], o->lostWeapon);
         if (motion)
             o->rootTail = .16f;
         if (motion == kGunRoll) {
@@ -708,8 +739,9 @@ static int gun_idle(void* anims, void** action, void** movement, unsigned char* 
                 unsigned char* choice = copies + layer * kChoiceBytes;
                 choice[kChoiceSpeaks] = 0;
                 if (choice[kChoiceStarts]) {
+                    float start = gun_clip_start(anims, layer, kGunRoll, o->roll.clipStart);
                     memcpy(choice + kChoiceBlend, &blend, 4);
-                    memcpy(choice + kChoiceTime, &o->roll.clipStart, 4);
+                    memcpy(choice + kChoiceTime, &start, 4);
                 }
             }
         }
@@ -741,8 +773,10 @@ static int gun_idle(void* anims, void** action, void** movement, unsigned char* 
                      motion, gun_chair(lo) || gun_chair(hi));
         }
         if (motion == kGunRoll && copies[kChoiceStarts] && config_log()) {
+            float start;
+            memcpy(&start, copies + kChoiceTime, 4);
             game_log("weapon roll start owner %u anims %p time %.3f wounded %d", number, anims,
-                     o->roll.clipStart, o->wounded);
+                     start, o->wounded);
             return 1;
         }
         break;
@@ -2505,6 +2539,7 @@ static int install_pool_clear(void) {
 }
 
 static int guns_install(void) {
+    static const unsigned char clock[] = {0x8b, 0x4e, 0x22, 0x8b, 0x46, 0x5a, 0x8b, 0x11, 0x50, 0xff, 0x52, 0x78};
     static const unsigned char choose[] = {0x51, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x32,
                                            0xdb, 0xc7, 0x44, 0x24, 0x0c, 0,    0};
     static const unsigned char parse[] = {0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x70, 0xce, 0x79, 0, 0x64, 0xa1};
@@ -2518,6 +2553,7 @@ static int guns_install(void) {
     static const unsigned char equip[] = {0x56, 0x8b, 0xf1, 0xe8, 0xa8, 0x4f, 0x00, 0x00, 0x8b, 0xc8};
     static const unsigned char expire[] = {0x8a, 0x44, 0x24, 0x04, 0x84, 0xc0, 0x88, 0x81, 0x1f, 0x02, 0, 0};
     static const unsigned char destroy[] = {0x56, 0x8b, 0xf1, 0xe8, 0x68, 0x46, 0xe8, 0xff, 0x8d, 0x4e, 0x1e};
+    g_gun_clip_clock = find_sig(0x34a369, clock, sizeof clock) != NULL;
     g_pocket = gun_pocket_function();
     g_definition = (PocketFn)find_sig(0x329f20, def, sizeof def);
     g_owned = (OwnsFn)find_sig(0x348310, owns, sizeof owns);

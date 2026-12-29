@@ -4,12 +4,12 @@
 #include "door.h"
 #include <string.h>
 
-/* The two container handlers share a cab, but the first mesh is Z-up
-   and has a different pivot. Express both in the second mesh's axes.
-   The script places each driver a little differently on the same floor. */
-static const float kCabFeet[2][3] = {
+/* The first two handlers share a cab, expressed in the second mesh's
+   axes. The third carries an open deck with its own local origin. */
+static const float kCabFeet[CAB_COUNT][3] = {
     {-.125f, 4.0625f, 3.15625f},
-    {-.19415283f, 4.0625f, 3.33477402f}
+    {-.19415283f, 4.0625f, 3.33477402f},
+    {1.84375f, 2.625f, .46875f}
 };
 
 static __inline void cab_shape(int driver, CabSample* out) {
@@ -40,14 +40,49 @@ static __inline void cab_shape(int driver, CabSample* out) {
             {{-.125f, .475627f, 3.948102f}, {.5625f, .296538f, .015625f}, -.174533f}
         }
     };
-    enum { shellCount = sizeof shell / sizeof shell[0] };
+    /* Part2_Level2b, ::cr::ride.DO. The script starts the operator at
+       Y=2.75. The deck is at 2.625, the cabinet and sides reach 3.625
+       and the handrails reach 3.75. Keep the two floor panels and the
+       cabinet first for the boarding test. Y is relative to the deck. */
+    static const CabPanel ride[] = {
+        {{.640625f, -.125f, .0625f},       {1.890625f, .125f, 2.359375f}, 0},
+        {{-1.890625f, -.125f, -.7109375f}, {.640625f, .125f, 1.5859375f}, 0},
+        {{-1.875f, .5f, 1.625f},           {.625f, .5f, .75f}, 0},
+        /* Side screens and handrails. Leave the top open. */
+        {{-2.546875f, .5f, .0625f},        {.015625f, .5f, 2.359375f}, 0},
+        {{2.546875f, .5f, .0625f},         {.015625f, .5f, 2.359375f}, 0},
+        {{0, .5f, -2.3125f},               {2.5625f, .5f, .015625f}, 0},
+        {{0, .5f, 2.4375f},                {2.5625f, .5f, .015625f}, 0},
+        {{-2.46875f, 1.0625f, .0625f},     {.15625f, .0625f, 2.125f}, 0},
+        {{2.6875f, 1.0625f, .0625f},       {.1875f, .0625f, 2.125f}, 0},
+        {{.125f, 1.0625f, -2.25f},         {2.75f, .0625f, .1875f}, 0},
+        {{.125f, 1.0625f, 2.375f},         {2.75f, .0625f, .1875f}, 0},
+        /* Switch posts and housings. */
+        {{2.453125f, .34375f, .0625f},     {.046875f, .34375f, .09375f}, 0},
+        {{-2.453125f, .34375f, .0625f},    {.046875f, .34375f, .09375f}, 0},
+        {{0, .34375f, 2.359375f},          {.09375f, .34375f, .046875f}, 0},
+        {{0, .34375f, -2.234375f},         {.09375f, .34375f, .046875f}, 0},
+        {{-2.375f, .8125f, .0625f},        {.125f, .125f, .25f}, 0},
+        {{2.375f, .8125f, .0625f},         {.125f, .125f, .25f}, 0},
+        {{0, .8125f, 2.3125f},             {.25f, .125f, .125f}, 0},
+        {{0, .8125f, -2.1875f},            {.25f, .125f, .125f}, 0}
+    };
+    enum { shellCount = sizeof shell / sizeof shell[0], rideCount = sizeof ride / sizeof ride[0] };
     int i;
     out->count = 0;
-    if (driver < 1 || driver > 2 || shellCount + 2 > MAX_CAB_PANELS)
-        return;
-    memcpy(out->panel, shell, sizeof shell);
-    memcpy(out->panel + shellCount, front[driver - 1], sizeof front[0]);
-    out->count = shellCount + 2;
+    out->openDeck = driver == CAB_RIDE;
+    if (out->openDeck) {
+        if ((int)rideCount > MAX_CAB_PANELS)
+            return;
+        memcpy(out->panel, ride, sizeof ride);
+        out->count = rideCount;
+    } else {
+        if (driver < 1 || driver > 2 || shellCount + 2 > MAX_CAB_PANELS)
+            return;
+        memcpy(out->panel, shell, sizeof shell);
+        memcpy(out->panel + shellCount, front[driver - 1], sizeof front[0]);
+        out->count = shellCount + 2;
+    }
     for (i = 0; i < out->count; ++i) {
         out->panel[i].center[0] -= kCabFeet[driver - 1][0];
         out->panel[i].center[2] -= kCabFeet[driver - 1][2];

@@ -24,6 +24,7 @@
 #include "policy.h"
 #include "portal.h"
 #include "rooms.h"
+#include "door.h"
 #include "park.h"
 #include "ragdoll.h"
 #include "dive.h"
@@ -693,8 +694,8 @@ static int scripted_bed_pose(const void* actor) {
         mode == kCustomDeath1 && michelle_skin(rd_ptr(actor, kSkinOff));
 }
 
-/* The two container handlers carry their drivers as part of the level
-   script. The second driver's death also animates the machinery.
+/* The container handlers and the open crane deck carry their operators
+   as part of the level script. Death can also animate the machinery.
    Steam 1.05 looks up the character and its full level name at 00459550
    and 00459590. Free slots contain list links. Recheck ownership on load. */
 static int scripted_driver(const void* actor) {
@@ -711,9 +712,10 @@ static int scripted_driver(const void* actor) {
         return 0;
     name = (const char*)rd_ptr(slot, kCharacterName);
     __try {
-        if (name && name[0] == ':' && name[1] == ':' && name[2] == '1') {
+        if (name && name[0] == ':' && name[1] == ':') {
             if (!_stricmp(name, "::10_Containers1::truck01::enemy01")) return 1;
             if (!_stricmp(name, "::11_Containers2::truck01::enemy01")) return 2;
+            if (!_stricmp(name, "::cr::ride::enemy02")) return CAB_RIDE;
         }
         return 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1273,6 +1275,15 @@ static int character_place(const void* character, float out[12]) {
         return 0;
     rooms_compose(frame, out, out);
     return 1;
+}
+
+/* A closed door can hide the character until the leaf is already
+   moving. The controller's origin is 0.975 m above the model's feet. */
+int game_door_placement(const void* actor, float out[12]) {
+    if (!character_place(actor, out))
+        return 0;
+    out[10] -= .975f;
+    return matrix_ok(out);
 }
 
 /* Where the way from `at` to `to`, both of `room`, ends up, going through the
@@ -2187,7 +2198,9 @@ static void player_dive(float dt, int slow) {
 int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
     unsigned char *room, *there;
-    if (!g_knock_enabled || !g_set_place || !g_refresh || scripted_driver(actor) ||
+    int driver = scripted_driver(actor);
+    if (!g_knock_enabled || !g_set_place || !g_refresh ||
+        (driver && !(driver == CAB_RIDE && to[1] < from[1] && !ragdoll_riding(actor))) ||
         (actor == g_player && !config_any_blast(1) && !ragdoll_downed(actor)) ||
         !health_of(actor, &hp) || hp <= 0.0f || marked_dead(actor) ||
         !read_place(actor, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, back))
@@ -2458,7 +2471,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         g_vinnie_jump.actor = NULL;
     /* A driver's controller follows its parent even while the skeleton is
        simulated. Never undo that movement or suspend the level's events. */
-    if ((down || (ragdoll_reaction_count() && ragdoll_reacting(actor))) && scripted_driver(actor)) {
+    if ((down || (ragdoll_reaction_count() && ragdoll_reacting(actor))) && actor != g_player &&
+        (scripted_driver(actor) || ragdoll_riding(actor))) {
         if (guns_running())
             guns_actor(actor);
         g_character_tick(actor, edx, time);
@@ -3314,8 +3328,9 @@ static void game_menu_changed(int id) {
 }
 
 #include "menu_game.inl"
+#include "character_guard.inl"
 
-static void install_hooks(void) {
+static void install_hooks(int pinned) {
     HMODULE e2;
     int die, camera, add, explosion, bullet, flight, bone, view, settled, played;
     int tick = 0;
@@ -3329,6 +3344,8 @@ static void install_hooks(void) {
         return;
     g_hooks = 1;
     game_log("menu: native controls %s", menu_install() ? "ready" : "unavailable");
+    game_log("door geometry capture %s", install_door_capture() ? "ready" : "unavailable");
+    game_log("door blocked step %s", install_door_reject() ? "ready" : "unavailable");
     g_invalidate = (ThisFn)GetProcAddress(e2, "?invalidateMatrices@P_BaseObject@@IAEXXZ");
     g_calc_world = (ThisFn)GetProcAddress(e2, "?calculateObjectToWorldMatrix@P_BaseObject@@IAEXXZ");
     g_mesh_count = (MeshCountFn)GetProcAddress(e2, "?getTriangleMeshCount@P_VirtualObject@@QBEHXZ");
@@ -3367,7 +3384,9 @@ static void install_hooks(void) {
        admission of new events, never the addresses of active callbacks. */
     if (camera && die)
         tick = install_hook(find_sig(kCharacterTickRva, kCharacterTickSig, sizeof kCharacterTickSig),
-            (void*)character_tick_detour, (void**)&g_character_tick);
+            pinned ? (void*)watched_character_tick : (void*)character_tick_detour, (void**)&g_character_tick);
+    if (tick)
+        game_log("character: animation step guard %d", install_step_guard());
     int jumpCall = camera && die && find_sig(kJumpCallRva, kJumpCallSig, sizeof kJumpCallSig);
     if (!jumpCall || !played ||
         !install_hook(find_sig(kJumpRva, kJumpSig, sizeof kJumpSig), (void*)jump_detour, (void**)&g_jump_start))
@@ -3468,7 +3487,7 @@ void game_boot(void) {
         return;
     ++name;
     /* The renderer DLL may free d3d8.dll while the hooks stay in place. */
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+    BOOL pinned = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         (LPCWSTR)game_boot, &self);
     if (name - exe + sizeof ini / sizeof ini[0] <= MAX_PATH) {
         wcscpy_s(name, MAX_PATH - (name - exe), ini);
@@ -3477,5 +3496,5 @@ void game_boot(void) {
     game_log("MaxDynamics %s, build %s %s", MAXDYNAMICS_VERSION, __DATE__, __TIME__);
     game_log("MaxRagdolls is now MaxDynamics. Only MaxDynamics.ini is used. MaxRagdolls.ini is ignored.");
     fix_jpeg();
-    install_hooks();
+    install_hooks(pinned);
 }

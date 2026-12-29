@@ -392,8 +392,16 @@ int game_is_dead(const void* character) {
     return ((const Actor*)character)->alive_dead;
 }
 
+static const void* hiddenBehindDoor;
 int game_placement(const void* top, float out[12]) {
+    if (top == hiddenBehindDoor)
+        return 0;
     memcpy(out, top, 48);
+    return 1;
+}
+
+int game_door_placement(const void* actor, float out[12]) {
+    memcpy(out, static_cast<const Actor*>(actor)->top, 48);
     return 1;
 }
 
@@ -446,6 +454,8 @@ int game_doors(DoorSample* out, int capacity) {
         int n = (std::min)(capacity, backgroundDoors);
         for (int i = 0; i < n; ++i) {
             out[i].key = &keys[i];
+            out[i].platform = nullptr;
+            out[i].blocked = nullptr;
             out[i].half[0] = .58f;
             out[i].half[1] = 1.05f;
             out[i].half[2] = .04f;
@@ -646,13 +656,14 @@ void game_fall_damage(void* actor, float fraction) {
 
 int game_reactions_ready(void) { return config_enemy_reactions(); }
 
+static float testEnemyRadius = .31f;
 int game_knock_target(void* actor, float at[3], float* radius) {
     Actor& a = *(Actor*)actor;
     if (a.alive_dead || (!a.target && actor != game_player()))
         return 0;
     memcpy(at, a.top + 9, 12);
     at[1] += 0.975f;
-    *radius = 0.31f;
+    *radius = testEnemyRadius;
     return 1;
 }
 

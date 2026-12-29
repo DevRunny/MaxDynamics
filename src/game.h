@@ -35,6 +35,8 @@ int game_skeleton_alive(void* character, const struct GameSkeleton* skel);
 int game_skeleton_matches(void* character, const struct GameSkeleton* skel);
 /* Where the renderer last put this model. 0 when it has not been drawn yet. */
 int game_placement(const void* top, float out[12]);
+/* Model placement from a live controller when a door obscures the actor. */
+int game_door_placement(const void* actor, float out[12]);
 void game_node_name(const void* node, char* out, int cap);
 void game_read_local(const void* node, float m[12]);
 void game_write_local(void* node, const float m[12]);

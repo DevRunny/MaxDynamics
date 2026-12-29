@@ -1,4 +1,4 @@
-// Both container handlers translate along a rail. Only an occupied cab
+// The port vehicles translate along rails. Only an occupied cab
 // needs a physics body. Its panels form one shape in the driver's own
 // collision layer, built once and moved between solver updates.
 bool attach_cab(Doll& d, const float* placement) {
@@ -13,12 +13,26 @@ bool attach_cab(Doll& d, const float* placement) {
     Mat44 frame = load(sample.world);
     Vec3 at = frame.GetTranslation();
     Vec3 gap = load(placement).GetTranslation() - at;
-    // Physics can start one render frame behind a fast cab. A placement
-    // in the yard, or a stale object after loading, is never a new seat.
-    if (!(gap.LengthSq() < Square(.85f)) || !(std::abs(gap.GetY()) < .25f)) {
+    // The operator on the open deck can dodge away from his spawn. Check
+    // the actual support in deck space, including the raised cabinet.
+    bool aboard = gap.LengthSq() < Square(.85f) && std::abs(gap.GetY()) < .25f;
+    if (sample.openDeck) {
+        Vec3 local = frame.Multiply3x3Transposed(gap);
+        aboard = false;
+        for (int i = 0; i < min(3, sample.count); ++i) {
+            const CabPanel& p = sample.panel[i];
+            if (std::abs(local.GetX() - p.center[0]) <= p.half[0] + .12f &&
+                std::abs(local.GetZ() - p.center[2]) <= p.half[2] + .12f &&
+                std::abs(local.GetY() - (p.center[1] + p.half[1])) < .35f)
+                aboard = true;
+        }
+    }
+    if (!aboard) {
         game_log("cab %p rejected pose offset %.2f %.2f %.2f", d.character,
             gap.GetX(), gap.GetY(), gap.GetZ());
-        return false;
+        // The operator can leave the open deck. A later shot in the
+        // yard needs normal level collision, even with the same name.
+        return sample.openDeck && gap.GetY() < -.5f;
     }
     StaticCompoundShapeSettings shell;
     shell.SetEmbedded();
@@ -42,6 +56,7 @@ bool attach_cab(Doll& d, const float* placement) {
     if (d.level.IsInvalid())
         return false;
     d.cab.key = sample.key;
+    d.cab.openDeck = sample.openDeck != 0;
     d.cab.current = d.cab.target = at;
     d.ground = d.floor_y = at.GetY();
     d.scanned = true;
@@ -69,7 +84,7 @@ bool restrain_driver(Doll& d) {
 bool sample_cab(Doll& d, float seconds) {
     CabSample sample;
     Cab& c = d.cab;
-    if (game_cab(d.character, &sample) != 1 || sample.key != c.key)
+    if (game_cab(d.character, &sample) != 1 || sample.key != c.key || !!sample.openDeck != c.openDeck)
         return false;
     Mat44 frame = load(sample.world);
     Vec3 at = frame.GetTranslation();
@@ -89,6 +104,24 @@ bool sample_cab(Doll& d, float seconds) {
 void step_cab(Doll& d, int stepsLeft) {
     Cab& c = d.cab;
     BodyInterface& bi = g_world->GetBodyInterface();
+    if (c.openDeck) {
+        Vec3 hips = part_position(d, kPelvis);
+        Vec3 p = c.turn.Conjugated() * (hips - c.current);
+        // A genuine throw over the railing must land in the yard. Keep
+        // the existing bodies and velocities and resume the level scan.
+        if (p.GetY() < -.25f && (std::abs(p.GetX() + 1.84375f) > 2.5f ||
+            std::abs(p.GetZ() + .46875f - .0625f) > 2.35f)) {
+            drop_body(d.level);
+            d.cab = Cab();
+            d.rider.moved = true;
+            d.scanned = false;
+            d.last = d.over = hips;
+            add_floor(d, hips);
+            if (!d.floor.IsInvalid())
+                bi.SetPosition(d.floor, hips - Vec3(0, drop_depth(d) + .75f, 0), EActivation::DontActivate);
+            return;
+        }
+    }
     // Match the interpolation clock used by shown_matrix. Do not feed
     // 144 Hz movement as alternating stops and jumps into the 60 Hz solver.
     float ahead = max(0.0f, g_ahead + stepsLeft * kStep);
@@ -108,7 +141,7 @@ void step_cab(Doll& d, int stepsLeft) {
         c.current += travel;
         bi.MoveKinematic(d.level, c.current, c.turn, kStep);
         if (d.down)
-            d.rise.feet = c.current;
+            d.rise.feet += travel;
         if (d.reaction.active && d.reaction.moving >= 0) {
             ReactionFoot& foot = d.reaction.foot[d.reaction.moving];
             foot.from += travel;

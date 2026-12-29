@@ -11,6 +11,8 @@ bool gunDoorBlocked(Vec3Arg from, Vec3Arg way, Vec3Arg padding) {
                 max(gap.GetX(), gap.GetZ()) > door.half.GetX() + door.half.GetZ() + padding.GetX())
                 return false;
             Mat44 inv = panel.InversedRotationTranslation();
+            if (door.platform && door.platform->count)
+                return platform_ray(door, inv * from, inv.Multiply3x3(way)) <= 1;
             return gunIntersection(inv * from, inv.Multiply3x3(way), door.half + padding) >= 0;
         };
         if (blocked(door.current) || blocked(door.target))

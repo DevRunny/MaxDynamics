@@ -155,6 +155,8 @@ float near_surface(const NearCover& c, Vec3Arg start, Vec3Arg unit) {
             continue;
         Mat44 local = door.target.InversedRotationTranslation();
         float t = RayAABox(local * start, RayInvDirection(local.Multiply3x3(unit)), -door.half, door.half);
+        if (door.platform && door.platform->count && t < best)
+            t = platform_ray(door, local * start, local.Multiply3x3(unit * 3)) * 3;
         best = min(best, max(0.f, t));
     }
     return best;

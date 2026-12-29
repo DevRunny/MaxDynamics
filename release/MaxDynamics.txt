@@ -8,7 +8,8 @@ He can brace against a wall or counter, take a shorter step near a ledge
 and put out an arm to break his fall. Injured limbs recover gradually.
 
 Doors can push bodies on the ground. With Hit reactions enabled,
-opening a door can also push a living enemy.
+opening a door can also push a living enemy. Falling enemies can land
+on moving platforms, lifts and the crane at the docks.
 
 Turn on Shoot dodge > Prone fire to keep shooting after a shoot dodge.
 Hold fire as Max lands and aim in any direction.
@@ -311,6 +312,9 @@ MaxDynamics.ini if you plan to reinstall.
 
 
 IF SOMETHING GOES WRONG
+
+If a character update gets stuck in a busy loop for at least 15 seconds,
+MaxDynamics can close the game. Unsaved progress will be lost.
 
 If MaxDynamics.ini does not appear after starting the game, check that
 the mod's d3d8.dll is next to maxpayne.exe and that the game can write

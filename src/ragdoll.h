@@ -55,6 +55,7 @@ int ragdoll_landing(void* player, const float controller[3]);
 int ragdoll_dodge_pending(void* player);
 void ragdoll_dodge_progress(void* player, int clip);
 int ragdoll_downed(void* character);
+int ragdoll_riding(void* character);
 /* Keep updating current falls and reactions after their triggers are off. */
 int ragdoll_has_falls(void);
 void ragdoll_release_down(void);

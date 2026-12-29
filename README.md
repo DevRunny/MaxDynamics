@@ -63,6 +63,8 @@ enemy still holds it.
 - The mod simulates up to 24 characters at once. Large groups can lower
   the frame rate.
 - Loading a save resets body poses. Respawning enemies can replace bodies.
+- If a character update gets stuck in a busy loop for at least 15 seconds,
+  MaxDynamics can close the game. Unsaved progress will be lost.
 - Bodies can clip through furniture or pass through enemies off screen.
 - Custom enemy models need a complete skeleton and the `AutoAimTarget` flag.
 - When an enemy fires one of two guns, the other may still flash, make

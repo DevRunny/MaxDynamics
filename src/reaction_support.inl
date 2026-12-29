@@ -155,8 +155,7 @@ void reach_support(Doll& d, Quat* goal, int held) {
         BodyInterface& bi = g_world->GetBodyInterface();
         Vec3 at = reaction_at(d, s.hand);
         Vec3 speed = bi.GetLinearVelocity(d.body[s.hand]);
-        if (d.cab.key)
-            speed -= d.cab.velocity;
+        speed -= d.support_velocity();
         Vec3 force = (wrist - at) * 1450.0f - speed * 60.0f;
         if (contact)
             force = s.normal * min(0.0f, force.Dot(s.normal));
@@ -211,8 +210,7 @@ void protect_fall(Doll& d) {
     Vec3 head = reaction_at(d, kHead);
     Vec3 hips = reaction_at(d, kPelvis);
     Vec3 travel = g_world->GetBodyInterface().GetLinearVelocity(d.body[kTorso]);
-    if (d.cab.key)
-        travel -= d.cab.velocity;
+    travel -= d.support_velocity();
     Vec3 direction = horizontal(head - hips + travel * .17f)
         .NormalizedOr(d.reaction.forward);
     Vec3 right = (reaction_at(d, kUpArmR) - reaction_at(d, kUpArmL)).NormalizedOr(d.reaction.right);

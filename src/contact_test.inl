@@ -18,9 +18,10 @@ static void check_contacts(const wchar_t* path) {
         testDoor.half[2] = .025f;
         placement_at(angle, x, kFloor + 1.13f, z, testDoor.world);
     };
-    auto start = [&](bool dead, float x, float z) {
+    auto start = [&](bool dead, float x, float z, float yaw = 0.f) {
         ragdoll_drop_all();
         upright(a, x, z);
+        placement_at(yaw, x, kFloor, z, a.top);
         a.alive_dead = dead;
         if (dead)
             check(ragdoll_spawn(&a, 0), "physical corpse near a doorway");
@@ -58,6 +59,142 @@ static void check_contacts(const wchar_t* path) {
         check(outside ? !active && !ragdoll_downed(&a) : active && shift > .12f,
               "only the enemy inside the sweep is pushed");
     }
+
+    // Part2_Level2b. Max can open the same leaf in either direction.
+    // A closed leaf may hide the target until it is already moving.
+    for (float sign : {-1.f, 1.f}) {
+        auto port = [&](float t) {
+            float angle = sign * 1.57079633f * fminf(1, t / .6f);
+            panel(-angle, .75f * cosf(angle), .75f * sinf(angle));
+            testDoor.world[10] = kFloor + 1.25f;
+            testDoor.half[0] = .75f;
+            testDoor.half[1] = 1.25f;
+            testDoor.half[2] = .03125f;
+        };
+        ragdoll_drop_all();
+        upright(a, 1.1f, sign * .4f);
+        hiddenBehindDoor = a.top;
+        float shift = 0;
+        bool active = false;
+        for (int j = 0; j < frames(.72f); ++j) {
+            port(j * dt);
+            if (!active)
+                ragdoll_observe(&a);
+            if (active)
+                reaction_frame(1, dt);
+            else
+                ragdoll_advance(dt);
+            if (ragdoll_state(&a, &body)) {
+                active = true;
+                hiddenBehindDoor = nullptr;
+                shift = fmaxf(shift, sign * body.pelvis[2] - .4f);
+            }
+        }
+        hiddenBehindDoor = nullptr;
+        check(active && shift > .12f, "a port door pushes an enemy before his first draw");
+        port(0);
+        start(true, 1.05f, sign * .42f, sign > 0 ? 3.14159265f : 0.f);
+        for (int j = 0; j < frames(4.f); ++j)
+            reaction_frame(1, dt);
+        check(ragdoll_state(&a, &body) && !body.awake, "a corpse sleeps in the swing area");
+        float x = body.pelvis[0], z = body.pelvis[2];
+        bool woke = false;
+        for (int j = 1; j <= frames(.6f); ++j) {
+            port(j * dt);
+            reaction_frame(1, dt);
+            if (ragdoll_state(&a, &body))
+                woke |= body.awake != 0;
+        }
+        float travel = hypotf(body.pelvis[0] - x, body.pelvis[2] - z);
+        printf("port door %.0f FPS sign %+.0f live push %.3f m corpse %.3f m\n", g_fps, sign, shift, travel);
+        check(woke && travel > .18f, "a port door wakes and pushes a resting body");
+    }
+
+    // The warehouse door script reverses a blocked step immediately.
+    // Both camera samples are identical. Only the engine knows which
+    // character blocked the leaf. The other actor must stay standing.
+    for (float sign : {-1.f, 1.f}) {
+        ragdoll_drop_all();
+        Actor& other = g_actor[2];
+        upright(a, 1.1f, sign * .38f);
+        upright(other, .46f, sign * .38f);
+        hiddenBehindDoor = a.top;
+        panel(0, .75f, 0);
+        testDoor.half[0] = .75f;
+        testDoor.half[2] = .03125f;
+        testDoor.half[1] = 1.25f;
+        testDoor.world[10] = kFloor + 1.25f;
+        DoorBlock event{};
+        event.actor = &a;
+        memcpy(event.accepted, testDoor.world, sizeof event.accepted);
+        float angle = sign * 2.6f * dt;
+        placement_at(-angle, .75f * cosf(angle), kFloor + 1.25f, .75f * sinf(angle), event.attempted);
+        ragdoll_observe(&other);
+        ragdoll_advance(dt);
+        check(!ragdoll_reacting(&a), "no contact before an actual attempt");
+        testDoor.blocked = &event;
+        ragdoll_advance(dt);
+        testDoor.blocked = nullptr;
+        hiddenBehindDoor = nullptr;
+        check(ragdoll_reaction_state(&a, &reaction) && reaction.wound == -1 && !ragdoll_reacting(&other),
+              "only the reported blocker receives the rejected step");
+        for (int j = 0; j < frames(.48f); ++j)
+            reaction_frame(1, dt);
+        float travel = sign * a.top[11] - .38f;
+        printf("reversed door %.0f FPS sign %+.0f controller travel %.3f m\n", g_fps, sign, travel);
+        check(travel > .10f && travel < 1.20f, "a rejected step moves the actual controller away from the door");
+    }
+
+    // At the warehouse the native capsule can reverse a closing leaf
+    // about 30 degrees from the jamb, before it meets the chest.
+    auto warehouse = [&](float angle) {
+        const float hingeX = 11.84375f, hingeZ = 65.75f;
+        panel(-1.57079633f - angle, hingeX - .75f * sinf(angle), hingeZ + .75f * cosf(angle));
+        testDoor.world[10] = kFloor + 1.25f;
+        testDoor.half[0] = .75f;
+        testDoor.half[1] = 1.25f;
+        testDoor.half[2] = .03125f;
+    };
+    float oldEdge = g_edge_z;
+    g_edge_z = 80.f; // Include the warehouse threshold at Z = 66.5 m.
+    testEnemyRadius = .4f;
+    for (bool reverse : {false, true}) {
+        warehouse(reverse ? .50f : .78f);
+        start(false, 12.f, 66.36f);
+        bool pushed = false;
+        for (int j = 1; j <= frames(.55f); ++j) {
+            float delta = fminf(.28f, 1.43f * dt * j);
+            warehouse(reverse ? .50f + delta : .78f - delta);
+            ragdoll_observe(&a);
+            reaction_frame(1, dt);
+            pushed |= ragdoll_reacting(&a) != 0;
+        }
+        float shift = a.top[9] - 12.f;
+        printf("warehouse partial door %.0f FPS receding %d travel %.3f m\n", g_fps, reverse, shift);
+        check(reverse ? !pushed && shift == 0 : pushed && shift > .03f,
+              "only the approaching door can push at native capsule distance");
+    }
+    // The enemy can already be within one native radius of the closed
+    // leaf after getting up. An aborted first step still has momentum.
+    for (float yaw : {0.f, -1.57079633f}) {
+        warehouse(0);
+        start(false, 12.f, 66.88f, yaw);
+        DoorBlock first{};
+        first.actor = &a;
+        memcpy(first.accepted, testDoor.world, sizeof first.accepted);
+        warehouse(-2.6f * dt);
+        memcpy(first.attempted, testDoor.world, sizeof first.attempted);
+        warehouse(0);
+        testDoor.blocked = &first;
+        reaction_frame(1, dt);
+        testDoor.blocked = nullptr;
+        for (int j = 0; j < frames(.45f); ++j)
+            reaction_frame(1, dt);
+        printf("warehouse aborted door %.0f FPS yaw %.2f travel %.3f m\n", g_fps, yaw, a.top[9] - 12.f);
+        check(a.top[9] > 12.10f && a.top[9] < 13.2f, "a blocked first step pushes the nearby enemy away");
+    }
+    testEnemyRadius = .31f;
+    g_edge_z = oldEdge;
 
     panel(0, 0, -.33f);
     start(false, 0, 0);

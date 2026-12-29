@@ -9,7 +9,7 @@ static void check_cabs(const wchar_t* path, bool full) {
     write_ini(path, "[EnemyReactions]\r\nEnabled=1\r\n[Knockdown]\r\nEnabled=1\r\nGrenadeBlastEnemies=1\r\n");
     config_load(path);
     Actor& a = g_actor[1];
-    int keys[3]{};
+    int keys[CAB_COUNT + 1]{};
     auto start = [&](int driver) {
         ragdoll_drop_all();
         g_cab = {};
@@ -149,7 +149,166 @@ static void check_cabs(const wchar_t* path, bool full) {
         }
     }
 
+    // Part2_Level2b. After singledodgeright the operator is 3.44 m
+    // across the deck from the spawn point, beside the cabinet.
+    for (bool fatal : {false, true}) {
+        start(CAB_RIDE);
+        float* cab = g_cab.sample.world;
+        placement_at(0, 2.5f + 1.84375f, .875f, (fatal ? 28.06f : 37.64f) + .46875f, cab);
+        float home[12];
+        auto operator_pose = [&]() {
+            placement_at(3.14159265f, cab[9] - 3.44375f, .89f, cab[11] - .46875f, home);
+            memcpy(a.top, home, sizeof home);
+        };
+        operator_pose();
+        const float shot[] = {0, 0, -.99f};
+        check(ragdoll_react(&a, fatal ? kTorso : kLoLegR, nullptr, shot, 10, 5, 1),
+            "a hit beside the crane cabinet starts a physical reaction");
+        if (fatal) {
+            a.alive_dead = true;
+            check(ragdoll_spawn(&a, 0), "the dying operator keeps the moving deck");
+        } else {
+            check(ragdoll_knock(&a, shot, 4, 1), "knock down the operator on the moving crane");
+        }
+        bool aboard = true;
+        float low = 2;
+        int live = 0;
+        for (int i = 1; i <= frames(5); ++i) {
+            float t = i * dt;
+            cab[11] = (fatal ? 28.06f : 37.64f) + .46875f - 3.1f * fminf(2, t);
+            cab[9] = 2.5f + 1.84375f + fmaxf(0, t - 2) * 1.5f;
+            operator_pose();
+            ragdoll_advance(dt);
+            draw(1, home);
+            float hips[12];
+            world_of(a, node_index("Pelvis"), hips);
+            RagdollState s{};
+            if (!ragdoll_state(&a, &s))
+                break;
+            ++live;
+            for (const float* p : {s.pelvis, hips + 9}) {
+                low = fminf(low, p[1] - cab[10]);
+                aboard &= fabsf(p[0] - cab[9] + 1.84375f) < 2.55f && fabsf(p[2] - cab[11] + .46875f) < 2.50f;
+            }
+        }
+        printf("crane deck fatal %d frames %d minimum hip clearance %.3f\n", fatal, live, low);
+        check(aboard && low > .03f && low < .8f, "the crane carries the fallen operator above its deck");
+        check(fatal ? live == frames(5) : live >= frames(.35f) && !ragdoll_has(&a),
+            "the survivor recovers and the corpse stays aboard");
+        no_controller_moves();
+    }
+
+    // Both simple platforms and a cabin with an opening move independently
+    // of the render list. Release the body onto the real floor on command.
+    for (bool mesh : {false, true}) {
+        ragdoll_drop_all();
+        g_cab = {};
+        static PlatformMesh car;
+        const float deck[][9] = {
+            {-2,0,-2, -2,0,2, 1,0,2}, {-2,0,-2, 1,0,2, 1,0,-2}
+        };
+        memcpy(car.triangle, deck, sizeof deck);
+        car.count = mesh ? 2 : 0;
+        testDoor = {};
+        testDoor.key = &car;
+        testDoor.platform = &car;
+        testDoor.half[0] = testDoor.half[2] = 2;
+        testDoor.half[1] = .015625f;
+        const float y = kFloor + 7;
+        placement_at(0, 0, y - (mesh ? 0 : testDoor.half[1]), 0, testDoor.world);
+        upright(a);
+        a.top[10] = y;
+        float home[12];
+        memcpy(home, a.top, sizeof home);
+        a.alive_dead = true;
+        check(ragdoll_spawn(&a, 0), "death on a lift");
+        RagdollState s{};
+        float low = 2, high = 0;
+        for (int i = 0; i <= frames(4); ++i) {
+            float t = i * dt;
+            float height = y - fminf(4, 2 * t);
+            testDoor.world[10] = height - (mesh ? 0 : testDoor.half[1]);
+            if (t > 2.5f)
+                testDoor.key = nullptr;
+            ragdoll_advance(dt);
+            draw(1, home);
+            if (!ragdoll_state(&a, &s))
+                break;
+            if (t < 2.45f) {
+                low = fminf(low, s.pelvis[1] - height);
+                if (t > 1)
+                    high = fmaxf(high, s.pelvis[1] - height);
+            }
+        }
+        printf("lift mesh %d min %.3f max %.3f landing %.3f\n", mesh, low, high, s.pelvis[1] - kFloor);
+        check(low > .03f && high > 0 && high < .6f, "a descending lift supports the corpse until disabled");
+        check(ragdoll_has(&a) && !ragdoll_riding(&a) && fabsf(s.pelvis[1] - kFloor) < .45f,
+            "disabling the lift releases the corpse to the level");
+        testDoor = {};
+    }
+    // Two occupants in a moving car. A sleeping body should wake as the
+    // lift rises. A fallen enemy must recover at the new landing height.
+    {
+        ragdoll_drop_all();
+        static PlatformMesh lift;
+        testDoor = {};
+        testDoor.key = &lift;
+        testDoor.platform = &lift;
+        testDoor.half[0] = testDoor.half[2] = 2.25f;
+        testDoor.half[1] = .11f;
+        float home[12], other[12];
+        placement_at(0, 0, kFloor + 1 - .11f, 0, testDoor.world);
+        Actor& b = g_actor[2];
+        upright(a, -.9f, 0);
+        upright(b, .9f, 0);
+        a.top[10] = b.top[10] = kFloor + 1;
+        memcpy(home, a.top, sizeof home);
+        memcpy(other, b.top, sizeof other);
+        b.alive_dead = true;
+        check(ragdoll_spawn(&b, 0), "corpse on the stationary lift");
+        for (int i = 0; i < frames(2); ++i) {
+            ragdoll_advance(dt);
+            draw(2, other);
+        }
+        const float hit[] = {0, 0, 1};
+        check(ragdoll_knock(&a, hit, 2, 1), "an enemy falls beside the corpse");
+        bool carried = true;
+        int live = 0;
+        for (int i = 1; i <= frames(4); ++i) {
+            float t = i * dt, y = kFloor + 1 + fminf(3, t * 1.5f);
+            testDoor.world[10] = y - .11f;
+            home[10] = other[10] = y;
+            ragdoll_advance(dt);
+            draw(1, home);
+            draw(2, other);
+            RagdollState s{};
+            if (ragdoll_state(&a, &s)) {
+                carried &= s.pelvis[1] > y - .04f;
+                ++live;
+            }
+            carried &= ragdoll_state(&b, &s) && s.pelvis[1] > y - .04f && s.pelvis[1] < y + .65f;
+        }
+        check(carried && live >= frames(.35f) && !ragdoll_downed(&a) && ragdoll_riding(&b),
+            "a single rising car carries both occupants throughout recovery");
+        testDoor = {};
+    }
     if (full) {
+        start(CAB_RIDE);
+        float* deck = g_cab.sample.world;
+        placement_at(0, 0, kFloor + 7, 0, deck);
+        memcpy(a.top, deck, sizeof a.top);
+        a.top[9] -= 1.84375f;
+        a.alive_dead = true;
+        check(ragdoll_spawn(&a, 0), "open deck starts without a seat restraint");
+        const float throwOverRail[] = {7, 8, 0};
+        ragdoll_moving(&a, throwOverRail);
+        for (int i = 0; i < frames(4); ++i) {
+            ragdoll_advance(dt);
+            draw(1, deck);
+        }
+        RagdollState thrown{};
+        check(!ragdoll_riding(&a) && ragdoll_state(&a, &thrown) && fabsf(thrown.pelvis[1] - kFloor) < .45f,
+            "a real throw over the railing lands on yard geometry");
         start(2);
         const float under[] = {a.top[9], a.top[10] - 3, a.top[11]};
         check(!ragdoll_blast_knock(&a, under, 2.5f) && !ragdoll_downed(&a),

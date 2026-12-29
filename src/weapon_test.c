@@ -704,6 +704,80 @@ static void interrupt_roll_test(const struct GunOwner* owner, float dt) {
     CHECK(!memcmp(saved, actor + kPlaceOff, sizeof saved));
 }
 
+static struct TestClipModel {
+    void** table;
+    float length;
+} clip_model[2];
+
+static float __fastcall test_duration(struct TestClipModel* model, void* edx, int clip) {
+    CHECK(clip == kGunRoll || hurt_clip(clip));
+    return model->length;
+}
+
+static void attach_clips(unsigned char* anims, float action, float movement) {
+    static void* table[0x78 / 4 + 1];
+    static unsigned char layers[2][0x30];
+    static unsigned char* tracks[] = {layers[0], layers[1]};
+    table[0x78 / 4] = test_duration;
+    for (int i = 0; i < 2; ++i) {
+        clip_model[i].table = table;
+        clip_model[i].length = i ? movement : action;
+        *(void**)(layers[i] + 0x22) = &clip_model[i];
+    }
+    *(void**)(anims + 0x25) = tracks;
+    g_gun_clip_clock = 1;
+}
+
+static void character_guard_test(void) {
+    unsigned char anims[0x30] = {0};
+    const float shortHit = 61.f * (1.f / 120.f);
+    float lengths[] = {.2f, .25f, .35f, shortHit, .65f, .8f, 1.f, 1.25f};
+    for (int i = 0; i < 8; ++i) {
+        attach_clips(anims, lengths[i], lengths[7-i]);
+        for (int k = 0; k < 2; ++k) {
+            int clip = 47 + 70 * (i / 2) + (i & 1);
+            float start = gun_clip_start(anims, k, clip, 0);
+            CHECK(fabsf(clip_model[k].length - start - kHurtTail) < .00001f);
+            start = gun_clip_start(anims, k, kGunRoll, .69f);
+            CHECK(start > 0 && start <= .69f && start < clip_model[k].length);
+        }
+    }
+    attach_clips(anims, NAN, .01f);
+    CHECK(!gun_clip_start(anims, 0, 47, 0) && !gun_clip_start(anims, 1, kGunRoll, .69f));
+    CHECK(!gun_clip_start(NULL, 0, 47, 0));
+    g_gun_clip_clock = 0;
+    // Reproduce the observed 0xbed99998 when starting the short clip at 0.933 s.
+    float overrun = shortHit - (1.f - kHurtTail);
+    CHECK(overrun == -.42499995f);
+    float steps[] = {overrun, 0, NAN, INFINITY, 1.e-20f, .001f};
+    for (int i = 0; i < 6; ++i) {
+        float left = .00581f, step = steps[i];
+        guard_character_step(&left, &step);
+        CHECK(left == .00581f && step > 0 && step <= left && left - step < left);
+        CHECK(i == 5 ? step == steps[i] : step == left);
+    }
+    float stuck = 8388608.f, bad = overrun;
+    guard_character_step(&stuck, &bad);
+    CHECK(!stuck);
+    float paused = 0, next = 0;
+    guard_character_step(&paused, &next);
+    CHECK(!paused && !next);
+
+    struct TickWatch busy = {0}, idle = {0}, slow = {0}, changing = {0}, gap = {0}, suspended = {0};
+    for (int i = 0; i <= 20; ++i) {
+        DWORD now = 0xffffe000u + 1000 * i; // include GetTickCount wraparound
+        ULONGLONG cpu = i * 9000000ULL;
+        CHECK(tick_stalled(&busy, 1, now, cpu) == (i >= 15));
+        CHECK(!tick_stalled(&idle, 2, now, cpu));
+        CHECK(!tick_stalled(&slow, 3, now, cpu / 4));
+        CHECK(!tick_stalled(&changing, 5 + 2 * (i / 14), now, cpu));
+        CHECK(!tick_stalled(&gap, 7, now + (i < 12 ? 0 : 5000), cpu));
+        CHECK(!tick_stalled(&suspended, 9, now, i < 12 ? cpu : 11 * 9000000ULL));
+    }
+    if (!failed)
+        puts("animation step, clip duration and busy tick watchdog test ok");
+}
+
 static void roll_exit_test(struct GunOwner* o, float dt, int wounded, int draw) {
     float* model = (float*)(actor + kPlaceOff);
     float z = model[11];
@@ -720,18 +794,22 @@ static void roll_exit_test(struct GunOwner* o, float dt, int wounded, int draw) 
         *(int*)(upper + kChoiceNumber) = *(int*)(upper + kChoiceMessageNumber) = wounded ? 118 : 48;
     }
     CHECK(o->rollTail > 0 && o->playing[0] == kGunRoll && guns_actor(actor) == o);
+    // Both layers can select 47 after the pickup but have different lengths.
+    float actionLength = wounded ? 1.f : 61.f * (1.f / 120.f);
+    float movementLength = draw ? .75f : .35f;
+    attach_clips(image + 100, actionLength, movementLength);
     gun_idle(image + 100, &lo, &hi, copies);
     if (draw)
         CHECK(lo == lower && lower[kChoiceStarts] && lower[kChoiceSpeaks]);
     else {
         CHECK(lo != lower && copies[kChoiceStarts] && !copies[kChoiceSpeaks]);
         CHECK(*(int*)(copies + kChoiceNumber) == (wounded ? 117 : 47));
-        CHECK(fabsf(*(float*)(copies + kChoiceTime) - (1.f - 2.f / 30.f)) < .001f);
+        CHECK(fabsf(*(float*)(copies + kChoiceTime) - (actionLength - kHurtTail)) < .001f);
     }
     unsigned char* legs = copies + kChoiceBytes;
     CHECK(hi != upper && legs[kChoiceStarts] && legs[kChoiceSpeaks]);
     CHECK(*(int*)(legs + kChoiceMessageNumber) == 12 && *(int*)(legs + kChoiceNumber) == (wounded ? 117 : 47) + draw);
-    CHECK(fabsf(*(float*)(legs + kChoiceTime) - ((draw ? .75f : 1.f) - 2.f / 30.f)) < .001f);
+    CHECK(fabsf(*(float*)(legs + kChoiceTime) - (movementLength - kHurtTail)) < .001f);
     CHECK(!o->playing[0] && !o->playing[1] && !o->unarmedAnims);
     model[11] += 1.6f;
     guns_finish_actor(o, actor);
@@ -769,6 +847,7 @@ static float recovery_test(float from[3], float way[3], int foreign, int fps, in
     model[10] = kStands;
     model[0] = model[8] = -1;
     *(void**)(actor + kAnimsOff) = image + 100;
+    attach_clips(image + 100, 1.f, 1.f);
     *(void**)(image + kRoomOff) = room;
     *(float*)(image + kHealthOff) = 1;
     rooms_identity((float*)(image + kPlaceOff));
@@ -937,6 +1016,8 @@ static float recovery_test(float from[3], float way[3], int foreign, int fps, in
         CHECK(o->rootTail <= 0 && !guns_actor(actor));
     }
     guns_clear();
+    *(void**)(image + 100 + 0x25) = NULL;
+    g_gun_clip_clock = 0;
     return i * dt;
 }
 
@@ -1168,7 +1249,7 @@ static void __fastcall cab_native_tick(void* who, void* edx, void* time) {
 
 static void scripted_driver_test(void) {
     static const char* const names[] = {
-        "::10_Containers1::truck01::enemy01", "::11_Containers2::truck01::enemy01"
+        "::10_Containers1::truck01::enemy01", "::11_Containers2::truck01::enemy01", "::cr::ride::enemy02"
     };
     unsigned char table[7 * 13] = {0}, *entry = table + 6 * 13, bone[8] = {0};
     int was_knock = g_knock_enabled, native = script_deaths, physical = physical_deaths;
@@ -1182,7 +1263,7 @@ static void scripted_driver_test(void) {
     *(unsigned*)(image + 0x4B84D1) = 7;
     *(void**)entry = actor;
     entry[12] = 1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < CAB_COUNT; ++i) {
         *(const char**)(entry + 4) = names[i];
         actor[kDeadOff] = 0;
         *(float*)(actor + kHealthOff) = 61;
@@ -2305,6 +2386,7 @@ static void reaction_fire_test(void) {
 
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
+    character_guard_test();
     CHECK(!config_weapon_physics());
     room_reload_test();
     boss_skin_test();

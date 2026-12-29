@@ -6,7 +6,7 @@ static void __fastcall cab_fire(void* sys, void* edx, void* msg, unsigned owner,
 
 static void cab_weapon_test(void) {
     static const char* const names[] = {
-        "::10_Containers1::truck01::enemy01", "::11_Containers2::truck01::enemy01"
+        "::10_Containers1::truck01::enemy01", "::11_Containers2::truck01::enemy01", "::cr::ride::enemy02"
     };
     unsigned char table[124 * kCharacterStride] = {0}, *entry = table + 123 * kCharacterStride;
     float from[3] = {0, 1.2f, -1}, way[3] = {0, 0, 1}, pose[12];
@@ -14,7 +14,7 @@ static void cab_weapon_test(void) {
     *(unsigned*)(image + kCharacterCapacity) = 124;
     *(void**)entry = actor;
     entry[kCharacterOccupied] = 1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < CAB_COUNT; ++i) {
         *(const char**)(entry + kCharacterName) = names[i];
         enemy_scene(i ? 7 : 4);
         CHECK(scripted_driver(actor) && !guns_actor(actor));

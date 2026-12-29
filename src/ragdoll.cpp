@@ -301,6 +301,7 @@ Walk g_player_walk;
    slot, and the corpses he appeared inside do not feel him. */
 void support_contact(const Body& a, const Body& b, const ContactManifold& m);
 void brace_contact(const Body& a, const Body& b, const ContactManifold& m);
+bool reverse_door_contact(const Body& a, const Body& b, Vec3Arg axis);
 int g_balancing = 0;
 
 class OwnGround final : public ContactListener {
@@ -349,7 +350,10 @@ public:
         OnContactAdded(a, b, m, s);
     }
 
-    ValidateResult OnContactValidate(const Body& a, const Body& b, RVec3Arg, const CollideShapeResult&) override {
+    ValidateResult OnContactValidate(const Body& a, const Body& b, RVec3Arg, const CollideShapeResult& hit) override {
+        if (g_balancing && (a.GetObjectLayer() == kDoor || b.GetObjectLayer() == kDoor) &&
+            reverse_door_contact(a, b, hit.mPenetrationAxis))
+            return ValidateResult::RejectContact;
         if ((a.GetUserData() | b.GetUserData()) & kWeaponTag) {
             // Items use their own level mesh. No artificial hits on the previous owner.
             if (a.GetUserData() != b.GetUserData())
@@ -477,7 +481,13 @@ struct Cab {
     Ref<TwoBodyConstraint> restraint;
     Vec3 current = Vec3::sZero(), target = Vec3::sZero(), velocity = Vec3::sZero();
     Quat turn = Quat::sIdentity();
-    bool starting = true;
+    bool starting = true, openDeck = false;
+};
+
+struct Rider {
+    BodyID floor;
+    Vec3 velocity = Vec3::sZero();
+    bool moved = false;
 };
 
 struct Doll {
@@ -488,7 +498,9 @@ struct Doll {
     Ref<Ragdoll> ragdoll;
     char name[RAG_MAX_NODES][24];
     BodyID floor;                  /* slab; a safety net once there is a level */
-    Cab cab;                       /* a moving shell replaces the slab for the two drivers */
+    Cab cab;                       /* a moving shell replaces the slab for port operators */
+    Rider rider;                   /* valid only while an actual moving surface is underfoot */
+    Vec3 support_velocity() const { return cab.key ? cab.velocity : rider.velocity; }
     BodyID level;                  /* nearby triangles or the driver's kinematic cab */
     RefConst<MeshShape> level_shape;
     bool scanned = false;          /* level geometry looked up */
@@ -781,6 +793,7 @@ void destroy(Doll& d) {
     if (d.cab.restraint)
         g_world->RemoveConstraint(d.cab.restraint);
     d.cab = Cab();
+    d.rider = Rider();
     if (d.ragdoll != nullptr) {
         d.ragdoll->RemoveFromPhysicsSystem();
         d.ragdoll = nullptr;
@@ -1955,7 +1968,9 @@ bool meets(const Doll& d, Vec3Arg from, Vec3Arg way, float& fraction, Vec3& norm
    holds nothing, and what is under it is out of reach. But the underside of some
    thing right over a floor does not take the floor away, nor does a lintel high
    above the floor he comes from. */
-float floor_below(const Doll& d, Vec3Arg at, float depth) {
+float static_floor_below(const Doll& d, Vec3Arg at, float depth) {
+    if (d.level.IsInvalid())
+        return -1.0f;
     const TransformedShape level = level_for_cast(d.level);
     Vec3 down(0.0f, -depth, 0.0f);
     float fraction;
@@ -1978,6 +1993,16 @@ float floor_below(const Doll& d, Vec3Arg at, float depth) {
             return below;
     }
     return -1.0f;
+}
+
+float platform_below(Vec3Arg at, float depth, int* slot);
+
+float floor_below(const Doll& d, Vec3Arg at, float depth) {
+    float below = static_floor_below(d, at, depth);
+    if (d.cab.key || below == 0)
+        return below;
+    float moving = platform_below(at, below > 0 ? below : depth, nullptr);
+    return moving < 0 ? below : moving;
 }
 
 float drop_depth(const Doll& d) {
@@ -2531,7 +2556,7 @@ void add_level(Doll& d, Vec3Arg at) {
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
     bool first = !d.scanned;
     float under = first ? d.floor_y : at.GetY() - 0.3f;
-    float depth = first && !d.down ? 0.6f : drop_depth(d);
+    float depth = first && !d.down && !d.rider.moved ? 0.6f : drop_depth(d);
     float center[3] = { at.GetX(), under, at.GetZ() };
     if (first)
         d.ground = d.floor_y;
@@ -2712,7 +2737,7 @@ bool sheltered(const Doll& d, const Wave& w, Vec3Arg pelvis) {
 /* A body on the ground cannot be swept sideways, the blast under it tosses it
    up, a little away from the centre. */
 bool lying(const Doll& d, Vec3Arg pelvis) {
-    if (d.level.IsInvalid())
+    if (d.level.IsInvalid() && d.rider.floor.IsInvalid())
         return pelvis.GetY() - d.floor_y < kLying;
     return floor_below(d, pelvis, kLying) >= 0.0f;
 }
@@ -3210,7 +3235,7 @@ bool build(Doll& d, const float placement[12]) {
     d.last = d.over = origin[kPelvis];
     d.lost = 0;
     if (d.cab.key) {
-        if (!restrain_driver(d))
+        if (!d.cab.openDeck && !restrain_driver(d))
             return false;
     } else if (d.floor.IsInvalid())
         add_floor(d, origin[kPelvis]);
@@ -3617,6 +3642,11 @@ extern "C" int ragdoll_downed(void* character) {
     return slot >= 0 && g_doll[slot].down && !g_doll[slot].reaction.active && valid_owner(g_doll[slot]);
 }
 
+extern "C" int ragdoll_riding(void* character) {
+    int slot = find(character);
+    return slot >= 0 && (g_doll[slot].cab.key || !g_doll[slot].rider.floor.IsInvalid());
+}
+
 extern "C" int ragdoll_has_falls(void) {
     for (const Doll& d : g_doll)
         if (d.live && (d.down || d.reaction.active))
@@ -3769,7 +3799,8 @@ static void interrupt_rise(Doll& d) {
         d.rise.shownAt, moved, d.flying[kPelvis].Length());
 }
 
-static int spawn_doll(void* character, float follow, bool down, bool reacting = false) {
+static int spawn_doll(void* character, float follow, bool down, bool reacting = false,
+                      const float* contactPose = nullptr) {
     int slot = find(character);
     if (slot >= 0 && !game_skeleton_matches(character, &g_doll[slot].skel)) {
         destroy(g_doll[slot]);
@@ -3858,7 +3889,9 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.floor_y = 0.0f;
 
     float placement[12];
-    bool known = game_placement(d.skel.top, placement) != 0;
+    bool known = contactPose || game_placement(d.skel.top, placement);
+    if (contactPose)
+        memcpy(placement, contactPose, sizeof placement);
     if (known && down)
         d.rise.feet = load(placement).GetTranslation();
     /* The model origin is between the feet, so it is the floor under the corpse. */
@@ -4489,6 +4522,8 @@ extern "C" void ragdoll_advance(float seconds) {
                 remember(d);
                 if (d.cab.key)
                     step_cab(d, min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - kStepTolerance) / kStep)))));
+                else if (g_platformCount || !d.rider.floor.IsInvalid())
+                    ride_platform(d);
                 if (d.support.protecting)
                     protect_fall(d);
             }
@@ -4555,7 +4590,8 @@ extern "C" void ragdoll_advance(float seconds) {
                 // for both the hips and the trunk to slow near the floor.
                 Rise& r = d.rise;
                 BodyInterface& bi = g_world->GetBodyInterface();
-                Vec3 hips = bi.GetLinearVelocity(d.body[kPelvis]), chest = bi.GetLinearVelocity(d.body[kTorso]);
+                Vec3 hips = bi.GetLinearVelocity(d.body[kPelvis]) - d.rider.velocity;
+                Vec3 chest = bi.GetLinearVelocity(d.body[kTorso]) - d.rider.velocity;
                 Vec3 at = body_matrix(d.body[kPelvis]).GetTranslation();
                 float down = -0.5f * (hips.GetY() + chest.GetY());
                 bool falling = down > 2.0f && !lying(d, at);
@@ -4614,7 +4650,7 @@ extern "C" void ragdoll_advance(float seconds) {
     for (Doll& d : g_doll) {
         // The script owns the driver's controller and the cab owns its floor.
         // Never seek a lower landing or park the corpse at yard level.
-        if (d.cab.key)
+        if (d.cab.key || (!d.rider.floor.IsInvalid() && d.character != game_player()))
             continue;
         if (d.live && d.down && d.built && d.reaction.active) {
             follow_reaction(d, seconds);
