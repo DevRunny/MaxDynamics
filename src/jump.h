@@ -35,25 +35,29 @@ typedef struct JumpRise {
     float remaining;
 } JumpRise;
 
-/* Give the collision sweep a full 60 Hz takeoff step. On the floor the
-   game can project gravity out for the launch slice, leaving its velocity
-   unchanged. Scale that free travel by the same fraction of a 60 Hz frame.
-   The rest is an advance against subsequent upward motion. */
+/* Give the collision sweep a full 60 Hz takeoff step. Keep the height
+   gained by the equivalent launch slice, then pay back the rest. */
 static __inline float jump_takeoff(JumpRise* rise, float frame, float real, float dt,
                                    float speed, float gravity, float dy) {
     const float reference = 1.0f / 60.0f;
-    float step, extra, freeTravel;
+    float step, extra, slice, freeTravel;
     rise->advance = rise->remaining = 0.0f;
     if (!(real > 0.0f && real < reference && frame > 0.0f && frame <= real * 1.001f &&
           dt > 0.0f && dt <= frame * 1.001f && speed > 0.0f && speed <= 11.0f &&
-          gravity >= -60.0f && gravity <= 0.0f && dy > 0.0f))
+          gravity >= -60.0f && gravity <= 0.5f && dy > 0.0f))
         return dy;
     step = reference * (frame / real);
     extra = step * (speed + 0.5f * gravity * step) - dy;
     /* A 7.5 m/s jump at double height covers up to 0.177 m at 60 Hz. */
     if (!(extra > 0.0f && extra <= 0.18f))
         return dy;
-    freeTravel = gravity == 0.0f ? dy * (reference / real - 1.0f) : 0.0f;
+    /* A slope cancels part of the game's 20 m/s² gravity during takeoff.
+       Subtract the change in the subsequent free-flight height (v²/40)
+       from the extra launch travel. Slight upward contact accelerations
+       count as flat ground and never add a second impulse. */
+    slice = dt * (reference / real);
+    freeTravel = (slice - dt) * (speed + 0.5f * gravity * (slice + dt))
+               * fminf(1.0f, fmaxf(0.0f, 1.0f + gravity / 20.0f));
     if (extra > freeTravel) {
         rise->advance = extra - freeTravel;
         rise->remaining = 0.06f;

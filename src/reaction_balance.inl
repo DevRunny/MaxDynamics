@@ -10,6 +10,9 @@ struct ObservedPose {
     int count = 0;
 } g_seen[kMaxMen];
 
+// sample_motion needs more than 0.1 ms to measure a velocity.
+constexpr float kMinPoseInterval = 0.0001f;
+
 // A successful catch returns control to the game long before a wounded
 // limb has recovered. Bosses use the same short history to get a turn
 // to fight back, even under sustained fire.
@@ -84,8 +87,10 @@ void observe_draw(void* top, const float placement[12]) {
     for (auto& h : g_seen) {
         if (!h.actor || h.skel.top != top)
             continue;
-        if (h.count && h.age < 0.004f)
-            return; // shadows and accessory passes can revisit this pose
+        // Take the first useful pair even in bullet time. Once velocity
+        // is available, keep the 4 ms sampling window to limit noise and work.
+        if (h.count && (h.age <= kMinPoseInterval || (h.count == 2 && h.age < 0.004f)))
+            return; // repeated draws of the same frame have zero age
         if (!game_skeleton_matches(h.actor, &h.skel) || find(h.actor) >= 0) {
             h.actor = nullptr;
             return;
@@ -115,7 +120,7 @@ void inherit_motion(Doll& d, Mat44Arg top) {
         if (h.actor != d.character)
             continue;
         h.actor = nullptr;
-        if (h.count < 2 || h.age > 0.12f || !(h.interval >= 0.004f && h.interval < 0.12f) ||
+        if (h.count < 2 || h.age > 0.12f || !(h.interval > kMinPoseInterval && h.interval < 0.12f) ||
             h.skel.top != d.skel.top || h.skel.node[0] != d.skel.node[0])
             return;
         Mat44 sampled[RAG_MAX_NODES], current[RAG_MAX_NODES];

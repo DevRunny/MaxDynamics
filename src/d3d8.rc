@@ -12,12 +12,19 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
+#ifdef WIDESCREEN_FIX
+            VALUE "FileDescription", "Widescreen Fix for Max Payne"
+            VALUE "InternalName", "WidescreenFix"
+            VALUE "OriginalFilename", "WidescreenFix.dll"
+            VALUE "ProductName", "MaxDynamics Widescreen Fix"
+#else
             VALUE "FileDescription", "MaxDynamics - Advanced Physics & Combat Overhaul for Max Payne"
-            VALUE "FileVersion", MAXDYNAMICS_VERSION
             VALUE "InternalName", "d3d8"
-            VALUE "LegalCopyright", "MaxDynamics contributors, MIT License"
             VALUE "OriginalFilename", "d3d8.dll"
             VALUE "ProductName", "MaxDynamics"
+#endif
+            VALUE "FileVersion", MAXDYNAMICS_VERSION
+            VALUE "LegalCopyright", "Copyright (c) 2026 DevRunny, MIT License"
             VALUE "ProductVersion", MAXDYNAMICS_VERSION
         END
     END

@@ -26,8 +26,8 @@ produce blood effects. Fatal shots keep their original force.
 BUILT-IN FIXES
 
 JPEG fix (automatic) prevents "Failed to decode JPG image" on modern CPUs.
-High FPS jump fix stabilizes jumps and shoot dodges above 60 FPS without
-limiting the frame rate. It is on by default.
+High FPS fix stabilizes Max's jumps, shoot dodges and Vinnie's rooftop
+jump above 60 FPS. It is on by default and does not limit the frame rate.
 
 
 INSTALLATION
@@ -45,6 +45,10 @@ steps 3 and 4.
 4. Copy d3d8.dll from this archive into the game folder.
 
 Start the game. No other fix or mod is needed.
+
+Widescreen Fix is optional. If you want it, copy WidescreenFix.dll from
+WidescreenFix-{version}.zip next to d3d8.dll. Skip this step if you
+already use another widescreen fix.
 
 To update MaxDynamics, replace only the mod's d3d8.dll. Keep
 MaxDynamics.ini and any graphics wrapper backups in place.

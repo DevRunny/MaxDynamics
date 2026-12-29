@@ -91,6 +91,7 @@ constexpr float kWalkSample = 0.05f;         /* seconds between looks at where h
 /* Every physics step is this long, whatever the frame rate: the joints and
    the contacts behave differently with another one. */
 constexpr float kStep = 1.0f / 60.0f;
+constexpr float kStepTolerance = 0.0001f;
 constexpr float kTopSpeed = 22.5f;          /* Max Payne 2's clamp */
 constexpr float kTipSpeed = 14.0f;          /* light ends of limbs, to keep joints shut */
 constexpr float kLying = 0.55f;             /* a pelvis this near the ground lies on it */
@@ -4480,14 +4481,14 @@ extern "C" void ragdoll_advance(float seconds) {
        between its last two steps: smooth at any frame rate and in slow motion. */
     g_ahead -= min(seconds, 0.25f);
     weapon_start_frame();
-    for (int n = 0; n < kMaxSteps && g_ahead < -0.0001f; n++) {
+    for (int n = 0; n < kMaxSteps && g_ahead < -kStepTolerance; n++) {
         if (g_doorCount)
-            step_doors(min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - .0001f) / kStep)))));
+            step_doors(min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - kStepTolerance) / kStep)))));
         for (Doll& d : g_doll)
             if (d.live && d.built) {
                 remember(d);
                 if (d.cab.key)
-                    step_cab(d, min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - .0001f) / kStep)))));
+                    step_cab(d, min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - kStepTolerance) / kStep)))));
                 if (d.support.protecting)
                     protect_fall(d);
             }
@@ -4606,8 +4607,10 @@ extern "C" void ragdoll_advance(float seconds) {
             d.next_log += d.next_log < 1.0f ? 0.5f : 2.5f;
         }
     }
-    /* Too slow a machine falls behind: that time is given up. */
-    g_ahead = max(g_ahead, 0.0f);
+    // Keep fractions below the step tolerance. Dropping one every few
+    // frames loses whole physics steps in bullet time and at high FPS.
+    if (g_ahead < -kStepTolerance)
+        g_ahead = 0.0f; // exhausted the catch-up budget after a long frame
     for (Doll& d : g_doll) {
         // The script owns the driver's controller and the cab owns its floor.
         // Never seek a lower landing or park the corpse at yard level.
@@ -4793,5 +4796,6 @@ extern "C" int ragdoll_world_state(struct RagdollWorldState* out) {
     out->bodies = g_world->GetNumBodies();
     out->active = g_world->GetNumActiveBodies(EBodyType::RigidBody);
     out->gravity_y = g_world->GetGravity().GetY();
+    out->ahead = g_ahead;
     return 1;
 }

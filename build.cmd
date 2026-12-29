@@ -43,6 +43,21 @@ rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
 link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
+rem The optional DLL has its own proxy and MinHook. Keep it out of the
+rem physics DLL's object directory and do not link it against Jolt.
+set "WIDE=build\mod\wide"
+set "HOOKS=build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj"
+mkdir "%WIDE%" || exit /b 1
+cl %CLFLAGS% %INCLUDES% /DWIDESCREEN_FIX /c src\d3d8_proxy.c src\widescreen.c /Fo:%WIDE%\
+if errorlevel 1 exit /b 1
+rc /nologo /D WIDESCREEN_FIX /I src /fo %WIDE%\wide.res src\d3d8.rc
+if errorlevel 1 exit /b 1
+link /nologo /DLL /DEF:src\d3d8.def /EXPORT:MaxDynamicsWidescreenV1=_MaxDynamicsWidescreenV1@12 /MACHINE:X86 /OUT:WidescreenFix.dll %WIDE%\*.obj %WIDE%\wide.res %HOOKS% user32.lib version.lib
+if errorlevel 1 exit /b 1
+cl %CLFLAGS% %INCLUDES% src\widescreen_test.c %HOOKS% /Fo:build\widescreen_test.obj /Fe:build\widescreen_test.exe /link user32.lib
+if errorlevel 1 exit /b 1
+build\widescreen_test.exe
+if errorlevel 1 exit /b 1
 for %%T in (menu_config menu_script menu_controls) do (
     cl %CLFLAGS% %INCLUDES% src\%%T_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
     if errorlevel 1 exit /b 1
@@ -84,9 +99,12 @@ cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:buil
 if errorlevel 1 exit /b 1
 if exist d3d8.lib del d3d8.lib
 if exist d3d8.exp del d3d8.exp
+if exist WidescreenFix.lib del WidescreenFix.lib
+if exist WidescreenFix.exp del WidescreenFix.exp
 set "TESTDIR=build\mod\maxdynamics-proxy-test"
 mkdir "%TESTDIR%" || exit /b 1
 copy /y d3d8.dll "%TESTDIR%\d3d8.dll" >nul || exit /b 1
+copy /y WidescreenFix.dll "%TESTDIR%\optional.dll" >nul || exit /b 1
 copy /y build\proxy_test.exe "%TESTDIR%\proxy_test.exe" >nul || exit /b 1
 pushd "%TESTDIR%" || exit /b 1
 call :test_proxy
@@ -115,4 +133,26 @@ if exist MaxRagdolls.log exit /b 1
 fc /b original.ini MaxRagdolls.ini >nul || exit /b 1
 fc /b original.ini MaxDynamics.ini >nul || exit /b 1
 echo MaxDynamics settings, rename notice and legacy INI isolation test ok
+rem A different product with the companion name must stay unloaded.
+copy /y d3d8.dll WidescreenFix.dll >nul || exit /b 1
+.\maxpayne.exe --settings || exit /b 1
+copy /y optional.dll WidescreenFix.dll >nul || exit /b 1
+proxy_test.exe --settings || exit /b 1
+.\maxpayne.exe --pair || exit /b 1
+findstr /c:"WidescreenFix.dll loaded" MaxDynamics.log >nul || exit /b 1
+rem Simulate an existing ASI with a renamed local test DLL.
+copy /y d3d8.dll MaxPayne.WidescreenFix.asi >nul || exit /b 1
+.\maxpayne.exe --external || exit /b 1
+fc /b original.ini MaxDynamics.ini >nul || exit /b 1
+mkdir solo || exit /b 1
+copy /y optional.dll solo\d3d8.dll >nul || exit /b 1
+copy /y proxy_test.exe solo\maxpayne.exe >nul || exit /b 1
+pushd solo || exit /b 1
+.\maxpayne.exe --solo
+set "SOLO_RC=%ERRORLEVEL%"
+popd
+if not "%SOLO_RC%"=="0" exit /b 1
+if exist solo\MaxDynamics.ini exit /b 1
+if exist solo\MaxDynamics.log exit /b 1
+echo standalone, companion and external widescreen isolation test ok
 exit /b 0

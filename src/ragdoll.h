@@ -133,6 +133,7 @@ struct RagdollWorldState {
     int workers;
     unsigned bodies, active;
     float gravity_y;
+    float ahead; /* time between the displayed pose and the last physics step */
 };
 int ragdoll_world_state(struct RagdollWorldState* out);
 

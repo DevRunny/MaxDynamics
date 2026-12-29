@@ -634,6 +634,23 @@ static void check_reactions(const wchar_t* path) {
     ragdoll_advance(dt);
     check(!ragdoll_reacting(&a) && ragdoll_reacting(&other), "a stale owner releases only its own slot");
 
+    // A hit on the second visible frame must carry the runner's speed
+    // even in bullet time. A second draw in either frame adds no motion.
+    for (float interval : {1.f / 360, .2f / 60, .2f / 360}) {
+        reset();
+        ragdoll_observe(&a);
+        memcpy(place, a.top, sizeof place);
+        draw(1, place);
+        draw(1, place);
+        ragdoll_advance(interval);
+        place[9] += 1.3f * interval;
+        draw(1, place);
+        draw(1, place);
+        hit(0);
+        check(ragdoll_state(&a, &body) && body.max_speed > .5f && body.max_speed < .62f,
+            "two distinct short frames supply a velocity despite repeated draws");
+    }
+
     g_wall_z = -0.36f;
     reset();
     g_level_on = false; // no render scene yet in the bullet hook

@@ -4,6 +4,9 @@
 /d3d8.dll
 /d3d8.exp
 /d3d8.lib
+/WidescreenFix.dll
+/WidescreenFix.lib
+/WidescreenFix.exp
 *.obj
 
 # Written by the game.

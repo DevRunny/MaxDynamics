@@ -2301,6 +2301,7 @@ static void reaction_fire_test(void) {
 
 #include "door_game_test.inl"
 #include "menu_live_test.inl"
+#include "jump_game_test.inl"
 
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
@@ -2314,6 +2315,7 @@ int main(void) {
     interrupted_dodge_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
         return 1;
+    jump_game_test(ini);
     CHECK(WritePrivateProfileStringW(L"WeaponPhysics", L"Enabled", L"1", ini));
     config_load(ini);
     if (!config_weapon_physics()) {

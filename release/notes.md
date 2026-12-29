@@ -1,19 +1,25 @@
-**MaxDynamics 1.9.3 for Max Payne 1.05 (Steam, Windows)**
+**MaxDynamics 1.10.0 for Max Payne 1.05 (Steam, Windows)**
 
-### Moving cabs at the docks
+### MaxDynamics
 
-Fixed a bug that made wounded drivers fall through the cab floor and snap back up. Both drivers now react to hits and explosions inside the moving cabs. If they lose their weapons, they stay aboard. The game still controls the trucks and triggers the scripted events when a driver dies.
+Fixed an issue where Max could bounce off a wall or a crate before
+reaching it during a shoot dodge. The high FPS fix also covers Vinnie's
+rooftop jump.
 
-[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.9.3/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.9.3/docs/settings.ru.md)
+Close the game. If you use dgVoodoo or DXVK, rename its `d3d8.dll` to
+`d3d8.MaxDynamics-backup.dll` first. Keep any earlier backup safe.
+Copy `d3d8.dll` from **MaxDynamics-1.10.0.zip** into the folder with
+`maxpayne.exe`. Keep your existing `MaxDynamics.ini`.
 
-### Update
+### Optional Widescreen Fix
 
-Close the game and replace only `d3d8.dll`. Keep your existing `MaxDynamics.ini`.
+**WidescreenFix-1.10.0.zip** widens the view, adjusts the HUD and fills
+a 16:9 screen with the menu and chapter loading screens. Comics keep their
+original proportions and controls. Skip this download if you already use
+another widescreen fix.
 
-### First install
+- **With MaxDynamics** put `WidescreenFix.dll` next to the mod's `d3d8.dll`.
+- **On its own** back up any existing `d3d8.dll` and rename `WidescreenFix.dll`
+  to `d3d8.dll` in the game folder.
 
-1. Close the game. Install any other fixes first.
-2. Open the folder that contains `maxpayne.exe`. If dgVoodoo or DXVK provides `d3d8.dll`, rename it to `d3d8.MaxDynamics-backup.dll`. Move any existing backup of that name somewhere safe first.
-3. Copy `d3d8.dll` from **MaxDynamics-1.9.3.zip** into the game folder. MaxDynamics creates `MaxDynamics.ini` on first launch.
-
-To report a problem, turn on **General > Logging**, reproduce the issue and attach `MaxDynamics.log` to your [report](https://github.com/DevRunny/MaxDynamics/issues).
+[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.10.0/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.10.0/docs/settings.ru.md)

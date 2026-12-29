@@ -16,7 +16,11 @@ static void dive_knock_settings(const wchar_t* path) {
             check(config_menu_set(id, knock), "set knockdown options");
         knock_apply_settings();
 
-        upright(player);
+        // The hand must reach the wall while the controller stops short.
+        dive_stance(player, false);
+        player.alive_dead = false;
+        player.target = true;
+        placement_at(0, 0, kFloor, 0, player.top);
         upright(enemy, 0, 1.4f);
         g_wall_z = wall ? 2.f : 0;
         float at[] = {0, kFloor + .975f, 0}, shift[3];

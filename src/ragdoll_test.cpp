@@ -1645,11 +1645,11 @@ void jump_heights(const wchar_t* path) {
 void jump_timing() {
     JumpRise rise = {};
     for (float fps : {25.f, 30.f, 60.f, 90.f, 120.f, 144.f, 165.f, 240.f, 360.f}) {
-        for (float scale : {1.f, 0.4f}) {
-            for (float velocity : {3.f, 4.5f, 7.5f, jump_velocity(0, 4.5f, 2.f), jump_velocity(0, 7.5f, 2.f)}) {
-                for (float gravity : {0.f, -20.f}) {
-                    // Launch halfway through a frame, then alternate short and long steps.
-                    const float frame = scale / fps, dt = frame * 0.5f;
+        for (float scale : {1.f, 0.446f, 0.2f}) {
+            for (float velocity : {3.f, 4.5f, 6.f, 7.5f, jump_velocity(0, 4.5f, 2.f), jump_velocity(0, 7.5f, 2.f)}) {
+                for (float gravity : {0.f, -0.006f, -4.f, -6.154f, -20.f}) {
+                    // Launch during a split or whole frame, then alternate short and long steps.
+                    const float frame = scale / fps, dt = frame * (fps == 144 || fps == 360 ? 1.f : 0.5f);
                     const float dy = dt * (velocity + 0.5f * gravity * dt);
                     float y = jump_takeoff(&rise, frame, 1.f / fps, dt, velocity, gravity, dy);
                     if (fps <= 60.f) {
@@ -1670,20 +1670,41 @@ void jump_timing() {
                             break;
                         v -= 20.f * h;
                     }
-                    float expected = velocity * velocity / 40.f;
-                    if (gravity == 0.f)
-                        expected += velocity * ref * 0.5f;
+                    // Compare with a game running at 60 FPS on the same
+                    // slope. Only the launch slice uses projected gravity.
+                    float slice = ref * (dt / frame);
+                    float next = velocity + gravity * slice;
+                    float expected = slice * (velocity + 0.5f * gravity * slice) + next * next / 40.f;
                     check(fabsf(y - expected) < 0.0001f, "a free jump reaches the reference apex");
                 }
             }
         }
     }
+    check(jump_takeoff(&rise, 0.003f, 0.003f, 0.003f, 7.5f, 0.314f, 0.0225014f) > 0.125f,
+        "a slight positive projection at takeoff retains floor clearance");
+    check(jump_takeoff(&rise, 0.003f, 0.003f, 0.003f, 7.5f, 2.f, 0.022509f) == 0.022509f,
+        "an upward external force keeps its native step");
     jump_takeoff(&rise, 0.005f, 0.005f, 0.005f, 4.5f, -20.f, 0.02225f);
     check(rise.advance > 0 && jump_continue(&rise, 0.005f, -0.01f) == -0.01f &&
         jump_continue(&rise, 0.005f, 0.02f) == 0.02f, "a ceiling stops the adjustment");
     check(jump_takeoff(&rise, 0.f, 0.f, 0.f, 4.5f, -20.f, 0.f) == 0.f,
         "pause leaves the player in place");
     printf("high fps jump timing checked at 25 to 360 fps\n");
+}
+
+void physics_timing() {
+    ragdoll_drop_all();
+    RagdollWorldState state{};
+    for (float dt : {1.f / 179, 1.f / 239, 0.446f / 240, 0.00008f}) {
+        ragdoll_advance(0.25f); // catch-up limit discards a long stall
+        check(ragdoll_world_state(&state) && state.ahead == 0, "a stall leaves no catch-up backlog");
+        for (int i = 0; i < 600; ++i)
+            ragdoll_advance(dt);
+        ragdoll_advance(0);
+        check(ragdoll_world_state(&state) && state.ahead >= -0.0001f && state.ahead < 1.f / 60 &&
+            fabsf(remainderf(600 * dt + state.ahead, 1.f / 60)) < 0.00001f,
+            "small frame remainders accumulate across high FPS and slow motion");
+    }
 }
 
 /* How high a grenade tosses a lying body with the given settings. */
@@ -1878,21 +1899,26 @@ float leg_spacing(const Node* nodes, int joint) {
     return dot(position(6) - position(2), right);
 }
 
-// Start with an inward swing already present in the animation. Both
-// shoes overlap even before the mod starts to tuck the legs.
-void narrow_stance(Actor& a) {
+// A leading hand reaches the desk or wall at the controller's stop.
+// In the narrow pose both shoes cross before the mod tucks the legs.
+void dive_stance(Actor& a, bool narrow) {
     float pos[kNodes][3], world[kNodes][12];
     for (int i = 0; i < kNodes; ++i)
         memcpy(pos[i], g_template[i].pos, 12);
-    for (int hip : { 2, 6 }) {
-        float side = hip == 6 ? 1.0f : -1.0f;
-        pos[hip + 1][0] = 0.045f * side;
-        pos[hip + 2][0] = -0.02f * side;
-        pos[hip + 3][0] = -0.035f * side;
+    const float arm[][3] = { {-0.14f,0.98f,0.106f}, {-0.09f,0.76f,0.33f} };
+    memcpy(pos[node_index("LoArm-L")], arm, sizeof arm);
+    if (narrow) {
+        for (int hip : { 2, 6 }) {
+            float side = hip == 6 ? 1.0f : -1.0f;
+            pos[hip + 1][0] = 0.045f * side;
+            pos[hip + 2][0] = -0.02f * side;
+            pos[hip + 3][0] = -0.035f * side;
+        }
     }
     skeleton_world(pos, world);
     set_pose(a, world);
-    twist_thighs(a);
+    if (narrow)
+        twist_thighs(a);
 }
 
 // Weapons are separate models. The engine requests their mount transforms
@@ -2209,13 +2235,130 @@ void dive_off_porch(Actor& a, float dt) {
     g_wall_z = 0;
 }
 
+// Sideways dodge along a crate. Slow motion starts just before or after
+// the hips pass the corner, with the trailing wrist still inside the box.
+template<int Side>
+void dive_past_crate(Actor& a, float dt, float startX) {
+    g_profile_triangles = [](void*, float* out, int capacity) {
+        const float box[][9] = {
+            {0,2,0, 2,0,0, 0,0,0}, {0,2,0, 2,2,0, 2,0,0},
+            {0,0,0, 0,2,2, 0,2,0}, {0,0,0, 0,0,2, 0,2,2},
+            {-2,0,-3, -2,3,-3, -2,3,2}, {-2,0,-3, -2,3,2, -2,0,2}
+        };
+        int count = std::min(capacity, int(sizeof box / sizeof box[0]));
+        memcpy(out, box, count * sizeof box[0]);
+        for (int i = 0; i < count * 9; i += 3)
+            out[i] *= Side;
+        return count;
+    };
+    float pos[kNodes][3], world[kNodes][12];
+    for (int i = 0; i < kNodes; ++i)
+        memcpy(pos[i], g_template[i].pos, 12);
+    const float arm[][3] = {
+        {Side * 0.19f, 1.20f, 0.12f}, {Side * 0.28f, 0.92f, 0.31f}, {Side * 0.24f, 0.75f, 0.63f}
+    };
+    memcpy(pos[node_index(Side > 0 ? "UpArm-R" : "UpArm-L")], arm, sizeof arm);
+    skeleton_world(pos, world);
+    set_pose(a, world);
+    a.alive_dead = false;
+    dive_animation(&a, 28, 28);
+    float at[] = {0, 0.99f, -0.495f}, shift[3];
+    int start = int(0.21f / dt);
+    float first = 0;
+    for (int i = -start; i * dt < 0.45f; ++i) {
+        at[0] = Side * (startX - 5.0f * i * dt);
+        if (dive_frame(&a, at, dt, i >= 0, shift)) {
+            at[2] += shift[2];
+            if (Side * shift[0] > 0.0001f) {
+                first = -Side * at[0];
+                break;
+            }
+        }
+        if (Side * at[0] > -1.40f)
+            check(!active::running(), "passing a corner does not trigger active ragdoll");
+        placement_at(0, at[0], at[1] - 0.975f, at[2], a.top);
+        dive_draw(a.top, a.top);
+        dive_remove(a.top);
+    }
+    printf("  crate side %d dt %.4f: first brake %.3f, clearance %.3f\n", Side, dt, first, -at[2]);
+    check(first >= 1.55f && first < 1.65f + 5.0f * dt,
+        "a trailing wrist clears the crate and the leading arm stops at the wall within one frame");
+    check(at[2] < -0.60f, "the front of the crate still pushes the hand clear");
+    dive_reset();
+
+    // Keep only the side panel. Approach its exposed edge with the same
+    // wrist while the hips drift slightly away from the plane.
+    g_profile_triangles = [](void*, float* out, int capacity) {
+        const float side[] = {0,0,0, 0,0,2, 0,2,0};
+        if (!capacity)
+            return 0;
+        memcpy(out, side, sizeof side);
+        return 1;
+    };
+    dive_animation(&a, 28, 28);
+    float brake = 0;
+    for (int i = 0; i * dt < 0.11f; ++i) {
+        at[0] = -Side * (0.20f + 0.01f * i * dt);
+        at[2] = -1.0f + 5.0f * i * dt;
+        if (dive_frame(&a, at, dt, 1, shift) && shift[2] < -0.0001f) {
+            brake = -at[2];
+            break;
+        }
+        placement_at(0, at[0], at[1] - 0.975f, at[2], a.top);
+        dive_draw(a.top, a.top);
+        dive_remove(a.top);
+    }
+    check(brake > 0.60f, "a hand approaching an exposed edge still stops the dive");
+    dive_reset();
+    g_profile_triangles = nullptr;
+}
+
+// The engine stops the upright controller just short of the wall.
+// The tucked pose still has space. The next animation can reach it.
+void delayed_dive_contact(Actor& a, float dt) {
+    g_wall_z = 2.0f;
+    for (bool reach : { false, true }) {
+        make_actor(a);
+        a.alive_dead = false;
+        dive_animation(&a, 28, 28);
+        float at[] = {0, kFloor + 0.975f, 0}, shift[3];
+        bool extended = false, premature = false, impact = false;
+        for (int i = 0; i * dt < 0.35f; ++i) {
+            at[2] = fminf(1.505f, 8.2f * i * dt);
+            if (dive_frame(&a, at, dt, 1, shift) || active::running()) {
+                premature = !extended;
+                impact = true;
+                check(!config_active_ragdoll() || active::running(), "a delayed strike engages the motors");
+                break;
+            }
+            if (reach && !extended && i * dt >= 0.21f) {
+                extended = true;
+                float prone[] = { 1,0,0, 0,0,1, 0,-1,0, 0,0.975f,-0.90f };
+                mul(prone, a.node[0].local, a.node[0].local);
+            }
+            placement_at(0, 0, kFloor, at[2], a.top);
+            dive_draw(a.top, a.top);
+            dive_remove(a.top);
+        }
+        check(!premature, "the standing capsule alone cannot cause a rebound");
+        check(reach == impact, "a real contact after the controller stops can start a rebound");
+        dive_reset();
+    }
+    g_wall_z = 0;
+}
+
 void dive_scenes(Actor& a, float dt) {
+    delayed_dive_contact(a, dt);
+    dive_past_crate<1>(a, dt, -0.08f);
+    dive_past_crate<-1>(a, 0.446f / g_fps, 0.28f);
+    dive_past_crate<-1>(a, 1.0f / 30.0f, -0.08f);
     dive_off_porch(a, dt);
     enum Scene { Wall, Desk, AboveDesk, Floor, Along, NormalTime, Tight, Narrow, Last };
     for (int scene = Wall; scene < Last; ++scene) {
-        make_actor(a);
-        if (scene == Narrow)
-            narrow_stance(a);
+        if (scene == Wall || scene == Desk || scene == Narrow || scene == Tight)
+            dive_stance(a, scene == Narrow);
+        else
+            make_actor(a);
         a.alive_dead = false;
         if (scene == Wall)
             twist_thighs(a);
@@ -4630,6 +4773,7 @@ int main(int argc, char** argv) {
     enemy_lower_landing(base);
     high_blast(base);
     check_cabs(base, false);
+    physics_timing();
     DeleteFileW(base);
 
     if (g_failures) {

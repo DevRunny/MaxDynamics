@@ -262,9 +262,7 @@ enum {
 };
 
 typedef void (__fastcall *AddToFn)(void* object, void* edx, void* container);
-typedef void (__fastcall *ThisFn)(void* object, void* edx);
-
-static unsigned char* g_base;
+#include "game_common.inl"
 static void* g_camera;
 static void* g_player;
 static void* g_camera_orig;
@@ -301,13 +299,16 @@ static enum JumpKind g_jump_kind;
 typedef void (__fastcall *GravityStepFn)(void* motion, void* edx, float* delta, const void* time);
 static GravityStepFn g_gravity_step;
 static int g_jump_enabled;
-static const void* g_player_frame;
-static struct {
+static struct JumpState {
     void* actor;
     JumpRise rise;
-    int trace;
+    int pending, trace;
     float start, peak;
-} g_jump;
+} g_jump, g_vinnie_jump;
+static struct JumpFrame {
+    void* actor;
+    const void* time;
+} *g_jump_frame;
 typedef void (__fastcall *AccessoriesTickFn)(void* items, void* edx, void* time, void* placed);
 static AccessoriesTickFn g_accessories_tick;
 static int g_knock_enabled;
@@ -431,16 +432,13 @@ void game_log(const char* fmt, ...) {
         WriteFile(g_log, line, (DWORD)n, &wrote, NULL);
 }
 
-/* ---- guarded memory ---------------------------------------------------- */
-
-static int rd(const void* p, void* out, size_t n) {
-    __try {
-        memcpy(out, p, n);
-        return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+static void reset_jumps(void) {
+    g_jump_player = NULL;
+    memset(&g_jump, 0, sizeof g_jump);
+    memset(&g_vinnie_jump, 0, sizeof g_vinnie_jump);
 }
+
+/* ---- guarded memory ---------------------------------------------------- */
 
 static int wr(void* p, const void* in, size_t n) {
     __try {
@@ -448,27 +446,6 @@ static int wr(void* p, const void* in, size_t n) {
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
-    }
-}
-
-static unsigned char* rd_ptr(const void* object, int off) {
-    unsigned v = 0;
-    if (!object || !rd((const unsigned char*)object + off, &v, 4) || v < 0x10000u || v >= 0xFFFF0000u)
-        return NULL;
-    return (unsigned char*)(ULONG_PTR)v;
-}
-
-static void read_text(const char* s, char* out, int cap) {
-    int i;
-    out[0] = 0;
-    if (!s)
-        return;
-    for (i = 0; i + 1 < cap; i++) {
-        char c = 0;
-        if (!rd(s + i, &c, 1) || c < 32 || c > 126)
-            break;
-        out[i] = c;
-        out[i + 1] = 0;
     }
 }
 
@@ -1244,6 +1221,7 @@ static int rooms_sync(const void* room) {
         dive_reset();
         knock_reset();
         prone_reset();
+        reset_jumps();
         guns_clear();
         ragdoll_drop_all();
         memset(g_physical_hit, 0, sizeof g_physical_hit);
@@ -2096,6 +2074,7 @@ static void note_camera(void* camera, void* target) {
     if (previous != g_player) {
         g_rooms.recheck = 1;
         prone_reset();
+        reset_jumps();
     }
     glide();
 }
@@ -2297,6 +2276,17 @@ static void tick_accessories(void* actor, void* time) {
     }
 }
 
+/* On the rooftops Vinnie's forward roll (clip 20) plays jumpForward.kf2
+   and sends C_Jump(6) at frame 10. The player uses that clip for a roll. */
+static int vinnie_skin(const void* actor) {
+    const char* name = (const char*)rd_ptr(rd_ptr(actor, kSkinOff), kSkinName);
+    __try {
+        return name && !_stricmp(name, "gognitti_vinnie");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 /* The selected lower animation identifies the next launch. A roll can send
    the same message, and bullet time alone says nothing about the move.
    Apply height once, before the first gravity step at any frame rate. */
@@ -2304,18 +2294,22 @@ static void __fastcall jump_detour(void* actor, void* edx, void* message) {
     float before, after, adjusted, height;
     unsigned char* velocity;
     enum JumpKind kind = JumpNone;
+    int vinnie = 0;
     // An early blast may precede the dive's timed C_Jump message.
     if (actor && actor == g_interrupted_dodge)
         return;
     if (actor && actor == g_player && actor == g_jump_player) {
         kind = g_jump_kind;
         g_jump_player = NULL;
+    } else if (actor && actor != g_player && g_jump_enabled) {
+        if (actor == g_vinnie_jump.actor)
+            g_vinnie_jump.actor = NULL;
+        vinnie = vinnie_skin(actor);
     }
-    if (kind == JumpNone || game_is_dead(actor) || (g_knock_enabled && ragdoll_downed(actor))) {
+    if ((!vinnie && kind == JumpNone) || game_is_dead(actor) || (g_knock_enabled && ragdoll_downed(actor))) {
         g_jump_start(actor, edx, message);
         return;
     }
-    height = config_jump_height(kind == JumpShootDodge);
     velocity = (unsigned char*)actor + kGravityOff + kVelocityY;
     if (!rd(velocity, &before, 4)) {
         g_jump_start(actor, edx, message);
@@ -2324,6 +2318,17 @@ static void __fastcall jump_detour(void* actor, void* edx, void* message) {
     g_jump_start(actor, edx, message);
     if (!rd(velocity, &after, 4))
         return;
+    if (vinnie) {
+        float timer;
+        if (after > 0 && fabsf(after - before - 6.f) < 0.001f &&
+            rd((unsigned char*)actor + kJumpTimerOff, &timer, 4) && timer == 0.5f) {
+            memset(&g_vinnie_jump, 0, sizeof g_vinnie_jump);
+            g_vinnie_jump.actor = actor;
+            g_vinnie_jump.pending = 1;
+        }
+        return;
+    }
+    height = config_jump_height(kind == JumpShootDodge);
     adjusted = jump_velocity(before, after, height);
     if (adjusted != after && !wr(velocity, &adjusted, 4))
         adjusted = after;
@@ -2335,26 +2340,36 @@ static void __fastcall jump_detour(void* actor, void* edx, void* message) {
    the sweep, even for the short slice left over at an animation message.
    The outer tick supplies the real frame duration. Leave the game's time,
    velocity, horizontal motion and collision response intact. */
-static void __fastcall gravity_step_detour(void* motion, void* edx, float* delta, const void* time) {
-    const unsigned char* actor = g_player;
-    const unsigned char* step = time;
-    const unsigned char* frame = g_player_frame;
+static void jump_displacement(void* motion, float* delta, const unsigned char* step) {
+    const unsigned char* actor;
+    const unsigned char* frame;
+    struct JumpState* jump;
     float timer, dt, speed, gravity, seconds, real, place[12], original;
-    g_gravity_step(motion, edx, delta, time);
-    if (!frame || !actor || motion != actor + kGravityOff ||
-        (unsigned char*)_ReturnAddress() != g_base + kGravityCallRva + sizeof kGravityCallSig)
+    if (!g_jump_frame)
+        return;
+    actor = g_jump_frame->actor;
+    frame = g_jump_frame->time;
+    if (!actor || !frame || motion != actor + kGravityOff)
+        return;
+    jump = actor == g_player ? &g_jump : &g_vinnie_jump;
+    if (jump == &g_vinnie_jump && jump->actor != actor)
         return;
     if (!rd(actor + kJumpTimerOff, &timer, 4) || !(timer > 0.0f && timer <= 0.5f) ||
-        (timer < 0.5f && g_jump.actor != actor))
+        (timer < 0.5f && jump->actor != actor))
         return;
+    if (jump == &g_vinnie_jump && (jump->pending != (timer == 0.5f) || !vinnie_skin(actor))) {
+        jump->actor = NULL;
+        return;
+    }
     if (rd_ptr(step, 0) != g_base + kTimeVtableRva || !rd(step + 4, &dt, 4) || !(dt > 0 && dt < 0.2f))
         return;
     if (timer < 0.5f) {
-        if (g_jump.rise.remaining > 0.0f)
-            delta[1] = jump_continue(&g_jump.rise, dt, delta[1]);
+        if (jump->rise.remaining > 0.0f)
+            delta[1] = jump_continue(&jump->rise, dt, delta[1]);
         return;
     }
-    g_jump.actor = NULL;
+    jump->actor = NULL;
+    jump->pending = 0;
     if (rd_ptr(frame, 0) != g_base + kTimeVtableRva || !rd(frame + 4, &seconds, 4) ||
         !rd(frame + 0x10, &real, 4) || !rd(actor + kGravityOff + kGravityY, &gravity, 4) ||
         !rd(actor + kGravityOff + kVelocityY, &speed, 4) || game_is_dead(actor))
@@ -2362,32 +2377,39 @@ static void __fastcall gravity_step_detour(void* motion, void* edx, float* delta
     /* The original call already advanced velocity by g * dt. */
     speed -= gravity * dt;
     original = delta[1];
-    delta[1] = jump_takeoff(&g_jump.rise, seconds, real, dt, speed, gravity, original);
-    g_jump.trace = config_log() && character_place(actor, place);
-    if (g_jump.trace) {
-        g_jump.start = place[10];
-        g_jump.peak = 0.0f;
-        game_log("high fps jump frame %.6f real %.6f slice %.6f vy %.3f gravity %.3f dy %.5f -> %.5f advance %.5f",
-            seconds, real, dt, speed, gravity, original, delta[1], g_jump.rise.advance);
+    delta[1] = jump_takeoff(&jump->rise, seconds, real, dt, speed, gravity, original);
+    jump->trace = config_log() && character_place(actor, place);
+    if (jump->trace) {
+        jump->start = place[10];
+        jump->peak = 0.0f;
+        game_log("%shigh fps jump frame %.6f real %.6f slice %.6f vy %.3f gravity %.3f dy %.5f -> %.5f advance %.5f",
+            jump == &g_jump ? "" : "Vinnie ", seconds, real, dt, speed, gravity, original, delta[1], jump->rise.advance);
     }
-    if (g_jump.trace || g_jump.rise.remaining > 0.0f)
-        g_jump.actor = g_player;
+    if (jump->trace || jump->rise.remaining > 0.0f)
+        jump->actor = g_jump_frame->actor;
 }
 
-static void jump_after_move(const unsigned char* actor) {
+static void __fastcall gravity_step_detour(void* motion, void* edx, float* delta, const void* time) {
+    g_gravity_step(motion, edx, delta, time);
+    if (g_jump_frame && (unsigned char*)_ReturnAddress() == g_base + kGravityCallRva + sizeof kGravityCallSig)
+        jump_displacement(motion, delta, time);
+}
+
+static void jump_after_move(struct JumpState* jump, const unsigned char* actor) {
     float speed, timer, place[12];
-    if (g_jump.actor != actor)
-        return;
     if (!rd(actor + kGravityOff + kVelocityY, &speed, 4) || !rd(actor + kJumpTimerOff, &timer, 4)) {
-        g_jump.actor = NULL;
+        jump->actor = NULL;
         return;
     }
-    if (g_jump.trace && character_place(actor, place))
-        g_jump.peak = fmaxf(g_jump.peak, place[10] - g_jump.start);
-    if (!(speed > 0.0f && timer > 0.0f) || (!g_jump.trace && g_jump.rise.remaining <= 0.0f)) {
-        if (g_jump.trace)
-            game_log("high fps jump rise %.3f m at %.4f s, vy %.3f", g_jump.peak, 0.5f - timer, speed);
-        g_jump.actor = NULL;
+    if (jump->pending && timer == 0.5f && speed > 0)
+        return; // the animation message may be the last thing in this tick
+    if (jump->trace && character_place(actor, place))
+        jump->peak = fmaxf(jump->peak, place[10] - jump->start);
+    if (!(speed > 0.0f && timer > 0.0f) || (!jump->trace && jump->rise.remaining <= 0.0f)) {
+        if (jump->trace)
+            game_log("%shigh fps jump rise %.3f m at %.4f s, vy %.3f",
+                jump == &g_jump ? "" : "Vinnie ", jump->peak, 0.5f - timer, speed);
+        jump->actor = NULL;
     }
 }
 
@@ -2432,6 +2454,8 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     float radius, at[3];
     struct GunOwner *runner = NULL, *aiming = NULL;
     int down = g_knock_enabled && ragdoll_downed(actor);
+    if (actor && actor == g_vinnie_jump.actor && (down || game_is_dead(actor)))
+        g_vinnie_jump.actor = NULL;
     /* A driver's controller follows its parent even while the skeleton is
        simulated. Never undo that movement or suspend the level's events. */
     if ((down || (ragdoll_reaction_count() && ragdoll_reacting(actor))) && scripted_driver(actor)) {
@@ -2481,24 +2505,25 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
         }
         return;
     }
-    if ((g_jump_enabled || g_jump.actor || g_prone_enabled) && actor == g_player && !game_is_dead(actor)) {
-        int gravity = g_jump_enabled || g_jump.actor == actor;
-        if (gravity)
-            g_player_frame = time;
-        if (g_prone_enabled)
-            prone_tick(actor, edx, time);
-        else
-            g_character_tick(actor, edx, time);
-        if (gravity) {
-            g_player_frame = NULL;
-            jump_after_move(actor);
-        }
-        return;
-    }
-    if (aiming)
+    /* A timed C_Jump can arrive inside this very tick. Only inspect the
+       skin on a launch, never on every tick of an ordinary NPC. */
+    int player = actor == g_player && (g_jump_enabled || g_jump.actor || g_prone_enabled) && !game_is_dead(actor);
+    int gravity = actor == g_player ? player && (g_jump_enabled || g_jump.actor == actor) : g_jump_enabled;
+    struct JumpFrame frame = { actor, time }, *outer = g_jump_frame;
+    g_jump_frame = gravity ? &frame : NULL;
+    if (player && g_prone_enabled)
+        prone_tick(actor, edx, time);
+    else if (aiming)
         gun_reaction_tick(aiming, edx, time);
     else
         g_character_tick(actor, edx, time);
+    g_jump_frame = outer;
+    if (player && actor == g_jump.actor)
+        jump_after_move(&g_jump, actor);
+    else if (actor && actor == g_vinnie_jump.actor)
+        jump_after_move(&g_vinnie_jump, actor);
+    if (player)
+        return;
     if (g_knock_enabled && config_enemy_reactions() && actor != g_player)
         ragdoll_observe(actor);
     if (runner)
@@ -2562,6 +2587,7 @@ static void game_menu_seen(void) {
 
 static void game_menu_loaded_save(void) {
     g_paused_menu.player = NULL;
+    reset_jumps();
 }
 
 static int menu_resumed(void) {
@@ -2596,6 +2622,7 @@ static void after_camera(const void* time) {
         dive_reset();
         knock_reset();
         prone_reset();
+        reset_jumps();
         ragdoll_release_down();
         memset(g_physical_hit, 0, sizeof g_physical_hit);
         dt = 0.0f;
@@ -2788,6 +2815,8 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
 /* Every death goes through here: shot, blown up, fallen, killed by a script. */
 static void __fastcall die_detour(void* character, void* edx) {
     stats_enter(STAT_HOOKS);
+    if (character == g_vinnie_jump.actor)
+        g_vinnie_jump.actor = NULL;
     if (character == g_player) {
         prone_reset();
         g_jump_player = NULL;
@@ -3219,18 +3248,6 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
 
 /* ---- boot ---------------------------------------------------------------- */
 
-static void* find_sig(DWORD rva, const unsigned char* sig, size_t n) {
-    unsigned char got[32];
-    if (!g_base || n > sizeof got || !rd(g_base + rva, got, n) || memcmp(got, sig, n) != 0) {
-        game_log("nothing known at %08X, a part of the mod is off", (unsigned)rva);
-        return NULL;
-    }
-    return g_base + rva;
-}
-
-static int install_hook(void* target, void* detour, void** original) {
-    return target && MH_CreateHook(target, detour, original) == MH_OK && MH_EnableHook(target) == MH_OK;
-}
 
 static int wants_knock(void) {
     return config_knockdown() || config_any_blast(0) || config_any_blast(1) || config_enemy_reactions();
@@ -3257,6 +3274,8 @@ static void game_menu_changed(int id) {
         break;
     case MENU_FPS:
         g_jump_enabled = g_ready.jump && config_high_fps_fix();
+        if (!g_jump_enabled)
+            g_vinnie_jump.actor = NULL;
         break;
     case MENU_PRONE:
         g_prone_enabled = g_ready.prone && config_prone_fire();

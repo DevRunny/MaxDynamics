@@ -59,7 +59,7 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[Knockdown]` | `GrenadeBlastPlayer` | `0` | 0 or 1 | Hand grenades and M79 blasts knock down Max. |
 | `[Knockdown]` | `ObjectBlastEnemies` | `0` | 0 or 1 | Exploding objects knock down enemies. |
 | `[Knockdown]` | `ObjectBlastPlayer` | `0` | 0 or 1 | Exploding objects knock down Max. |
-| `[PhysicsFixes]` | `HighFPSFix` | `1` | 0 or 1 | Corrects jump height above 60 FPS. |
+| `[PhysicsFixes]` | `HighFPSFix` | `1` | 0 or 1 | Keeps Max's jumps and Vinnie's rooftop jump consistent above 60 FPS. |
 | `[PhysicsFixes]` | `WorkerThreads` | `-1` | -1, 0, 1 or 2 | Extra physics threads in crowded scenes. `-1` selects up to two. |
 | `[PhysicsFixes]` | `JumpHeight` | `1.0` | 0.25 to 2.0 | Height multiplier for normal jumps. |
 | `[PhysicsFixes]` | `ShootDodgeHeight` | `2.0` | 0.25 to 2.0 | Height multiplier for shoot dodges. |

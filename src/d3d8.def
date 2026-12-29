@@ -1,4 +1,3 @@
-LIBRARY d3d8
 EXPORTS
     Direct3D8EnableMaximizedWindowedModeShim=_Direct3D8EnableMaximizedWindowedModeShim@4 @1
     ValidatePixelShader=_ValidatePixelShader@16 @2

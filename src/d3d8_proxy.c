@@ -5,9 +5,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <string.h>
+#include "wide_api.h"
+#ifdef WIDESCREEN_FIX
+void game_log(const char* fmt, ...);
+#else
 #include "game.h"
 #include "stats.h"
 #include "config.h"
+#endif
 
 static const GUID kIidIUnknown = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID kIidIDirect3D8 = { 0x1dd9e8da, 0x1c77, 0x4d40, { 0xb0, 0xcf, 0x98, 0xfe, 0xfd, 0xff, 0x95, 0x12 } };
@@ -21,7 +26,6 @@ static HMODULE g_d3d;          /* who does the drawing */
 static const char* g_from;     /* its file name, for the log */
 static HINSTANCE g_self;
 static void* g_vtbl[16];
-static volatile LONG g_started;
 
 /* Keep graphics wrappers installed by either previous generation working. */
 static const struct { const wchar_t* file; const char* name; } kSaved[] = {
@@ -32,7 +36,7 @@ static const struct { const wchar_t* file; const char* name; } kSaved[] = {
 
 /* Only wrappers that draw are chained. Another mod that also comes as d3d8.dll
    would hook the same game, so it stays unused. */
-static int is_wrapper(const wchar_t* path) {
+static int matches_product(const wchar_t* path, int widescreen) {
     static const wchar_t* const kKeys[] = { L"ProductName", L"FileDescription" };
     DWORD unused = 0;
     DWORD size = GetFileVersionInfoSizeW(path, &unused);
@@ -47,12 +51,13 @@ static int is_wrapper(const wchar_t* path) {
         return 0;
     if (GetFileVersionInfoW(path, 0, size, info)
         && VerQueryValueW(info, L"\\VarFileInfo\\Translation", (void**)&language, &length) && length >= 4) {
-        for (i = 0; i < 2 && !found; i++) {
+        for (i = 0; i < (widescreen ? 1 : 2) && !found; i++) {
             wchar_t key[80];
             wchar_t* value;
             wsprintfW(key, L"\\StringFileInfo\\%04x%04x\\%s", language[0], language[1], kKeys[i]);
             if (VerQueryValueW(info, key, (void**)&value, &length) && length)
-                found = wcsstr(value, L"dgVoodoo") != NULL || wcsstr(value, L"DXVK") != NULL;
+                found = widescreen ? !wcscmp(value, L"MaxDynamics Widescreen Fix") :
+                    wcsstr(value, L"dgVoodoo") != NULL || wcsstr(value, L"DXVK") != NULL;
         }
     }
     HeapFree(GetProcessHeap(), 0, info);
@@ -81,7 +86,7 @@ static HMODULE saved_wrapper(void) {
     for (i = 0; i < (int)(sizeof kSaved / sizeof kSaved[0]); i++) {
         HMODULE found;
         wcscpy_s(name + 1, MAX_PATH - (name + 1 - path), kSaved[i].file);
-        if (!is_wrapper(path))
+        if (!matches_product(path, 0))
             continue;
         found = LoadLibraryW(path);
         if (found) {
@@ -202,6 +207,30 @@ static HMONITOR WINAPI p_GetAdapterMonitor(D3D8Proxy* self, UINT adapter) {
     return ((Fn)real_vt(self)[14])(self->real, adapter);
 }
 
+#ifndef WIDESCREEN_FIX
+static WideAttach g_wide_attach;
+
+/* Only the named companion next to this proxy is eligible. A different
+   mod may use the same filename. Check its resources before loading it. */
+static void load_companion(void) {
+    static const wchar_t file[] = L"WidescreenFix.dll";
+    wchar_t path[MAX_PATH];
+    if (!wide_game() || external_widescreen())
+        return;
+    DWORD len = GetModuleFileNameW(g_self, path, MAX_PATH);
+    if (!len || len >= MAX_PATH) return;
+    wchar_t* name = wcsrchr(path, L'\\');
+    if (!name || name + 1 - path + sizeof file / sizeof file[0] > MAX_PATH) return;
+    memcpy(name + 1, file, sizeof file);
+    if (!matches_product(path, 1)) return;
+    HMODULE companion = LoadLibraryW(path);
+    if (companion) {
+        g_wide_attach = (WideAttach)GetProcAddress(companion, "MaxDynamicsWidescreenV1");
+        if (!g_wide_attach) FreeLibrary(companion);
+    }
+    game_log("graphics: WidescreenFix.dll %s", g_wide_attach ? "loaded" : "unavailable");
+}
+
 typedef HRESULT (WINAPI *DevicePresentFn)(void*, const void*, const void*, HWND, const void*);
 static DevicePresentFn g_real_present;
 
@@ -230,11 +259,16 @@ static void hook_present(void* device) {
     vt[15] = (void*)p_DevicePresent;
     VirtualProtect(&vt[15], sizeof(void*), old, &old);
 }
+#endif
 
 static void boot_once(void) {
+#ifndef WIDESCREEN_FIX
+    static volatile LONG g_started;
     if (InterlockedCompareExchange(&g_started, 1, 0) != 0)
         return;
     game_boot();
+    load_companion();
+#endif
 }
 
 static HRESULT WINAPI p_CreateDevice(D3D8Proxy* self, UINT adapter, DWORD devtype, HWND window, DWORD flags, void* present, void** device) {
@@ -242,8 +276,15 @@ static HRESULT WINAPI p_CreateDevice(D3D8Proxy* self, UINT adapter, DWORD devtyp
     HRESULT hr = ((Fn)real_vt(self)[15])(self->real, adapter, devtype, window, flags, present, device);
     if (hr >= 0)
         boot_once();
-    if (hr >= 0 && device && *device)
+    if (hr >= 0 && device && *device) {
+#ifdef WIDESCREEN_FIX
+        MaxDynamicsWidescreenV1(*device, present, NULL);
+#else
+        if (g_wide_attach)
+            g_wide_attach(*device, present, game_log);
         hook_present(*device);
+#endif
+    }
     return hr;
 }
 

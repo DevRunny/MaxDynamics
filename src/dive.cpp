@@ -248,10 +248,15 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
         if (query == Query::Clearance && speedIn * side <= 0.00001f)
             continue;
         float scale = flat(wall.normal).Length();
+        // Pose corrections use a stationary sweep, even during a dive.
+        float motionIn = limit > 0 ? speedIn : -wall.normal.Dot(d.velocity);
         for (int j = 0; j < d.probes; ++j) {
             const Probe& p = d.body[j];
             float radius = p.radius + (p.part == kHandR || p.part == kHandL ? reserve : 0.0f);
-            if (query == Query::Pose && p.part < 0)
+            // The standing controller can stop before the diving body
+            // reaches a wall. It limits space behind a rebound, but only
+            // the animated skeleton can initiate one or push Max clear.
+            if (p.part < 0 && query != Query::Clearance)
                 continue;
             Vec3 start = at + p.offset;
             float signedDistance = side + p.offset.Dot(wall.normal);
@@ -267,11 +272,19 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
             // shin, not the segment from the centre of the character.
             if (!crossed && p.part >= 0 && side * signedDistance < 0)
                 crossed = crossed_face(wall, at + p.origin, start, side + p.origin.Dot(wall.normal), signedDistance);
-            if (crossed) {
+            if (crossed)
                 sign = -sign;
-                if (crossing)
-                    crossing[p.slot] = true;
-            }
+            // A trailing hand can leave a crate through its side after
+            // Max has passed the corner. The back of that face must not
+            // pull him back, even when predicting a hit later in the step.
+            auto farSide = [&](float time) { return (side - speedIn * time) * sign < 0; };
+            auto leavingFace = [&](float time) {
+                return p.part >= 0 && query != Query::Clearance && motionIn * sign > 0 && farSide(time);
+            };
+            if (crossed && leavingFace(0))
+                continue;
+            if (crossed && crossing)
+                crossing[p.slot] = true;
             float rate = speedIn * sign;
             float separation = signedDistance * sign;
             float gap = separation - radius;
@@ -285,9 +298,9 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
             // A hand reaching around a corner must retreat from the edge
             // along the face. Pushing it along the far-side face normal
             // drives the elbow deeper into the same obstruction.
-            auto away = [&](Vec3Arg near) {
+            auto away = [&](Vec3Arg near, float time) {
                 Vec3 direction = -flat(near);
-                if (side * sign < 0)
+                if (farSide(time))
                     direction -= outward * direction.Dot(outward);
                 return direction.LengthSq() < 1.0e-8f ? Vec3::sZero() : direction.Normalized();
             };
@@ -301,7 +314,7 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
                     // At the edge of a prop, separate along the closest
                     // feature rather than the infinite plane of the face.
                     if (!crossed && length > separation + 0.0001f) {
-                        outward = away(near);
+                        outward = away(near, 0);
                         float align = -outward.Dot(near);
                         if (align < 0.0001f)
                             continue;
@@ -309,7 +322,8 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
                         // projection blows up for almost tangential edges.
                         float remaining = std::max(0.0f, radius * radius - length * length);
                         depth = std::sqrt(align * align + remaining) - align;
-                    }
+                    } else if (leavingFace(0))
+                        continue;
                     if (limit > 0 && outward.Dot(velocity) >= -0.0001f)
                         continue;
                     if (depth >= -0.0001f && (hit.time > 0 || depth > hit.depth))
@@ -325,7 +339,10 @@ Hit sweep(Vec3Arg at, Vec3Arg velocity, float limit, Query query = Query::Motion
                     wall.b - probe, wall.c - probe, feature);
                 float length = near.Length();
                 if (length <= radius + 0.0001f) {
-                    Vec3 normal = length > std::abs(n.Dot(near)) + 0.0001f ? away(near) : outward;
+                    bool edge = length > std::abs(n.Dot(near)) + 0.0001f;
+                    if (!edge && leavingFace(time))
+                        break;
+                    Vec3 normal = edge ? away(near, time) : outward;
                     if (normal.Dot(velocity) < -0.0001f)
                         hit = { time, normal, 0, p.part, p.offset, j, i };
                     break;
