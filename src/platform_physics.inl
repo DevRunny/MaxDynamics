@@ -64,6 +64,14 @@ void ride_platform(Doll& d) {
             d.rider = Rider();
             d.rider.moved = true;
             d.scanned = false;
+            // There may never have been a draw on this lift. Its temporary
+            // slab is already below the shaft, so acquire the landing now.
+            if (!d.down && d.level.IsInvalid()) {
+                add_level(d, hips);
+                if (d.level.IsInvalid())
+                    bi.SetPosition(d.floor, Vec3(hips.GetX(), d.floor_y - 0.25f, hips.GetZ()),
+                                   EActivation::DontActivate);
+            }
             d.ragdoll->Activate();
         }
         return;

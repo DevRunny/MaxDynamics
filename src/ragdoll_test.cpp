@@ -4657,6 +4657,7 @@ static void check_weapons(const wchar_t* path) {
 #include "reaction_policy_test.inl"
 #include "reaction_test.inl"
 #include "contact_test.inl"
+#include "corpse_contact_test.inl"
 #include "cab_test.inl"
 #include "blast_profile.inl"
 #include "near_pose_test.inl"
@@ -4676,6 +4677,11 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "corpse-contact")) {
+        check_corpse_contacts();
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "cabs")) {
         check_cabs(base, true);
         DeleteFileW(base);

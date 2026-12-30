@@ -504,6 +504,12 @@ struct Doll {
     BodyID level;                  /* nearby triangles or the driver's kinematic cab */
     RefConst<MeshShape> level_shape;
     bool scanned = false;          /* level geometry looked up */
+    Vec3 rest_step = Vec3::sZero();
+    int rest_steps = 0;
+    int clear_steps = 0;           /* recover limbs left across a wall by animation */
+    int floor_attempts = 0;
+    float retry_at = FLT_MAX;
+    bool checked_edge = false;
     Vec3 scan_at = Vec3::sZero();  /* where it was last looked up */
     BodyID body[RAGDOLL_PARTS];
     Mat44 offset[RAGDOLL_PARTS];   /* body frame -> bone world */
@@ -2554,12 +2560,22 @@ void add_level(Doll& d, Vec3Arg at) {
     Timed timed(STAT_LEVEL);
     static float raw[kMaxTriangles * 9];
     /* At death the floor is known; a thrown corpse may be anywhere above one. */
-    bool first = !d.scanned;
+    bool first = !d.scanned || (!d.down && d.level.IsInvalid() &&
+        (at - d.scan_at).LengthSq() <= 1.0f);
     float under = first ? d.floor_y : at.GetY() - 0.3f;
     float depth = first && !d.down && !d.rider.moved ? 0.6f : drop_depth(d);
     float center[3] = { at.GetX(), under, at.GetZ() };
     if (first)
         d.ground = d.floor_y;
+    // At a room boundary the render list may still be missing its floor.
+    // Retry twice even if the body hardly moves. Keep the existing support.
+    d.retry_at = FLT_MAX;
+    if (d.level.IsInvalid()) {
+        if (!d.scanned || !first)
+            d.floor_attempts = 0;
+        if (++d.floor_attempts <= 2)
+            d.retry_at = d.age + (d.floor_attempts == 1 ? 0.10f : 0.35f);
+    }
     d.scanned = true;
     d.scan_at = at;
     float upper[3 * 3 * RAGDOLL_PARTS];
@@ -2618,11 +2634,31 @@ void add_level(Doll& d, Vec3Arg at) {
     BodyID body = bi.CreateAndAddBody(settings, EActivation::DontActivate);
     if (body.IsInvalid())
         return;
+    // The loose barycentric test can extend metres beyond a large triangle.
+    // Check the cooked mesh before lowering the only support under a corpse.
+    if (!d.down) {
+        RayCastSettings front;
+        front.SetBackFaceMode(EBackFaceMode::IgnoreBackFaces);
+        ClosestHitCollisionCollector<CastRayCollector> hit;
+        level_for_cast(body).CastRay(RRayCast(Vec3(at.GetX(), under + 0.25f, at.GetZ()),
+            Vec3(0, -depth - 0.25f, 0)), front, hit);
+        if (!hit.HadHit()) {
+            drop_body(body);
+            return;
+        }
+    }
+    // The body may already be asleep on the temporary slab when the room
+    // appears. Moving a static body alone won't wake its former passengers.
+    if (d.level.IsInvalid() && d.built && !d.down && !d.ragdoll->IsActive())
+        d.ragdoll->Activate();
     bi.SetPosition(d.floor, RVec3(at.GetX(), under - 0.75f - drop_depth(d), at.GetZ()),
         EActivation::DontActivate);
     drop_body(d.level);
     d.level = body;
     d.level_shape = shape;
+    d.retry_at = FLT_MAX;
+    d.rest_steps = 0;
+    d.clear_steps = 12;
     /* The search for floors above takes a point just past an edge too. */
     if (over_floor(d, at))
         d.over = at;
@@ -3054,7 +3090,14 @@ int assemble(Doll& d, const Mat44* world, Mat44Arg top, PhysicsSystem& system, b
             a = origin[kUpLegL] + pelvis_up * 0.05f;
             b = origin[kUpLegR] + pelvis_up * 0.05f;
         }
-        RefConst<Shape> shape = capsule(a, b, kRadius[i], inverse);
+        // The head's capsule would have only 2 cm between its poles.
+        // A sphere keeps a single contact even when the head rolls upright.
+        RefConst<Shape> shape;
+        if (i == kHead && !driven)
+            shape = new RotatedTranslatedShape(inverse * ((a + b) * 0.5f),
+                Quat::sIdentity(), new SphereShape(kRadius[i]));
+        else
+            shape = capsule(a, b, kRadius[i], inverse);
         if (d.reaction.active && (i == kFootR || i == kFootL))
             shape = reaction_sole(d.reaction, i, a, b, inverse, forward, right);
         part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
@@ -3300,12 +3343,19 @@ void measure(const Doll& d, RagdollState& s, bool detailed = true) {
     s.awake = d.ragdoll->IsActive();
     s.vertical_speed = vertical_speed(d, &s.max_speed);
     s.lowest = 1.0e6f;
+    for (float& bound : s.bounds_min)
+        bound = FLT_MAX;
     for (int i = 0; i < RAGDOLL_PARTS; i++) {
         if (d.body[i].IsInvalid())
             continue;
         Mat44 body = body_matrix(d.body[i]);
         Vec3 center(bi.GetCenterOfMassPosition(d.body[i]));
         s.lowest = min(s.lowest, center.GetY() - d.floor_y);
+        if (detailed) {
+            Vec3 edge = read_part(d.body[i])->GetWorldSpaceBounds().mMin;
+            for (int axis = 0; axis < 3; ++axis)
+                s.bounds_min[axis] = min(s.bounds_min[axis], edge[axis]);
+        }
         if (detailed && d.cab.key) {
             Vec3 local = d.cab.turn.Conjugated() * (center - d.cab.current);
             for (int axis = 0; axis < 3; ++axis)
@@ -3793,7 +3843,9 @@ static void interrupt_rise(Doll& d) {
         bi.SetLinearAndAngularVelocity(d.body[i], d.flying[i] + d.turning[i].Cross(arm), d.turning[i]);
     }
     d.ragdoll->ResetWarmStart();
-    d.last = d.over = body_matrix(d.body[kPelvis]).GetTranslation();
+    d.last = body_matrix(d.body[kPelvis]).GetTranslation();
+    if (over_floor(d, d.last))
+        d.over = d.last;
     remember(d);
     game_log("knock interrupt %p rise %.3f pelvis shift %.3f speed %.3f", d.character,
         d.rise.shownAt, moved, d.flying[kPelvis].Length());
@@ -3870,6 +3922,11 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.checked = false;
     d.drawn = false;
     d.scanned = false;
+    d.rest_steps = 0;
+    d.clear_steps = 0;
+    d.floor_attempts = 0;
+    d.retry_at = FLT_MAX;
+    d.checked_edge = false;
     d.age = 0.0f;
     d.next_log = 0.5f;
     d.pending_count = 0;
@@ -4275,7 +4332,8 @@ extern "C" void ragdoll_place(void* top, const float placement[12]) {
         Vec3 moved = now - d.scan_at;
         if (!d.down || (!d.rise.player && moved.GetY() > 0))
             moved.SetY(0.0f);
-        if (!d.cab.key && (!d.scanned || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) ||
+        bool retry = !d.down && d.age >= d.retry_at;
+        if (!d.cab.key && (!d.scanned || retry || moved.Length() > (d.level.IsInvalid() ? 1.0f : kRescan) ||
             (d.look && moved.Length() > 0.5f)))
             add_level(d, now);
         d.look = false;
@@ -4425,6 +4483,12 @@ void hold_inside(Doll& d) {
         beside.SetY(0.0f);
         d.lost++;
         d.look = true;
+        // A seam can be closer than the normal rescan threshold. Give the
+        // next room one chance to appear, even if the hips were pushed back.
+        if (!d.down && !d.checked_edge && beside.LengthSq() <= 0.25f) {
+            d.checked_edge = true;
+            d.retry_at = d.age + 0.05f;
+        }
         /* Looked up here already, or not drawn for a while. */
         if (back.Length() > 0.001f && (beside.Length() <= 0.5f || d.lost > 12)) {
             if (d.caught < 5) {
@@ -4451,6 +4515,8 @@ void hold_inside(Doll& d) {
     hold_limbs(d);
     d.last = now;
 }
+
+#include "corpse_contact.inl"
 
 } // namespace
 
@@ -4541,8 +4607,10 @@ extern "C" void ragdoll_advance(float seconds) {
                 brush(man.walk);
         brush(g_player_walk);
         for (Doll& d : g_doll)
-            if (d.live && d.built)
+            if (d.live && d.built) {
+                free_trapped_limbs(d);
                 part_ways(d);
+            }
 
         if (g_balancing)
             for (Doll& d : g_doll)
@@ -4564,9 +4632,15 @@ extern "C" void ragdoll_advance(float seconds) {
         g_world->Update(kStep, 2, g_temp, jobs);
         weapon_sample_step();
         g_ahead += kStep;
-        for (Doll& d : g_doll)
-            if (d.live && d.built && !d.cab.key && !d.reaction.active && d.ragdoll->IsActive())
+        for (Doll& d : g_doll) {
+            if (!d.live || !d.built || d.cab.key || d.reaction.active)
+                continue;
+            if (d.ragdoll->IsActive()) {
+                d.rest_steps = 0;
                 hold_inside(d);
+            } else
+                settle_corpse(d);
+        }
         for (Doll& d : g_doll) {
             if (!d.live || !d.built)
                 continue;

@@ -1640,6 +1640,10 @@ static void* __fastcall view_detour(void* view, void* edx) {
     room = rd_ptr(view, kViewRoom);
     if (rooms_sync(room) && room_frame(room, g_draw)) {
         g_view = view;
+        /* Don't combine the previous view's scene with the new room frame
+           when a platform releases a body before the first model is drawn. */
+        if (g_scene && g_scene != rd_ptr(view, kViewScene))
+            g_scene = NULL;
         check_fall_view(view);
     } else {
         /* Don't cache camera-local model matrices as level positions. */

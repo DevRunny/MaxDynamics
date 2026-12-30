@@ -62,6 +62,8 @@ if errorlevel 1 exit /b 1
 rem Start the weapon scenarios in independent worlds. Jolt reuses body IDs
 rem and the previous scene's fractional time step affects the next drop.
 for %%F in (25 30 60 144) do (
+    build\ragdoll_test.exe %%F corpse-contact
+    if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F cabs
     if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F weapons

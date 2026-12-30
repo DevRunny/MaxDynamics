@@ -121,6 +121,7 @@ struct RagdollState {
     float depth;      /* deepest one part of the body is inside another, m */
     int deep[2];
     float lowest;     /* lowest part centre above the floor */
+    float bounds_min[3]; /* outside of the collision shapes in level coordinates */
     float cab_local[RAGDOLL_PARTS][3]; /* diagnostics for contact with the floor and step */
     float pelvis[3];
     float identity_mm;   /* error of the untouched pose at build time */

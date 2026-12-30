@@ -200,8 +200,12 @@ static void check_cabs(const wchar_t* path, bool full) {
 
     // Both simple platforms and a cabin with an opening move independently
     // of the render list. Release the body onto the real floor on command.
-    for (bool mesh : {false, true}) {
+    enum LiftCase { BoxLift, MeshLift, OffscreenLift, LateLevel };
+    for (LiftCase lift : {BoxLift, MeshLift, OffscreenLift, LateLevel}) {
+        const bool mesh = lift == MeshLift;
+        const bool offscreen = lift == OffscreenLift || lift == LateLevel;
         ragdoll_drop_all();
+        g_level_on = lift != LateLevel;
         g_cab = {};
         static PlatformMesh car;
         const float deck[][9] = {
@@ -223,27 +227,50 @@ static void check_cabs(const wchar_t* path, bool full) {
         a.alive_dead = true;
         check(ragdoll_spawn(&a, 0), "death on a lift");
         RagdollState s{};
-        float low = 2, high = 0;
-        for (int i = 0; i <= frames(4); ++i) {
+        float low = 2, high = 0, landingLow = 3;
+        for (int i = 0; i <= frames(lift == LateLevel ? 5.0f : 4.0f); ++i) {
             float t = i * dt;
             float height = y - fminf(4, 2 * t);
             testDoor.world[10] = height - (mesh ? 0 : testDoor.half[1]);
             if (t > 2.5f)
                 testDoor.key = nullptr;
             ragdoll_advance(dt);
-            draw(1, home);
+            if (!offscreen)
+                draw(1, home);
             if (!ragdoll_state(&a, &s))
                 break;
+            landingLow = fminf(landingLow, s.pelvis[1] - kFloor);
             if (t < 2.45f) {
                 low = fminf(low, s.pelvis[1] - height);
                 if (t > 1)
                     high = fmaxf(high, s.pelvis[1] - height);
             }
         }
-        printf("lift mesh %d min %.3f max %.3f landing %.3f\n", mesh, low, high, s.pelvis[1] - kFloor);
+        if (lift == LateLevel) {
+            // The room was missing when the lift stopped. Its temporary
+            // support must hold the sleeper until the landing is visible.
+            check(!s.awake && !ragdoll_riding(&a) && fabsf(s.pelvis[1] - (y - 4)) < .45f,
+                "the unseen passenger sleeps on temporary support");
+            g_level_on = true;
+            draw(1, home);
+            for (int i = 0; i < frames(2); ++i) {
+                ragdoll_advance(dt);
+                draw(1, home);
+                if (!ragdoll_state(&a, &s))
+                    break;
+                landingLow = fminf(landingLow, s.pelvis[1] - kFloor);
+            }
+        }
+        printf("lift mesh %d offscreen %d late %d min %.3f max %.3f landing %.3f\n",
+            mesh, offscreen, lift == LateLevel, low, high, s.pelvis[1] - kFloor);
         check(low > .03f && high > 0 && high < .6f, "a descending lift supports the corpse until disabled");
         check(ragdoll_has(&a) && !ragdoll_riding(&a) && fabsf(s.pelvis[1] - kFloor) < .45f,
             "disabling the lift releases the corpse to the level");
+        if (offscreen)
+            check(landingLow > 0, "a passenger never passes through the lower floor");
+        // Check the offscreen landing before a first draw can conceal a miss.
+        if (lift == OffscreenLift)
+            draw(1, home);
         testDoor = {};
     }
     // Two occupants in a moving car. A sleeping body should wake as the
