@@ -3327,6 +3327,7 @@ static void game_menu_changed(int id) {
     }
 }
 
+#include "load_probe.inl"
 #include "menu_game.inl"
 #include "character_guard.inl"
 
@@ -3355,6 +3356,8 @@ static void install_hooks(int pinned) {
         game_log("e2mfc exports missing; mod is off");
         return;
     }
+    if (pinned && g_qpc_freq.QuadPart)
+        load_probe_install(g_menu_read != NULL, g_menu_size != NULL);
     view = install_hook(find_sig(kViewRva, kViewSig, sizeof kViewSig), (void*)view_detour, (void**)&g_view_begin);
     add = install_hook((void*)GetProcAddress(e2, "?addTo@P_BaseObject@@UAEXPAVP_ObjectContainer@@@Z"),
         (void*)add_to_detour, (void**)&g_add_to);

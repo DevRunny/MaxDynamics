@@ -14,7 +14,11 @@ if errorlevel 1 exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
 set CLFLAGS=/nologo /O2 /MT /W3 /wd4100 /wd4189 /wd4706 /EHsc /std:c++17 /arch:SSE2 /DWIN32 /DNDEBUG /DNOMINMAX /utf-8
-set INCLUDES=/I src /I third_party\minhook\include /I third_party\minhook\src /I third_party\JoltPhysics
+set INCLUDES=/I src /I third_party\minhook\include /I third_party\minhook\src /I third_party\JoltPhysics /I build\jpeg111\native /I build\jpeg111\libjpeg-turbo-3.2.2\src
+if not exist build\jpeg111\native\jpeg-static.lib (
+    pwsh.exe -NoProfile -File build-jpeg.ps1
+    if errorlevel 1 exit /b 1
+)
 
 if /i "%~1"=="all" if exist build\jolt.lib del build\jolt.lib
 if exist build\jolt.lib goto :mod
@@ -41,7 +45,7 @@ cl %CLFLAGS% %INCLUDES% /c third_party\minhook\src\buffer.c third_party\minhook\
 if errorlevel 1 exit /b 1
 rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
-link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib user32.lib version.lib
+link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib build\jpeg111\native\jpeg-static.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
 for %%T in (menu_config menu_script menu_controls) do (
     cl %CLFLAGS% %INCLUDES% src\%%T_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
@@ -49,7 +53,7 @@ for %%T in (menu_config menu_script menu_controls) do (
     build\%%T_test.exe
     if errorlevel 1 exit /b 1
 )
-cl %CLFLAGS% /Gy %INCLUDES% src\weapon_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\stats.obj build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj build\jolt.lib /Fo:build\weapon_test.obj /Fe:build\weapon_test.exe /link /OPT:REF user32.lib version.lib
+cl %CLFLAGS% /Gy %INCLUDES% src\weapon_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj build\mod\ragdoll.obj build\mod\dive.obj build\mod\knockdown.obj build\mod\policy.obj build\mod\stats.obj build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj build\jolt.lib build\jpeg111\native\jpeg-static.lib /Fo:build\weapon_test.obj /Fe:build\weapon_test.exe /link /OPT:REF user32.lib version.lib
 if errorlevel 1 exit /b 1
 build\weapon_test.exe
 if errorlevel 1 exit /b 1

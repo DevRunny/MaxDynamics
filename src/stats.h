@@ -19,6 +19,8 @@ void stats_leave(void);
 /* A frame has been shown. */
 void stats_frame(void);
 void stats_reset(void);
+/* Cumulative QPC ticks, including Present during level transitions. */
+long long stats_present_ticks(void);
 
 #ifdef __cplusplus
 }

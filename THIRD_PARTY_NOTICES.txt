@@ -8,4 +8,7 @@ MinHook
   Copyright (C) 2009-2017 Tsuda Kageyu
   BSD 2-Clause License. Full text: third_party/minhook/LICENSE.txt
 
-Their sources come from the authors' repositories and are compiled here.
+libjpeg-turbo 3.2.2
+  This software is based in part on the work of the Independent JPEG Group.
+  See third_party/libjpeg-turbo/LICENSE.md and third_party/libjpeg-turbo/README.ijg.
+  https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.2.2

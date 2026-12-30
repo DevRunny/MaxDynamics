@@ -36,7 +36,13 @@ static int menu_path(const char* path) {
    bytes and calls the buffer overload of R_File::load. Keep the requested
    bytes until that read. Recheck the mounted script on the next load. */
 static unsigned __fastcall menu_size(void* file, void* edx, const char* path) {
+#ifndef MAXDYNAMICS_MENU_TEST
+    LONGLONG start = load_active() ? load_ticks() : 0;
+#endif
     unsigned n = g_menu_size(file, edx, path);
+#ifndef MAXDYNAMICS_MENU_TEST
+    if (start) load_add(&g_load_trace.sizes, load_ticks() - start, 0);
+#endif
     if (!menu_path(path))
         return n;
     if (InterlockedCompareExchange(&g_menu.preparing, 1, 0) != 0)
@@ -78,7 +84,23 @@ static void __fastcall menu_read(void* file, void* edx, void* dest, const char* 
         game_log("menu: Options / MaxDynamics loaded (%d settings)", MENU_END - MENU_FIRST);
         return;
     }
+#ifndef MAXDYNAMICS_MENU_TEST
+    if (load_active()) {
+        LoadRow* type = load_file_type(path);
+        LONGLONG start = load_ticks();
+        InnerTimer timer = inner_start(innerRead, start);
+        kf_cache_read(g_menu_read, file, edx, dest, path, n);
+        LONGLONG end = load_ticks();
+        inner_stop(timer, end);
+        LONGLONG elapsed = end - start;
+        load_add(&g_load_trace.reads, elapsed, n);
+        load_add(type, elapsed, n);
+        return;
+    }
+    kf_cache_read(g_menu_read, file, edx, dest, path, n);
+#else
     g_menu_read(file, edx, dest, path, n);
+#endif
 }
 
 static const MenuSettingInfo* menu_control(int id, int slider) {

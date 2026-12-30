@@ -40,6 +40,8 @@ try {
         Get-LicenceText 'MaxDynamics' 'LICENSE'
         Get-LicenceText 'Jolt Physics, built into d3d8.dll' 'third_party\JoltPhysics\LICENSE'
         Get-LicenceText 'MinHook, built into d3d8.dll' 'third_party\minhook\LICENSE.txt'
+        Get-LicenceText 'libjpeg-turbo, built into d3d8.dll' 'third_party\libjpeg-turbo\LICENSE.md'
+        Get-LicenceText 'Independent JPEG Group' 'third_party\libjpeg-turbo\README.ijg'
     )
     Write-Text $licences ($text -join "`n")
 

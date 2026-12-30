@@ -3,9 +3,12 @@
 [English](README.md)
 
 MaxDynamics добавляет физику падений в **Max Payne 1.05 (Steam, Windows)**.
-Тела реагируют на попадания пуль, взрывы и движение дверей. Мод также
-устраняет ошибку загрузки JPEG на современных процессорах и исправляет
-высоту прыжков при частоте выше 60 кадров/с.
+Тела реагируют на попадания пуль, взрывы и движение дверей. Мод ускоряет
+загрузку уровней, устраняет ошибку JPEG на современных процессорах
+и исправляет высоту прыжков при частоте выше 60 кадров/с.
+
+Игра загружает текстуры параллельно в исходном разрешении и повторно
+использует данные анимаций при смене уровня. Эти функции работают автоматически.
 
 [Скачать последнюю версию](https://github.com/DevRunny/MaxDynamics/releases/latest)
 
@@ -83,7 +86,8 @@ MaxDynamics несовместим с другими модами, которы�
 
 ## Сборка
 
-Для сборки нужна Visual Studio 2022 или новее с инструментами C++ для x86.
+Для сборки нужны Visual Studio 2022 или новее с инструментами C++ для x86, CMake и PowerShell 7.
+При первой сборке скрипт скачает libjpeg-turbo и NASM и проверит их контрольные суммы SHA-256.
 
 | Команда | Результат |
 | --- | --- |
@@ -97,8 +101,9 @@ MaxDynamics несовместим с другими модами, которы�
 ## Лицензия
 
 MaxDynamics распространяется по [лицензии MIT](LICENSE). В состав мода входят
-[Jolt Physics](https://github.com/jrouwe/JoltPhysics) и
-[MinHook](https://github.com/TsudaKageyu/minhook).
+[Jolt Physics](https://github.com/jrouwe/JoltPhysics),
+[MinHook](https://github.com/TsudaKageyu/minhook) и
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo).
 [Лицензии сторонних компонентов](THIRD_PARTY_NOTICES.txt).
 
 MaxDynamics — неофициальный проект. Он не связан с Remedy Entertainment или Rockstar Games.

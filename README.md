@@ -3,8 +3,11 @@
 [Русский](README.ru.md)
 
 MaxDynamics adds ragdoll physics to **Max Payne 1.05 (Steam, Windows)**.
-Bodies react to bullets, explosions and moving doors. The mod also fixes the JPEG loading
-error on modern CPUs and stabilizes jumps above 60 FPS.
+Bodies react to bullets, explosions and moving doors. MaxDynamics also speeds up
+level loading, fixes the JPEG error on modern CPUs and stabilizes jumps above 60 FPS.
+
+The game loads textures in parallel at their original resolution and reuses
+animation data when you switch levels. These changes apply automatically.
 
 [Download the latest release](https://github.com/DevRunny/MaxDynamics/releases/latest)
 
@@ -76,7 +79,8 @@ Attach `MaxDynamics.log` to the issue.
 
 ## Build
 
-Use Visual Studio 2022 or newer with the x86 C++ tools.
+Use Visual Studio 2022 or newer with the x86 C++ tools, CMake and PowerShell 7.
+The first build downloads libjpeg-turbo and NASM and checks their SHA-256 hashes.
 
 | Command | Result |
 | --- | --- |
@@ -90,8 +94,9 @@ Use Visual Studio 2022 or newer with the x86 C++ tools.
 ## Licence
 
 MaxDynamics uses the [MIT licence](LICENSE). It includes
-[Jolt Physics](https://github.com/jrouwe/JoltPhysics) and
-[MinHook](https://github.com/TsudaKageyu/minhook).
+[Jolt Physics](https://github.com/jrouwe/JoltPhysics),
+[MinHook](https://github.com/TsudaKageyu/minhook) and
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo).
 See [third-party notices](THIRD_PARTY_NOTICES.txt).
 
 This unofficial project has no affiliation with Remedy Entertainment or Rockstar Games.

@@ -2383,6 +2383,7 @@ static void reaction_fire_test(void) {
 #include "door_game_test.inl"
 #include "menu_live_test.inl"
 #include "jump_game_test.inl"
+#include "load_probe_test.inl"
 
 int main(void) {
     wchar_t folder[MAX_PATH], ini[MAX_PATH];
@@ -2490,6 +2491,7 @@ int main(void) {
     reaction_fire_test();
     CHECK(DeleteFileW(ini));
     menu_live_test(ini);
+    load_probe_test(folder, ini);
     DeleteFileW(ini);
     if (!failed)
         puts("weapon inventory and recovery test ok");

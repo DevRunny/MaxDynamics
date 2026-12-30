@@ -16,6 +16,11 @@ static LONGLONG g_part[STAT_PARTS];                        /* this frame */
 static LONGLONG g_sum[STAT_PARTS], g_peak[STAT_PARTS];     /* this second */
 static LONGLONG g_shown, g_since, g_total, g_worst, g_worst_mod;
 static int g_frames;
+static LONGLONG g_present_ticks;
+
+long long stats_present_ticks(void) {
+    return g_present_ticks;
+}
 
 void stats_reset(void) {
     g_depth = g_frames = 0;
@@ -66,6 +71,7 @@ void stats_frame(void) {
     if (!g_freq.QuadPart)
         QueryPerformanceFrequency(&g_freq);
     now = ticks();
+    g_present_ticks += g_part[STAT_PRESENT];
     if (!g_shown) {
         g_shown = g_since = now;
         memset(g_part, 0, sizeof g_part);

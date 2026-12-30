@@ -26,6 +26,10 @@ produce blood effects. Fatal shots keep their original force.
 
 BUILT-IN FIXES
 
+Levels load faster, especially with HD textures. MaxDynamics decodes
+JPEGs in parallel, keeps their original resolution and reuses animation
+data when you switch levels. These changes apply automatically.
+
 JPEG fix (automatic) prevents "Failed to decode JPG image" on modern CPUs.
 High FPS fix stabilizes Max's jumps, shoot dodges and Vinnie's rooftop
 jump above 60 FPS. It is on by default and does not limit the frame rate.
@@ -325,3 +329,4 @@ set Enabled=1 under [Log] in MaxDynamics.ini before launching the game.
 Attach MaxDynamics.log to your report and describe what happened.
 
 The licence texts are in MaxDynamics-licenses.txt.
+This software is based in part on the work of the Independent JPEG Group.
