@@ -4,6 +4,6 @@
 /* The version of the mod: the DLL, its log and the release archive take it
    from here. Change both lines together. */
 #define MAXDYNAMICS_VERSION_NUMBERS 1, 11, 3, 0
-#define MAXDYNAMICS_VERSION "1.11.3-test"
+#define MAXDYNAMICS_VERSION "1.11.3"
 
 #endif
