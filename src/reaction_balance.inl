@@ -343,6 +343,7 @@ void drop_balance(Doll& d) {
         return;
     save_injury(d);
     resume_fall(d);
+    d.rise.door = d.reaction.doorKey != nullptr;
     // A survivor flexes at the knees as the support gives way. The regular
     // knockdown path releases these drives after kBraceTime or on death.
     for (int k = 0; k < 2; ++k) {
@@ -728,6 +729,9 @@ void balance_step(Doll& d) {
 
 void balance_result(Doll& d) {
     Reaction& r = d.reaction;
+    if (r.doorKey && d.age >= .35f && d.age - kStep < .35f && config_log())
+        game_log("door travel %p actor %p controller %.3f m drawn %d", r.doorKey, d.character,
+                 horizontal(d.rise.feet - r.doorStart).Length(), d.drawn);
     r.contacts = 0;
     for (int k = 0; k < 2; ++k) {
         ReactionFoot& f = r.foot[k];
@@ -794,6 +798,12 @@ void balance_result(Doll& d) {
     // Blast and contact knockdowns enter drop_balance directly. Only
     // suppress loss of balance from a surviving boss's bullet reaction.
     bool flinch = d.down && r.bossFlinch;
+    // Keep the first bracing step and let the articulated body carry
+    // the rest of a strong counterpush, without a second impulse.
+    if (d.down && r.doorFall && d.age >= .16f) {
+        drop_balance(d);
+        return;
+    }
     float unsupportedLimit = r.fatalMotion ? .10f : .30f;
     if (!flinch && (elevation < r.stanceHeight * 0.63f || vertical < 0.46f || r.unsupported > unsupportedLimit)) {
         game_log("reaction balance lost %p t %.3f height %.3f stance %.3f up %.3f unsupported %.3f",
@@ -840,7 +850,9 @@ void reaction_pose(Doll& d, Mat44Arg anchor, Mat44* desired, bool write, Mat44* 
 }
 
 void follow_reaction(Doll& d, float seconds) {
-    if (!d.drawn || !(seconds > 0))
+    // A closing door hides the opener just as the impact starts. His
+    // controller pose and the two room meshes are still available.
+    if ((!d.drawn && (!d.reaction.doorKey || d.level.IsInvalid())) || !(seconds > 0))
         return;
     // Use the physical hips for movement even when the AI tried to advance
     // during the same tick. The game still owns room changes and scripts.
@@ -858,6 +870,9 @@ void follow_reaction(Doll& d, float seconds) {
     d.rise.feet = feet;
     if (delta.LengthSq() < 0.000025f)
         return;
+    bool door = d.reaction.doorKey && !d.level.IsInvalid();
+    if (door && delta.LengthSq() > Square(.24f))
+        delta = delta.Normalized() * .24f;
     if (!d.level.IsInvalid()) {
         float fraction;
         Vec3 normal;
@@ -876,6 +891,6 @@ void follow_reaction(Doll& d, float seconds) {
     Vec3 to = feet + delta;
     float a[] = { feet.GetX(), feet.GetY(), feet.GetZ() };
     float b[] = { to.GetX(), to.GetY(), to.GetZ() };
-    if (game_knock_shift(d.character, a, b))
+    if (door ? game_door_shift(d.character, a, b) : game_knock_shift(d.character, a, b))
         d.rise.feet = to;
 }

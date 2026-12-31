@@ -8,7 +8,8 @@ He can brace against a wall or counter, take a shorter step near a ledge
 and put out an arm to break his fall. Injured limbs recover gradually.
 
 Doors can push bodies on the ground. With Hit reactions enabled,
-opening a door can also push a living enemy. Falling enemies can land
+Max can knock enemies down by opening a door or pushing back when
+an enemy opens it from the other side. Falling enemies can land
 on moving platforms, lifts and the crane at the docks.
 
 Turn on Shoot dodge > Prone fire to keep shooting after a shoot dodge.

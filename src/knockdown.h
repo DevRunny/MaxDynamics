@@ -15,6 +15,9 @@ void knock_grenade(void* character, int part, const float direction[3], float st
 void knock_blast(void* character, const float center[3], float strength, const void* wait_for, int weapon_blast);
 void knock_blast_finish(const void* grenade);
 void knock_frame(void* player, const float at[3], float seconds);
+/* Incoming motion for this frame's contact with the door opener. */
+int knock_door_velocity(void* player, void* opener, float velocity[3]);
+void knock_door_hit(void* opener);
 void knock_draw(void* top, const float placement[12]);
 
 #ifdef __cplusplus

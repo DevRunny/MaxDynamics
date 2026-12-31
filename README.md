@@ -36,7 +36,7 @@ To try the combat features, start with **Enemies > Hit reactions** and
 
 | Page | Setting | Effect |
 | --- | --- | --- |
-| Enemies | Hit reactions | Enemies can brace against walls, catch a fall, cover wounds and return fire. Opening a door can push them back. |
+| Enemies | Hit reactions | Enemies can brace against walls, catch a fall, cover wounds and return fire. Max can knock them down by pushing a door open. |
 | Enemies | Weapon physics | Max can shoot a gun out of an enemy’s hand and catch it in midair. Disarmed enemies within 3 m charge with a pipe or bat. Farther away, they look for a gun first. |
 | Enemies | Disarm weapons | Choose which guns Max can use to disarm enemies. By default, Beretta, Dual Berettas, Desert Eagle and Sniper rifle are on. Requires Weapon physics. |
 | Bosses | Bullet knockdown | Bullets can knock bosses down. Requires Hit reactions. |

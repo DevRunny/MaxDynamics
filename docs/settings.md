@@ -43,7 +43,7 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Max can shoot guns out of enemies’ hands. |
 | `[WeaponPhysics]` | `HoldWeaponOnDeath` | `1` | 0 or 1 | Enemies can briefly hold on to a gun after death. Requires `WeaponPhysics` and `EnemyReactions`. |
 | `[DisarmWeapons]` | [Gun name](#disarm-weapons) | Varies | 0 or 1 | Shots from this gun can disarm enemies. Requires `WeaponPhysics`. |
-| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits and moving doors. |
+| `[EnemyReactions]` | `Enabled` | `0` | 0 or 1 | Enemies react to bullet hits. Max can knock them down with a door. |
 | `[EnemyReactions]` | `NearMissReactions` | `1` | 0 or 1 | Enemies duck when a bullet passes close by. Requires `Enabled=1`. |
 | `[EnemyReactions]` | `FatalReactions` | `1` | 0 or 1 | A dying enemy can finish a step or brace against a wall. Requires `Enabled=1`. |
 | `[Bosses]` | `BulletKnockdowns` | `0` | 0 or 1 | Bullets can knock bosses down. Requires `EnemyReactions`. |
@@ -84,7 +84,9 @@ HoldWeaponOnDeath=1
 fall and get back up. They try to cover their worst wound and can still
 fire a pistol with the other hand. They can keep firing as their knees
 give way if they can still aim. Rifles and shotguns need both hands.
-Opening a door can push an enemy back without dealing damage.
+Max can knock an enemy down by pushing a door open. If an enemy opens it toward
+Max, walk into the door to push back. Neither move deals damage.
+Doors that close automatically or move during scripted scenes leave enemies standing.
 
 Enemies duck and turn away when a bullet passes close to the head or
 shoulders or hits a surface near the face. They stay low under sustained fire.

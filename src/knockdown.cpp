@@ -319,6 +319,33 @@ extern "C" void knock_frame(void* player, const float at[3], float seconds) {
     }
 }
 
+extern "C" int knock_door_velocity(void* player, void* opener, float velocity[3]) {
+    if (t.player != player || (t.move != Dive && t.move != Roll))
+        return 0;
+    for (int i = 0; i < t.contactsCount; ++i) {
+        if (t.contacts[i].actor == opener) {
+            velocity[0] = t.velocity.GetX();
+            velocity[1] = 0;
+            velocity[2] = t.velocity.GetZ();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Once the panel has transferred the impulse, the draw hook must not
+// also score a direct hit on the same actor during this dive.
+extern "C" void knock_door_hit(void* opener) {
+    for (int i = 0; i < t.contactsCount; ++i) {
+        if (t.contacts[i].actor == opener) {
+            t.contacts[i] = t.contacts[--t.contactsCount];
+            if (t.handledCount < kCandidates)
+                t.handled[t.handledCount++] = opener;
+            return;
+        }
+    }
+}
+
 extern "C" void knock_draw(void* top, const float placement[12]) {
     for (int i = 0; i < t.grenadeCount; ++i) {
         if (t.grenades[i].top != top)

@@ -1,16 +1,21 @@
-**MaxDynamics 1.11.1 for Max Payne 1.05 (Steam, Windows)**
+**MaxDynamics 1.11.2 for Max Payne 1.05 (Steam, Windows)**
 
-### Corpse collisions
+### Doors and enemies
 
-- Fixed a bug that could leave a character's head partly buried in the floor after a fall.
-- Arms and legs can now pull free if a death animation leaves them inside a wall.
-- Bodies settle closer to the surface of floors and walls, with less clipping.
-- Fixed cases where bodies fell through the floor between rooms or after a lift disappeared off screen.
+- With **Enemies > Hit reactions** enabled, doors knock enemies down only when Max pushes them. Enemies can open doors and get up without being knocked down again by the closing door.
+- If an enemy opens a door toward Max, walk into it or dive against it to push back. This also works when the door gets stuck.
+- Max can push the same enemy again after the enemy gets up. Holding forward won’t keep knocking them down.
+- Fixed a bug that could interrupt scripted scenes when a door moved.
+
+### Bodies in doorways
+
+- Fixed cases where bodies sank into the floor as they landed on a threshold.
+- Closing doors are less likely to trap arms and legs under the floor.
 
 ### Installation
 
-Close the game. To update, replace only `d3d8.dll` next to `maxpayne.exe` with the one from **MaxDynamics-1.11.1.zip**. Keep your `MaxDynamics.ini` and any existing graphics wrapper backup.
+Close the game. To update, replace only `d3d8.dll` next to `maxpayne.exe` with the one from **MaxDynamics-1.11.2.zip**. Keep your `MaxDynamics.ini` and any existing graphics wrapper backup.
 
 On a first install with dgVoodoo or DXVK, rename the wrapper's `d3d8.dll` to `d3d8.MaxDynamics-backup.dll` before copying the mod.
 
-[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.11.1/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.11.1/docs/settings.ru.md)
+[All settings](https://github.com/DevRunny/MaxDynamics/blob/v1.11.2/docs/settings.md) · [Настройки на русском](https://github.com/DevRunny/MaxDynamics/blob/v1.11.2/docs/settings.ru.md)

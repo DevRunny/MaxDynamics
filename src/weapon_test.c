@@ -22,9 +22,10 @@ static unsigned char actor[0x800], arsenal[64], hands[kHandBytes * 2], pocket[16
 static unsigned char image[0x500000];
 static int firing_mask = -1;
 static int knocked_down;
+static void* fallenOpener;
 
 int test_down(void* who) {
-    return who == actor && knocked_down;
+    return (who && who == fallenOpener) || (who == actor && knocked_down);
 }
 
 int test_reacting(void* who) {
@@ -1967,6 +1968,71 @@ static void melee_fallback_test(void) {
 #include "chase_ammo_test.inl"
 #include "chase_test.inl"
 
+static void __fastcall door_place_test(void* placed, void* edx, void* r, const float* at, const float* axes) {
+    CHECK(placed == actor + kPlacedOff && r == g_rooms.room[1]);
+    *(void**)(actor + kRoomOff) = r;
+    memcpy(actor + kPlaceOff, axes, 36);
+    memcpy(actor + kPlaceOff + 36, at, 12);
+}
+
+static void door_shift_test(void) {
+    unsigned char beside[96] = {0}, exit[0x94] = {0}, target[kTargetRoom + 4] = {0};
+    void* links[] = {exit};
+    float corner[4][3] = {{0,0,-.75f}, {0,0,.75f}, {0,3,.75f}, {0,3,-.75f}};
+    float bounds[] = {0,-2,-4, 8,4,4};
+    float from[] = {.06f,0,0}, to[] = {-.08f,0,0};
+    float* place = (float*)(actor + kPlaceOff);
+    float* transform = (float*)(exit + kExitMatrix);
+    enemy_scene(3);
+    g_knock_enabled = 1;
+    g_set_place = door_place_test;
+    g_rooms.count = 2;
+    g_rooms.room[1] = beside;
+    rooms_identity(g_rooms.frame[1]);
+    g_rooms.frame[1][9] = -8;
+    memcpy(room + kRoomBounds, bounds, sizeof bounds);
+    memcpy(beside + kRoomBounds, bounds, sizeof bounds);
+    *(void**)(room + kRoomExits) = links;
+    *(void**)(room + kRoomExits + 4) = links + 1;
+    *(void**)(exit + kExitTarget) = target;
+    *(unsigned*)(target + kTargetRoom) = 1;
+    *(float*)(exit + kExitNormal) = 1;
+    rooms_identity(transform);
+    transform[9] = 8;
+    *(void**)(exit + kExitCorners) = corner;
+    *(void**)(exit + kExitCorners + 4) = corner + 4;
+    firing_mask = 0;
+    place[9] = from[0];
+    place[11] = from[2] = to[2] = 1;
+    CHECK(!game_door_shift(actor, from, to)); /* wall beside the opening */
+    place[11] = from[2] = to[2] = 0;
+    CHECK(!game_knock_shift(actor, from, to));
+    to[0] = -.45f;
+    CHECK(!game_door_shift(actor, from, to));
+    to[0] = -.08f;
+    firing_mask = -1;
+    CHECK(!game_door_shift(actor, from, to));
+    knocked_down = 1;
+    CHECK(!game_knock_shift(actor, from, to));
+    CHECK(game_door_shift(actor, from, to));
+    CHECK(rd_ptr(actor, kRoomOff) == beside && fabsf(place[9] - 7.92f) < .001f);
+    knocked_down = 0;
+    firing_mask = 0;
+    *(void**)(actor + kRoomOff) = room;
+    place[9] = from[0];
+    CHECK(game_door_shift(actor, from, to));
+    CHECK(rd_ptr(actor, kRoomOff) == beside && fabsf(place[9] - 7.92f) < .001f);
+    firing_mask = -1;
+    g_knock_enabled = 0;
+    memset(room + kRoomExits, 0, 8);
+    *(void**)(actor + kRoomOff) = room;
+    g_rooms.room[1] = NULL;
+    g_rooms.count = 1;
+    g_set_place = fake_place;
+    if (!failed)
+        puts("door counter through a real portal, frame and step limits ok");
+}
+
 static void enemy_landing_test(void) {
     float from[] = {0, 7.5f, 0}, to[] = {0, 0, 2}, wrong[] = {0, 7, 0};
     float* place = (float*)(actor + kPlaceOff);
@@ -2394,6 +2460,7 @@ int main(void) {
     scripted_bed_test();
     door_game_test();
     scene_test();
+    doorway_mesh_test();
     prone_test();
     interrupted_dodge_test();
     if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"mrw", 0, ini))
@@ -2485,6 +2552,7 @@ int main(void) {
     melee_guard_test();
     chase_ammo_test();
     chase_test();
+    door_shift_test();
     enemy_landing_test();
     hurt_animation_test();
     injury_test();

@@ -35,6 +35,12 @@ static int prone_repeat(int lower, int upper) {
         (jump_kind(lower) == JumpShootDodge || (lower < 0 && jump_kind(upper) == JumpShootDodge));
 }
 
+static int movement_enabled(void) {
+    unsigned char enabled;
+    return rd(g_base + 0x47e6a0, &enabled, 1) && enabled &&
+        rd_ptr(g_base, 0x4ac2e4) && rd_ptr(g_base, 0x4ac2e8);
+}
+
 static int prone_control(void* input, void* props) {
     unsigned char enabled, in_place;
     void* gate = rd_ptr(rd_ptr(input, 5), 0);
@@ -45,8 +51,7 @@ static int prone_control(void* input, void* props) {
         return 0;
     return rd_ptr(input, 0) == g_base + kPlayerInputVtable && rd_ptr(input, 0x85) == props &&
         gate && rd(gate, &enabled, 1) && enabled &&
-        rd(g_base + 0x47e6a0, &enabled, 1) && enabled &&
-        rd_ptr(g_base, 0x4ac2e4) && rd_ptr(g_base, 0x4ac2e8) &&
+        movement_enabled() &&
         !game_is_dead(g_player) && !(g_knock_enabled && ragdoll_downed(g_player));
 }
 
@@ -59,6 +64,27 @@ static int prone_key(int action, int side) {
 static int prone_moves(void) {
     return prone_key(kForwardBack, 0) | (prone_key(kForwardBack, 1) << 1) |
         (prone_key(kLeftRight, 0) << 2) | (prone_key(kLeftRight, 1) << 3);
+}
+
+/* At a wedged panel the resolved velocity can be zero. Read the game's
+   own bindings, including remapped controls, in the camera's level frame. */
+static int player_move_intent(float direction[3]) {
+    float eye[3], look[3], length;
+    int keys, forward, right;
+    if (!g_ready.prone || !g_prone_held || !g_camera || !movement_enabled())
+        return 0;
+    keys = prone_moves();
+    forward = !!(keys & 1) - !!(keys & 2);
+    right = !!(keys & 8) - !!(keys & 4);
+    if ((!forward && !right) || !game_aim_ray(eye, look))
+        return 0;
+    length = sqrtf((look[0]*look[0] + look[2]*look[2]) * (forward*forward + right*right));
+    if (!(length > .1f))
+        return 0;
+    direction[0] = (forward * look[0] + right * look[2]) / length;
+    direction[1] = 0;
+    direction[2] = (forward * look[2] - right * look[0]) / length;
+    return 1;
 }
 
 static int prone_selection(unsigned char* input, unsigned char* props, int weapon) {

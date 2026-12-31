@@ -456,6 +456,7 @@ int game_doors(DoorSample* out, int capacity) {
             out[i].key = &keys[i];
             out[i].platform = nullptr;
             out[i].blocked = nullptr;
+            out[i].playerPush = 0;
             out[i].half[0] = .58f;
             out[i].half[1] = 1.05f;
             out[i].half[2] = .04f;
@@ -641,6 +642,12 @@ int game_knock_shift(void* actor, const float from[3], const float to[3]) {
     a.top[10] += to[1] - from[1];
     a.top[11] += to[2] - from[2];
     return 1;
+}
+
+int game_door_shift(void* actor, const float from[3], const float to[3]) {
+    check(from[1] == to[1] && hypotf(to[0] - from[0], to[2] - from[2]) <= .25f,
+          "the door shifts a controller in small level steps");
+    return game_knock_shift(actor, from, to);
 }
 
 void game_fall_damage(void* actor, float fraction) {

@@ -10,6 +10,8 @@ struct Door {
     Vec3 velocity = Vec3::sZero(), step = Vec3::sZero();
     Mat44 current = Mat44::sIdentity(), target = Mat44::sIdentity();
     bool moving = false, failed = false, reportedMove = false, reportedBlock = false;
+    int playerPush = 0, hits = 0;
+    void* struck[8] = {};
 };
 Door g_doors[MAX_DOORS];
 int g_doorCount;
@@ -103,19 +105,29 @@ bool reverse_door_contact(const Body& a, const Body& b, Vec3Arg axis) {
         toward < 0 && Square(toward) > .25f * axis.LengthSq();
 }
 
-void door_impulse(Doll& d, const Door& door, Mat44Arg from, Vec3Arg normal, float speed) {
+void door_impulse(Doll& d, const Door& door, Mat44Arg from, Vec3Arg normal, float speed, bool counter) {
     // Transfer momentum once at the controller boundary. An opening
     // leaf that keeps moving will catch up through ordinary Jolt contacts.
     BodyInterface& bi = g_world->GetBodyInterface();
-    float along = bi.GetLinearVelocity(d.body[kPelvis]).Dot(normal);
-    // Let the shoulders yield on a short swing without launching the
-    // whole character at the speed of a fast free edge.
-    float gain = Clamp(min(1.90f, 1.55f * speed) - along, 0.f, 2.f);
+    Vec3 incoming = horizontal(bi.GetLinearVelocity(d.body[kPelvis]));
+    float along = incoming.Dot(normal);
+    // Keep glancing swings and gentle pressure recoverable. When Max
+    // drives the panel into its opener, unload the feet and check the
+    // actor's sideways stride so he clears the jamb.
+    bool hard = counter && speed >= 1.55f;
+    float gain = Clamp(min(hard ? 3.7f : 1.90f, 1.55f * speed) - along, 0.f, hard ? 4.2f : 2.f);
+    Vec3 transfer = normal * gain;
+    if (hard) {
+        Vec3 lateral = incoming - normal * along;
+        transfer += Vec3::sAxisY() * .52f - lateral * min(.75f, 1.f / max(1.f, lateral.Length()));
+        d.reaction.doorFall = true;
+    }
     Vec3 out = from.GetAxisZ();
     if (normal.Dot(out) < 0)
         out = -out;
     d.reaction.doorKey = door.key;
     d.reaction.doorOut = out;
+    d.reaction.doorStart = d.rise.feet;
     for (int i = 0; i < RAGDOLL_PARTS; ++i) {
         if (d.body[i].IsInvalid())
             continue;
@@ -124,15 +136,28 @@ void door_impulse(Doll& d, const Door& door, Mat44Arg from, Vec3Arg normal, floa
         if (behind(d.axis_a[i]) || behind(d.axis_b[i]) ||
             (i == kTorso && d.shoulders && (behind(d.shoulder_a) || behind(d.shoulder_b))))
             d.reaction.doorOverlap |= 1u << d.group_of[i];
-        float weight = i == kTorso ? 1.25f : i >= kUpLegR ? .65f : 1.f;
-        bi.AddImpulse(d.body[i], normal * (weight * gain * kMass[i]));
+        float weight = i == kTorso ? 1.25f : i >= kUpLegR ? (hard ? .85f : .65f) : 1.f;
+        bi.AddImpulse(d.body[i], transfer * (weight * kMass[i]));
     }
 }
 
+// Test the opener's standing capsule against the finite panel, including
+// the free edge. A rejected return can end closer than its accepted pose.
+bool counter_contact(Mat44Arg panel, Vec3Arg half, Vec3Arg target, float radius, int side) {
+    Vec3 local = panel.InversedRotationTranslation() * target;
+    float gap = local.GetZ() * side;
+    float edge = max(0.f, std::abs(local.GetX()) - half.GetX());
+    float reach = Clamp(radius, .245f, .48f) + .12f;
+    return gap > 0 && std::abs(local.GetY()) <= half.GetY() &&
+        Square(max(0.f, gap - half.GetZ())) + Square(edge) <= Square(reach);
+}
+
 void push_opponents(Door& door, Mat44Arg previous, float seconds, const DoorBlock* blocked) {
-    if (!game_reactions_ready())
+    if (!door.playerPush || !game_reactions_ready())
         return;
+    bool counter = blocked && blocked->counterSpeed > 0;
     bool& reported = blocked ? door.reportedBlock : door.reportedMove;
+    bool trace = counter && !reported && config_log();
     if (!reported && config_log()) {
         Vec3 at = previous.GetTranslation();
         game_log("door %p at %.2f %.2f %.2f %s actor %p", door.key, at.GetX(), at.GetY(), at.GetZ(),
@@ -141,20 +166,57 @@ void push_opponents(Door& door, Mat44Arg previous, float seconds, const DoorBloc
     }
     if (blocked)
         ragdoll_observe(blocked->actor);
+    bool candidate = false;
     for (auto& h : g_seen) {
         void* actor = h.actor;
-        if (!actor || actor == game_player() || h.seen > .12f || find(actor) >= 0)
+        if (door.hits == std::size(door.struck))
+            break;
+        if (!actor || actor == game_player() || h.seen > .12f || find(actor) >= 0 ||
+            std::find(door.struck, door.struck + door.hits, actor) != door.struck + door.hits)
             continue;
         bool rejected = blocked && actor == blocked->actor;
+        if (counter && !rejected)
+            continue;
         float at[3], radius, speed;
         Vec3 normal;
         if (!game_skeleton_matches(actor, &h.skel) || !game_knock_target(actor, at, &radius))
             continue;
         Mat44 from = rejected ? load(blocked->accepted) : previous;
         Mat44 to = rejected ? load(blocked->attempted) : door.target;
-        if (!door_approaching(from, to, door.half, Vec3(at[0], at[1], at[2]),
-                              radius, seconds, rejected, normal, speed))
-            continue;
+        Vec3 target(at[0], at[1], at[2]);
+        if (counter) {
+            candidate = true;
+            if (trace) {
+                Vec3 local = from.InversedRotationTranslation() * target;
+                game_log("door counter %p opener %p at %.2f %.2f gap %.3f across %.3f radius %.3f speed %.2f",
+                         door.key, actor, at[0], at[2], local.GetZ() * door.playerPush, local.GetX(),
+                         radius, blocked->counterSpeed);
+            }
+            if (!counter_contact(from, door.half, target, radius, door.playerPush)) {
+                if (!counter_contact(to, door.half, target, radius, door.playerPush))
+                    continue;
+                from = to;
+            }
+            // Jolt limits travel per step. On a rapid reversal the old
+            // panel can still cut through the opener's hips. Let it clear
+            // before consuming the queued push, or it stops the impulse.
+            Vec3 local = door.current.InversedRotationTranslation() * target;
+            float gap = local.GetZ() * door.playerPush;
+            float next = (target - door.target.GetTranslation()).Dot(door.target.GetAxisZ()) * door.playerPush;
+            if (std::abs(local.GetX()) <= door.half.GetX() + radius &&
+                gap < door.half.GetZ() + .12f && next > gap + .02f)
+                continue;
+            normal = from.GetAxisZ() * float(door.playerPush);
+            speed = blocked->counterSpeed;
+        } else {
+            // A sliding gate can travel sideways past Max. Require an
+            // outward sweep even if its basis has small rounding errors.
+            Vec3 travel = horizontal(to.GetTranslation() - from.GetTranslation());
+            float outward = door.playerPush * from.GetAxisZ().Dot(travel);
+            if (!(outward > 0 && Square(outward) > .0625f * travel.LengthSq()) ||
+                !door_approaching(from, to, door.half, target, radius, seconds, rejected, normal, speed))
+                continue;
+        }
         float m[12];
         if (std::find(std::begin(h.skel.part), std::end(h.skel.part), -1) != std::end(h.skel.part))
             continue;
@@ -170,13 +232,17 @@ void push_opponents(Door& door, Mat44Arg previous, float seconds, const DoorBloc
             break;
         if (!spawn_doll(actor, 0, true, true, m))
             continue;
+        door.struck[door.hits++] = actor;
         Doll& d = g_doll[find(actor)];
         balance_start(d);
         d.reaction.recover = .48f;
-        door_impulse(d, door, from, normal, speed);
-        game_log("door contact %p actor %p pose %s rejected %d speed %.2f radius %.3f",
-                 door.key, actor, drawn ? "drawn" : "controller", rejected, speed, radius);
+        door_impulse(d, door, from, normal, speed, counter);
+        knock_door_hit(actor);
+        game_log("door contact %p actor %p pose %s rejected %d counter %d speed %.2f radius %.3f",
+                 door.key, actor, drawn ? "drawn" : "controller", rejected, counter, speed, radius);
     }
+    if (trace && !candidate)
+        game_log("door counter %p opener %p not ready for a physical reaction", door.key, blocked->actor);
 }
 
 void sample_doors(float seconds) {
@@ -224,6 +290,13 @@ void sample_doors(float seconds) {
         if (slot != used)
             std::swap(g_doors[used], g_doors[slot]);
         Door& door = g_doors[used++];
+        // Keep the hit history through recovery and rejected steps. Only
+        // the next player opening can take control of this actor again.
+        if (door.playerPush != sample.playerPush) {
+            door.hits = 0;
+            door.reportedBlock = false;
+            door.playerPush = sample.playerPush;
+        }
         if (sample.platform)
             g_platformSlots[g_platformCount++] = used - 1;
         Mat44 previous = door.target;
@@ -246,6 +319,7 @@ void sample_doors(float seconds) {
             door.current = target;
             door.moving = false;
             door.failed = false;
+            door.playerPush = 0;
         } else if (door.platform) {
             door.velocity = change / max(seconds, .0001f);
             if (door.velocity.LengthSq() > Square(30.0f))
@@ -262,7 +336,8 @@ void sample_doors(float seconds) {
         drop_body(g_doors[--g_doorCount].body);
 }
 
-void step_doors(int stepsLeft) {
+int step_doors(int stepsLeft, int moving[MAX_DOORS]) {
+    int count = 0;
     BodyInterface& bi = g_world->GetBodyInterface();
     for (int i = 0; i < g_doorCount; ++i) {
         Door& door = g_doors[i];
@@ -312,6 +387,62 @@ void step_doors(int stepsLeft) {
         door.step = delta * t;
         door.current = Mat44::sRotationTranslation(rotation, pos);
         door.moving = true;
+        if (!door.platform)
+            moving[count++] = i;
+    }
+    return count;
+}
+
+// A kinematic leaf can pin an arm through the shoulder. The arm may
+// still be moving after the door stops. Keep the guard for half a second
+// after actual contact at floor level, never for a lift or a live actor.
+void free_pinned_corpse(Doll& d, const int* moving, int count) {
+    if (d.down || d.level.IsInvalid() || !d.rider.floor.IsInvalid() || d.lost) {
+        d.doorPressSteps = 0;
+        return;
+    }
+    for (int j = 0; j < count; ++j) {
+        const Door& door = g_doors[moving[j]];
+        Vec3 center = door.current.GetTranslation();
+        Vec3 gap = (center - d.last).Abs();
+        if (std::abs(center.GetY() - door.half.GetY() - d.ground) > .06f ||
+            gap.GetY() > door.half.GetY() + 1.6f ||
+            max(gap.GetX(), gap.GetZ()) > door.half.GetX() + door.half.GetZ() + 1.6f)
+            continue;
+        for (BodyID id : d.body)
+            if (!id.IsInvalid() && g_world->WereBodiesInContact(id, door.body)) {
+                d.doorPressSteps = 30;
+                break;
+            }
+    }
+    if (!d.doorPressSteps)
+        return;
+    --d.doorPressSteps;
+    float depth = 0;
+    for (BodyID id : d.body)
+        if (!id.IsInvalid())
+            depth = max(depth, d.ground - read_part(id)->GetWorldSpaceBounds().mMin.GetY());
+    // Leave normal solver overlap and limbs hanging over a drop alone.
+    if (depth < .022f || depth > .08f)
+        return;
+    // Confirm a flat floor at the same height under the pressed parts.
+    // The jamb itself or a lower step is not a support plane.
+    const TransformedShape level = level_for_cast(d.level);
+    for (BodyID id : d.body) {
+        if (id.IsInvalid())
+            continue;
+        const Body& part = *read_part(id);
+        if (part.GetWorldSpaceBounds().mMin.GetY() > d.ground - .01f)
+            continue;
+        Vec3 at = part.GetCenterOfMassPosition();
+        at.SetY(d.ground + .10f);
+        float fraction;
+        Vec3 normal;
+        if (first_surface(level, at, Vec3(0, -.2f, 0), fraction, normal) &&
+            normal.GetY() > .99f && std::abs(.5f - fraction) < .025f) {
+            shift_corpse(d, Vec3(0, min(.020f, depth - .018f), 0));
+            return;
+        }
     }
 }
 } // namespace

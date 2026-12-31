@@ -54,6 +54,8 @@ struct Reaction {
     Vec3 center = Vec3::sZero(), velocity = Vec3::sZero();
     Vec3 hipOffset = Vec3::sZero();
     const void* doorKey = nullptr;
+    bool doorFall = false;
+    Vec3 doorStart = Vec3::sZero();
     Vec3 doorOut = Vec3::sZero();
     uint32 doorOverlap = 0;
     Quat rest[RAGDOLL_PARTS];

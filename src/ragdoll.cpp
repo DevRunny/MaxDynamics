@@ -51,6 +51,7 @@ extern "C" {
 #include "bones.h"
 #include "door.h"
 #include "game.h"
+#include "knockdown.h"
 #include "ragdoll.h"
 }
 #include "config.h"
@@ -458,7 +459,7 @@ struct Rise {
     float over = 0;
     int worst = 0;
     bool ready = false, checked = false, landed = false;
-    bool player = false, blast = false, airborne = false, dodgePending = false;
+    bool player = false, blast = false, door = false, airborne = false, dodgePending = false;
     float delay = 0, quiet = 0, nextLanding = 0, shownAt = -1;
     float fallingTime = 0, fallSpeed = 0, nextDrawDrop = 3;
     float blockedAt = -1;
@@ -506,6 +507,7 @@ struct Doll {
     bool scanned = false;          /* level geometry looked up */
     Vec3 rest_step = Vec3::sZero();
     int rest_steps = 0;
+    int doorPressSteps = 0;
     int clear_steps = 0;           /* recover limbs left across a wall by animation */
     int floor_attempts = 0;
     float retry_at = FLT_MAX;
@@ -2217,7 +2219,8 @@ bool lower_landing(Doll& d) {
 }
 
 // The camera follows the drawn body. Move the controller in short swept
-// steps on level ground. NPCs only need one sweep as they land.
+// steps on level ground. A door can push an NPC across a room portal
+// before landing, so keep following that fall with short sweeps too.
 void settle_knock(Doll& d, float seconds, bool landing) {
     Rise& r = d.rise;
     if (landing && (r.player || part_position(d, kPelvis).GetY() < r.feet.GetY()) &&
@@ -2237,7 +2240,7 @@ void settle_knock(Doll& d, float seconds, bool landing) {
     float travel = way.Length();
     // Let a player thrown in mid-jump get up where the hips landed.
     // The limit bounds travel only. Every step still needs a clear sweep.
-    float limit = r.player ? 4.0f : r.blast ? 1.65f : 0.95f;
+    float limit = r.player ? 4.0f : (r.blast || r.door) ? 1.65f : 0.95f;
     if (travel > limit)
         way *= limit / travel;
     way -= r.feet - r.initialFeet;
@@ -2245,7 +2248,15 @@ void settle_knock(Doll& d, float seconds, bool landing) {
     float safe = 0;
     if (remaining > (r.player ? 0.008f : 0.09f) && !d.level.IsInvalid()) {
         Vec3 dir = way / remaining;
-        float distance = r.player ? min(remaining, 4.5f * seconds) : remaining;
+        float distance = r.player ? min(remaining, 4.5f * seconds) : r.door ? min(.24f, remaining) : remaining;
+        if (r.door) {
+            float fraction = 1.f;
+            Vec3 normal;
+            if (door_surface(r.feet + Vec3(0, .94f, 0), dir * (distance + .32f), fraction, normal))
+                distance = max(0.f, (distance + .32f) * fraction - .32f);
+            if (distance <= .06f)
+                return;
+        }
         CapsuleShape capsule(r.player ? 0.46f : 0.54f, r.player ? 0.48f : 0.32f);
         capsule.SetEmbedded();
         RVec3 center(r.feet + Vec3(0, r.player ? 0.975f : 0.94f, 0));
@@ -2295,8 +2306,15 @@ void settle_knock(Doll& d, float seconds, bool landing) {
         Vec3 to = r.feet + dir * safe;
         float a[] = { r.feet.GetX(), r.feet.GetY(), r.feet.GetZ() };
         float b[] = { to.GetX(), to.GetY(), to.GetZ() };
-        if (safe > (r.player ? 0.0001f : 0.06f) && game_knock_shift(d.character, a, b))
+        if (safe > (r.player ? 0.0001f : 0.06f) &&
+            (r.door ? game_door_shift(d.character, a, b) : game_knock_shift(d.character, a, b)))
             r.feet = to;
+    }
+    if (landing && r.door && config_log()) {
+        Vec3 shift = r.feet - d.reaction.doorStart;
+        game_log("door landing %p actor %p outward %.3f m at %.2f %.2f drawn %d",
+                 d.reaction.doorKey, d.character, shift.Dot(d.reaction.doorOut),
+                 r.feet.GetX(), r.feet.GetZ(), d.drawn);
     }
     if (landing && (!r.player || d.age >= kRiseAt + r.delay))
         game_log("knock travel %p pelvis %.3f controller %.3f", d.character, travel, (r.feet - r.initialFeet).Length());
@@ -3923,6 +3941,7 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.drawn = false;
     d.scanned = false;
     d.rest_steps = 0;
+    d.doorPressSteps = 0;
     d.clear_steps = 0;
     d.floor_attempts = 0;
     d.retry_at = FLT_MAX;
@@ -3995,6 +4014,7 @@ static void launch_knock(Doll& d, Vec3Arg along, float strength, bool low, bool 
     d.rise.worst = 0;
     d.rise.player = d.character == game_player();
     d.rise.blast = explosion;
+    d.rise.door = false;
     d.rise.airborne = false;
     d.rise.delay = explosion ? 0.16f : 0.0f;
     d.rise.quiet = 0;
@@ -4579,10 +4599,12 @@ extern "C" void ragdoll_advance(float seconds) {
     /* The physics runs just ahead of the screen, and the pose drawn lies
        between its last two steps: smooth at any frame rate and in slow motion. */
     g_ahead -= min(seconds, 0.25f);
+    bool stepped = g_ahead < -kStepTolerance;
     weapon_start_frame();
     for (int n = 0; n < kMaxSteps && g_ahead < -kStepTolerance; n++) {
+        int moving[MAX_DOORS], moves = 0;
         if (g_doorCount)
-            step_doors(min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - kStepTolerance) / kStep)))));
+            moves = step_doors(min(kMaxSteps - n, max(1, int(ceilf((-g_ahead - kStepTolerance) / kStep)))), moving);
         for (Doll& d : g_doll)
             if (d.live && d.built) {
                 remember(d);
@@ -4638,8 +4660,12 @@ extern "C" void ragdoll_advance(float seconds) {
             if (d.ragdoll->IsActive()) {
                 d.rest_steps = 0;
                 hold_inside(d);
-            } else
+                if (moves || d.doorPressSteps)
+                    free_pinned_corpse(d, moving, moves);
+            } else {
+                d.doorPressSteps = 0;
                 settle_corpse(d);
+            }
         }
         for (Doll& d : g_doll) {
             if (!d.live || !d.built)
@@ -4730,9 +4756,9 @@ extern "C" void ragdoll_advance(float seconds) {
             follow_reaction(d, seconds);
             continue;
         }
-        if (d.live && d.down && d.built && d.drawn && !d.rise.landed && !d.rise.ready) {
+        if (d.live && d.down && d.built && (d.drawn || d.rise.door) && !d.rise.landed && !d.rise.ready) {
             bool landing = d.age >= kRiseAt - kLandingLead + d.rise.delay;
-            if (d.rise.player || landing)
+            if (d.rise.player || (d.rise.door && stepped) || landing)
                 settle_knock(d, seconds, landing);
         }
         if (!d.live || d.down || !d.built || !game_skeleton_alive(d.character, &d.skel))

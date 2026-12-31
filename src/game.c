@@ -43,6 +43,7 @@ static int guns_running(void);
 static void guns_settings_changed(int enabled);
 static void prone_reset(void);
 static int prone_repeat(int lower, int upper);
+static int player_move_intent(float direction[3]);
 static void prone_tick(void* actor, void* edx, void* time);
 static void guns_clear(void);
 static struct GunOwner* guns_actor(void* actor);
@@ -253,6 +254,7 @@ enum {
 enum {
     kRoomLevel = 0x04,
     kRoomExits = 0x10,
+    kRoomMeshes = 0x2C, kLevelMeshes = 0x18,
     kRoomBounds = 0x38,
     kLevelRooms = 0x08,
     kExitNormal = 0x18,
@@ -1042,7 +1044,7 @@ static int not_solid(const void* object) {
 static int door_dynamic(const void* object);
 static void door_reset(void);
 
-static void gather_object(struct Gather* g, void* object) {
+static void gather_object(struct Gather* g, void* object, const float* room) {
     float world[12];
     int count = 0, before = g->count, i;
     if (geometry_class(object) != kSolidClass || not_solid(object) || carried(object))
@@ -1054,14 +1056,16 @@ static void gather_object(struct Gather* g, void* object) {
     }
     if (count < 1 || count > 256)
         return;
-    __try {
-        g_calc_world(object, NULL);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
+    if (!room) {
+        __try {
+            g_calc_world(object, NULL);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return;
+        }
+        if (!rd((unsigned char*)object + kWorld, world, 48))
+            return;
+        rooms_compose(g_draw, world, world);
     }
-    if (!rd((unsigned char*)object + kWorld, world, 48))
-        return;
-    rooms_compose(g_draw, world, world);
     for (i = 0; i < count; i++) {
         void* mesh = NULL;
         __try {
@@ -1070,7 +1074,7 @@ static void gather_object(struct Gather* g, void* object) {
             mesh = NULL;
         }
         if (mesh)
-            gather_mesh(g, object, mesh, world);
+            gather_mesh(g, object, mesh, room ? room : world);
         if (g->points && carried(object)) {
             g->count = before;
             return;
@@ -1078,10 +1082,26 @@ static void gather_object(struct Gather* g, void* object) {
     }
 }
 
+/* The renderer detaches static meshes behind closed doors. Keep a short
+   list of room objects near this body's portal and cross off visible ones. */
+struct RoomMeshes {
+    unsigned mask;
+    int count;
+    struct {
+        void* object;
+        const float* frame;
+    } mesh[64];
+};
+static void doorway_meshes(struct RoomMeshes* out, const struct Gather* g);
+static unsigned room_mesh_bit(const void* node) {
+    return 1u << (((size_t)node >> 4) & 31);
+}
+
 static int collect_triangles(void* character, const float* body, int points, const float center[3], float reach,
     float* out, int max_triangles, int cover) {
     static void* stack[8192];
     struct Gather g;
+    struct RoomMeshes rooms = {0};
     int top = 0, separateDoors, living;
     unsigned char* child;
     memset(&g, 0, sizeof g);
@@ -1100,6 +1120,8 @@ static int collect_triangles(void* character, const float* body, int points, con
     g.max = max_triangles;
     if (!g_scene || !g_mesh || !g_mesh_count)
         return 0;
+    if (separateDoors && !cover)
+        doorway_meshes(&rooms, &g);
     for (child = rd_ptr(g_scene, kChild); child && top < 8192; child = rd_ptr(child, kNext))
         stack[top++] = child;
     while (top > 0 && g.nodes < 30000 && g.count < max_triangles) {
@@ -1108,10 +1130,21 @@ static int collect_triangles(void* character, const float* body, int points, con
         /* Characters and what they hold are not level geometry. */
         if (is_model(node) || (separateDoors && door_dynamic(node)))
             continue;
-        gather_object(&g, node);
+        if (rooms.mask & room_mesh_bit(node)) {
+            int i;
+            for (i = 0; i < rooms.count; ++i)
+                if (rooms.mesh[i].object == node)
+                    rooms.mesh[i].object = NULL;
+        }
+        gather_object(&g, node, NULL);
         for (child = rd_ptr(node, kChild); child && top < 8192; child = rd_ptr(child, kNext))
             stack[top++] = child;
     }
+    /* A static room cannot be a weapon or accessory worn by the actor. */
+    g.points = 0;
+    for (int i = 0; i < rooms.count && g.count < g.max; ++i)
+        if (rooms.mesh[i].object)
+            gather_object(&g, rooms.mesh[i].object, rooms.mesh[i].frame);
     return g.count;
 }
 
@@ -1266,6 +1299,7 @@ static int room_frame(const void* room, float out[12]) {
 }
 
 #include "door_game.inl"
+#include "doorway_mesh.inl"
 
 /* Where a character stands, in the common coordinates. */
 static int character_place(const void* character, float out[12]) {
@@ -1290,7 +1324,8 @@ int game_door_placement(const void* actor, float out[12]) {
    exits as the game's own movement does. `to` comes back in the coordinates of
    the room returned, and `turn` takes the first room's ones into those. NULL
    when that cannot be told. */
-static unsigned char* room_after(unsigned char* room, const float from[3], float to[3], float turn[12]) {
+static unsigned char* room_path(unsigned char* room, const float from[3], float to[3], float turn[12],
+                               int requirePortal) {
     float at[3];
     int hops, i, k;
     memcpy(at, from, sizeof at);
@@ -1333,7 +1368,7 @@ static unsigned char* room_after(unsigned char* room, const float from[3], float
             if (room_holds(room, to))
                 return room;
             /* Slipped past the frame: only one neighbour can be meant. */
-            if (around != 1)
+            if (requirePortal || around != 1)
                 return NULL;
             rooms_point(aside, to, to);
             rooms_compose(aside, turn, turn);
@@ -1347,6 +1382,10 @@ static unsigned char* room_after(unsigned char* room, const float from[3], float
         room = through;
     }
     return NULL;
+}
+
+static unsigned char* room_after(unsigned char* room, const float from[3], float to[3], float turn[12]) {
+    return room_path(room, from, to, turn, 0);
 }
 
 static struct Body* body_of(const void* character) {
@@ -2199,7 +2238,7 @@ static void player_dive(float dt, int slow) {
     }
 }
 
-int game_knock_shift(void* actor, const float from[3], const float to[3]) {
+static int shift_controller(void* actor, const float from[3], const float to[3], int door) {
     float frame[12], back[12], place[12], at[3], dest[3], turn[12], hp;
     unsigned char *room, *there;
     int driver = scripted_driver(actor);
@@ -2224,12 +2263,27 @@ int game_knock_shift(void* actor, const float from[3], const float to[3]) {
         at[1] -= drop;
     }
     rooms_point(back, at, dest);
-    there = room_after(room, place + 9, dest, turn);
-    if (!there || !room_holds(there, dest) || (room != there && to[1] == from[1]))
+    there = room_path(room, place + 9, dest, turn, door);
+    if (!there || !room_holds(there, dest) || (room != there && to[1] == from[1] && !door))
         return 0;
     if (room != there)
         rooms_compose(turn, place, place);
     return set_place(actor, there, dest, place);
+}
+
+int game_knock_shift(void* actor, const float from[3], const float to[3]) {
+    return shift_controller(actor, from, to, 0);
+}
+
+/* The standing collider can already be on Max's side of a threshold.
+   Only a short, floor-tested step through the actual opening may take
+   the opener back across. Never infer a crossing from room bounds. */
+int game_door_shift(void* actor, const float from[3], const float to[3]) {
+    float dx = to[0] - from[0], dz = to[2] - from[2];
+    if (actor == g_player || from[1] != to[1] || dx*dx + dz*dz > .25f*.25f ||
+        (!ragdoll_reacting(actor) && !ragdoll_downed(actor)))
+        return 0;
+    return shift_controller(actor, from, to, 1);
 }
 
 /* Use the same health and damage calls as the game's landing at 0x68DD39.
@@ -3350,6 +3404,8 @@ static void install_hooks(int pinned) {
     g_hooks = 1;
     game_log("menu: native controls %s", menu_install() ? "ready" : "unavailable");
     game_log("door geometry capture %s", install_door_capture() ? "ready" : "unavailable");
+    game_log("door player activations %s", install_door_commands() ? "ready" : "unavailable");
+    game_log("door counter contact %s", install_door_contact() ? "ready" : "unavailable");
     game_log("door blocked step %s", install_door_reject() ? "ready" : "unavailable");
     g_invalidate = (ThisFn)GetProcAddress(e2, "?invalidateMatrices@P_BaseObject@@IAEXXZ");
     g_calc_world = (ThisFn)GetProcAddress(e2, "?calculateObjectToWorldMatrix@P_BaseObject@@IAEXXZ");

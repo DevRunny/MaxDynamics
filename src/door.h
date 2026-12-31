@@ -18,6 +18,7 @@ typedef struct PlatformMesh {
 typedef struct DoorBlock {
     void* actor;
     float accepted[12], attempted[12];
+    float counterSpeed; /* Max pressing against the opener on the far side */
 } DoorBlock;
 
 /* Rigid panel pose in level coordinates. X across the leaf, Y up, Z out
@@ -28,6 +29,7 @@ typedef struct DoorSample {
     float half[3];
     const PlatformMesh* platform;
     const DoorBlock* blocked; /* borrowed for this physics update only */
+    int playerPush; /* signed outward direction along panel Z, zero without Max */
 } DoorSample;
 
 enum { MAX_CAB_PANELS = 20, CAB_RIDE = 3, CAB_COUNT = 3 };

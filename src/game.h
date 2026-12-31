@@ -61,8 +61,9 @@ int game_shot_owner(void* actor, unsigned owner);
    draws only those who stand in a room that is in sight. `ground` is the height
    of the floor under him. */
 void game_follow(void* character, const float at[3], float ground);
-/* Only a verified lower landing can move a living character into another room. */
+/* Regular knockdowns cross rooms only on a verified lower landing. */
 int game_knock_shift(void* character, const float from[3], const float to[3]);
+int game_door_shift(void* character, const float from[3], const float to[3]);
 void game_fall_damage(void* character, float fraction);
 /* Living auto-aim target with a valid controller in the current level. */
 int game_knock_target(void* character, float at[3], float* radius);

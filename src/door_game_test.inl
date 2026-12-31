@@ -1,11 +1,435 @@
 #include "platform_mesh_test.inl"
 
+/* Two pieces of the office threshold in Part 2 Chapter 4. Both rooms
+   share X=26.375 in level space but have different local origins. */
+static unsigned char sillObject[2][256], sillMesh[2][32], sillVB[2][12];
+static void* __fastcall sill_get(void* object, void* edx, int i) {
+    return sillMesh[object == sillObject[1]];
+}
+static void __fastcall sill_position(void* buffer, void* edx, float* out, int i) {
+    int right = buffer == sillVB[1];
+    out[0] = (right ? -8.125f : 10.3125f) + (i == 2 ? .0625f : 0.f);
+    out[1] = right ? -2.375f : -1.375f;
+    out[2] = (right ? -.375f : -7.875f) + (i ? 1.5f : 0.f);
+}
+static void doorway_mesh_test(void) {
+    static struct SceneType solid, vertices, triangles;
+    unsigned char level[32] = {0}, side[2][96] = {0}, scene[16] = {0}, tb[12] = {0};
+    unsigned char exit[0x94] = {0}, target[kTargetRoom + 4] = {0};
+    void* meshes[] = {sillObject[0], sillObject[1]};
+    void* links[] = {exit, exit};
+    unsigned ids[] = {0, 1};
+    float corner[4][3] = {{10.375f,-1.375f,-7.875f}, {10.375f,-1.375f,-6.375f},
+                           {10.375f,1.625f,-6.375f}, {10.375f,1.625f,-7.875f}};
+    float center[] = {26.38f,-2.375f,-12.125f}, out[36];
+    g_rooms.count = 2;
+    g_rooms.level = level;
+    *(void**)(level + kLevelMeshes) = meshes;
+    *(void**)(level + kLevelMeshes + 4) = meshes + 2;
+    *(void**)(actor + kRoomOff) = side[0];
+    *(void**)(side[0] + kRoomExits) = links;
+    *(void**)(side[0] + kRoomExits + 4) = links + 2;
+    *(void**)(exit + kExitTarget) = target;
+    *(unsigned*)(target + kTargetRoom) = 1;
+    rooms_identity((float*)(exit + kExitMatrix));
+    *(void**)(exit + kExitCorners) = corner;
+    *(void**)(exit + kExitCorners + 4) = corner + 4;
+    *(void***)tb = scene_type(&triangles, ".?AVP_TriangleBuffer@@");
+    (*(void***)tb)[kSlotGetVertexIndex] = (void*)scene_index;
+    *(int*)(tb + 8) = 1;
+    for (int i = 0; i < 2; ++i) {
+        float* m = g_rooms.frame[i];
+        g_rooms.room[i] = side[i];
+        *(void**)(side[i] + kRoomLevel) = level;
+        *(void**)(side[i] + kRoomMeshes) = ids + i;
+        *(void**)(side[i] + kRoomMeshes + 4) = ids + i + 1;
+        rooms_identity(m);
+        m[9] = i ? 34.5f : 16.f;
+        m[10] = i ? 0.f : -1.f;
+        m[11] = i ? -12.5f : -5.f;
+        *(void***)sillObject[i] = scene_type(&solid, ".?AVP_VirtualObject@@");
+        *(void***)sillVB[i] = scene_type(&vertices, ".?AVP_VertexBuffer@@");
+        (*(void***)sillVB[i])[kSlotGetPosition] = (void*)sill_position;
+        *(int*)(sillVB[i] + 8) = 3;
+        *(void**)(sillMesh[i] + 0x18) = sillVB[i];
+        *(void**)(sillMesh[i] + 0x1C) = tb;
+        memcpy(sillObject[i] + kWorld, m, 48);
+    }
+    g_mesh_count = scene_count;
+    g_mesh = sill_get;
+    g_calc_world = fake_refresh;
+    knocked_down = 1;
+    rooms_identity(g_draw);
+    geometry_reset(scene);
+    for (int i = 0; i < 2; ++i) {
+        *(void**)(scene + kChild) = sillObject[i];
+        CHECK(native_level_triangles(actor, NULL, 0, center, 9, out, 4) == 2);
+        CHECK(out[i ? 15 : 6] == 26.375f && out[i ? 0 : 9] == 26.375f &&
+              out[1] == -2.375f && out[10] == -2.375f && out[2] == out[11]);
+    }
+    *(void**)(scene + kChild) = sillObject[0];
+    *(void**)(sillObject[0] + kNext) = sillObject[1];
+    CHECK(native_level_triangles(actor, NULL, 0, center, 9, out, 4) == 2);
+    *(void**)(sillObject[0] + kNext) = NULL;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 9, out, 1) == 1);
+    ids[1] = 2;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 9, out, 4) == 1);
+    ids[1] = 1;
+    center[0] -= 6;
+    CHECK(native_level_triangles(actor, NULL, 0, center, 9, out, 4) == 1);
+    *(void**)(actor + kRoomOff) = NULL;
+    knocked_down = 0;
+    geometry_reset(NULL);
+    memset(&g_rooms, 0, sizeof g_rooms);
+    g_mesh_count = NULL;
+    g_mesh = NULL;
+    g_calc_world = NULL;
+    if (!failed)
+        puts("office doorway: hidden floor, visible floor, duplicate portal and mesh bounds ok");
+}
+
 static int doorInversions;
+static int doorContacts;
+static unsigned char __fastcall contact_test_door(void* object, void* edx, void* actor, float speed) {
+    ++doorContacts;
+    return speed > 1.f;
+}
 static void __fastcall invert_test_door(void* object, void* edx, void* actor) {
     unsigned char* o = object;
     ++doorInversions;
+    o[kDoorReverse] = 1;
     memcpy(o + kDoorLocal, o + kDoorAcceptedLocal, 48);
     memcpy(o + kDoorFrame, o + kDoorAcceptedFrame, 48);
+}
+
+/* Mirror the trigger's activator map and an addressed DO_Animate message
+   for the port door. Max stands on the negative Z side of the panel. */
+static void door_trigger_test(unsigned char* object, unsigned char* blocker, const float* open) {
+    unsigned char player[0x800] = {0}, map[16] = {0}, head[12] = {0}, node[36] = {0};
+    unsigned char slots[11][kCharacterStride] = {0};
+    unsigned char *args = image + kActivatorArgs, msg[64] = {0}, camera[kCamPaths + 4] = {0};
+    unsigned char path[kPathNow + 4] = {0};
+    unsigned type = 11;
+    void* sender = image + kTriggerTable;
+    void* items[] = { NULL, msg };
+    void* list[] = { NULL, items, items + 2 };
+    DoorSample leaf;
+    memcpy(player, blocker, 0x4D0);
+    *(unsigned*)(player + kIdOff) = 9;
+    *(float*)(player + kHealthOff) = 100.f;
+    player[kDeadOff] = 0;
+    *(float*)(player + kPlaceOff + 44) = 95.85f;
+    g_player = player;
+    *(void**)(args + 1) = map;
+    *(void**)(map + 4) = head;
+    *(unsigned*)(map + 12) = 1;
+    *(void**)(head + 4) = node;
+    *(const char**)(node + 16) = "activator";
+    *(unsigned*)(node + 28) = 10;
+    *(unsigned*)(object + kDoorId) = 42;
+    *(unsigned*)(object + kDoorId + 4) = type;
+    *(void**)(object + kDoorTrack) = msg;
+    *(const char**)(object + kDoorTrackName) = "open1";
+    *(void**)msg = image + kAnimateTable;
+    *(void**)(msg + 8) = &type;
+    *(unsigned*)(msg + 12) = 42;
+    *(const char**)(msg + 0x35) = "Open1";
+    *(void**)(image + kCharacterTable) = slots;
+    *(unsigned*)(image + kCharacterCapacity) = 11;
+    *(void**)slots[10] = blocker;
+    slots[10][kCharacterOccupied] = 1;
+    *(unsigned*)(blocker + kIdOff) = 10;
+    *(float*)(blocker + kHealthOff) = 100.f;
+    blocker[kDeadOff] = 0;
+    door_commands(&sender, list, args); /* same door, different actor */
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    /* A stationary player, a lateral step and an NPC pushing the panel
+       must leave the character in control. A forward step reaches it
+       even when the game never accepted any displacement. */
+    g_door_contact = contact_test_door;
+    doorContacts = 0;
+    CHECK(!door_contact_detour(object, NULL, player, 0));
+    *(float*)(player + kRequestedVelocity) = 3.f;
+    CHECK(door_contact_detour(object, NULL, player, 3));
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    *(float*)(player + kRequestedVelocity) = 0;
+    CHECK(door_contact_detour(object, NULL, blocker, 3));
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    *(float*)(player + kRequestedVelocity + 8) = 3.f;
+    CHECK(door_contact_detour(object, NULL, player, 3) && doorContacts == 4);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+          leaf.blocked->actor == blocker && leaf.blocked->counterSpeed == 2.4f);
+    /* The game inverts the track on contact. The opener is still on
+       the far side when the leaf returns through the doorway. */
+    {
+        float dt = g_world_dt;
+        g_world_dt = .025f;
+        *(float*)(player + kRequestedVelocity + 8) = 0;
+        object[kDoorReverse] = 1;
+        memcpy(object + kDoorLocal, open, 48);
+        CHECK(door_samples(&leaf, 1, 0) == 1 && !leaf.blocked);
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+              leaf.blocked->actor == blocker && leaf.blocked->accepted[11] == 97);
+        door_rejected(object, blocker);
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.blocked && leaf.blocked->counterSpeed > 0 &&
+              leaf.blocked->accepted[11] == 96.25f && leaf.blocked->attempted[11] == 97);
+        memcpy(object + kDoorLocal, object + kDoorAcceptedLocal, 48);
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.blocked && leaf.blocked->accepted[11] == 96.25f);
+        for (int tick = 0; tick < 24; ++tick) {
+            door_rejected(object, blocker);
+            game_doors(&leaf, 1);
+        }
+        CHECK(!leaf.playerPush && !leaf.blocked);
+        object[kDoorReverse] = 0;
+        *(float*)(player + kRequestedVelocity + 8) = 3.f;
+        g_world_dt = dt;
+    }
+    /* No reaction yet, e.g. the opener is still a step away. */
+    door_commands(&sender, list, args);
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush && leaf.blocked);
+    ++*(unsigned*)(blocker + kIdOff);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    --*(unsigned*)(blocker + kIdOff);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    door_commands(&sender, list, args);
+    door_rejected(object, player);
+    door_commands(&sender, list, NULL);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    player[kDeadOff] = 1;
+    door_commands(&sender, list, args);
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    player[kDeadOff] = 0;
+    door_commands(&sender, list, args);
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+          leaf.blocked->actor == blocker && leaf.blocked->counterSpeed > 0);
+    door_commands(&sender, list, NULL);
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    /* Vince opens the office two seconds before Max reaches it. The
+       stalled door sends no new contact or activation when Max moves. */
+    {
+        float dt = g_world_dt;
+        g_world_dt = 1.f / 165;
+        *(float*)(player + kRequestedVelocity + 8) = 0;
+        door_commands(&sender, list, args);
+        object[kDoorReverse] = 1;
+        for (int tick = 0; tick < 330; ++tick)
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(float*)(player + kRequestedVelocity + 8) = 3.f;
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+              leaf.blocked->actor == blocker && leaf.blocked->counterSpeed > 0);
+        /* The same opening lasts through a fall, get-up, and another
+           approach. Neither holding forward nor NPC retries can loop it. */
+        fallenOpener = blocker;
+        const float origin = *(float*)(blocker + kPlaceOff + 44);
+        for (int tick = 0; tick < 330; ++tick) {
+            if (tick == 30)
+                *(float*)(blocker + kPlaceOff + 44) = origin + 2.3f;
+            door_rejected(object, player);
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        }
+        fallenOpener = NULL;
+        for (int tick = 0; tick < 165; ++tick) {
+            if (tick == 60)
+                *(float*)(blocker + kPlaceOff + 44) = origin;
+            door_rejected(object, blocker);
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        }
+        *(float*)(player + kRequestedVelocity + 8) = -2.f;
+        for (int tick = 0; tick < 24; ++tick)
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(float*)(player + kRequestedVelocity + 8) = 3.f;
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+              leaf.blocked->actor == blocker && leaf.blocked->counterSpeed == 2.4f);
+        *(const char**)(msg + 0x35) = "open_end";
+        door_commands(&sender, list, NULL);
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        /* In the office the original trigger stays disabled for several
+           stop2/close2 cycles. At the third attempt Max was .655 m from
+           the centre plane with the opener .225 m beyond it. */
+        *(float*)(player + kRequestedVelocity + 8) = 0;
+        *(float*)(player + kPlaceOff + 44) = 96.25f - .655f;
+        *(float*)(blocker + kPlaceOff + 44) = 96.25f + .225f;
+        *(const char**)(object + kDoorTrackName) = "open2";
+        *(const char**)(msg + 0x35) = "open2";
+        door_commands(&sender, list, args);
+        g_camera = camera;
+        rooms_identity((float*)(camera + kCameraMatrix));
+        *(void**)(camera + kViewRoom) = g_rooms.room[0];
+        g_ready.prone = 1;
+        g_prone_held = pf_held;
+        image[0x47e6a0] = 1;
+        *(void**)(image + 0x4ac2e4) = *(void**)(image + 0x4ac2e8) = image;
+        pf_keys = 0;
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            for (int closing = 0; closing < 2; ++closing) {
+                const char* track = closing ? "Close2" : "stop2";
+                *(const char**)(object + kDoorTrackName) = track;
+                *(const char**)(msg + 0x35) = track;
+                door_commands(&sender, list, NULL);
+                for (int tick = 0; tick < 240; ++tick) {
+                    if (!tick)
+                        door_rejected(object, blocker);
+                    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+                }
+            }
+        }
+        for (int key = 0; key < 16; ++key) {
+            if ((key & (PF_FORWARD | PF_BACK)) == PF_FORWARD)
+                continue;
+            pf_keys = key;
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        }
+        pf_keys = PF_FORWARD;
+        image[0x47e6a0] = 0;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        image[0x47e6a0] = 1;
+        *(float*)(blocker + kPlaceOff + 44) = 96.25f - .225f;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(float*)(blocker + kPlaceOff + 44) = 96.25f + .45f;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(float*)(blocker + kPlaceOff + 44) = 96.25f + .225f;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            pf_keys = PF_FORWARD;
+            CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+                  leaf.blocked->actor == blocker && leaf.blocked->counterSpeed == 2.4f);
+            fallenOpener = blocker;
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+            fallenOpener = NULL;
+            *(float*)(blocker + kPlaceOff + 44) = origin + 1.6f;
+            for (int tick = 0; tick < 45; ++tick)
+                CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+            *(float*)(blocker + kPlaceOff + 44) = 96.25f + .225f;
+            CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+            pf_keys = 0;
+            for (int tick = 0; tick < 24; ++tick)
+                CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        }
+        *(const char**)(msg + 0x35) = "close1";
+        door_commands(&sender, list, NULL);
+        pf_keys = PF_FORWARD;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        pf_keys = 0;
+        g_ready.prone = 0;
+        g_prone_held = NULL;
+        image[0x47e6a0] = 0;
+        *(void**)(image + 0x4ac2e4) = *(void**)(image + 0x4ac2e8) = NULL;
+        g_camera = NULL;
+        *(float*)(player + kRequestedVelocity + 8) = 3.f;
+        *(float*)(player + kPlaceOff + 44) = 95.85f;
+        *(float*)(blocker + kPlaceOff + 44) = origin;
+        *(const char**)(object + kDoorTrackName) = "open1";
+        *(const char**)(msg + 0x35) = "Open1";
+        door_commands(&sender, list, args);
+        *(const char**)(object + kDoorTrackName) = "stop1";
+        *(const char**)(msg + 0x35) = "stop1";
+        door_commands(&sender, list, NULL);
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush && leaf.blocked);
+        float z = *(float*)(blocker + kPlaceOff + 44);
+        *(float*)(blocker + kPlaceOff + 44) = z + 4.f;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(float*)(blocker + kPlaceOff + 44) = z;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        *(const char**)(object + kDoorTrackName) = "open1";
+        *(const char**)(msg + 0x35) = "Open1";
+        object[kDoorReverse] = 0;
+        /* Reproduce Max's distance to the closed office leaf on the
+           first dive contact. Walking at this distance is insufficient. */
+        door_commands(&sender, list, args);
+        *(const char**)(object + kDoorTrackName) = "";
+        *(float*)(player + kPlaceOff + 44) = 96.25f - .715f;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        const float incoming[] = {.68f, 0, 5.04f};
+        door_pressure(g_doors.leaf, leaf.world, incoming, 1);
+        CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1 && leaf.blocked &&
+              leaf.blocked->actor == blocker && leaf.blocked->counterSpeed == 2.4f);
+        g_camera = camera;
+        *(void**)(camera + kCamPaths) = path;
+        *(void**)(path + kPathNow) = path;
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        g_camera = NULL;
+        *(float*)(player + kPlaceOff + 44) = 95.85f;
+        *(const char**)(object + kDoorTrackName) = "open1";
+        CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+        g_world_dt = dt;
+    }
+    slots[10][kCharacterOccupied] = 0;
+    door_commands(&sender, list, args);
+    door_rejected(object, player);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush && !leaf.blocked);
+    *(void**)(image + kCharacterTable) = NULL;
+    *(unsigned*)(image + kCharacterCapacity) = 0;
+    g_door_contact = NULL;
+    *(unsigned*)(node + 28) = 9;
+    door_commands(&sender, list, NULL);
+    door_commands(object, list, args);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    *(unsigned*)(msg + 12) = 43;
+    door_commands(&sender, list, args);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    *(unsigned*)(msg + 12) = 42;
+    *(float*)(player + kPlaceOff + 44) = 90.f;
+    door_commands(&sender, list, args);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    *(float*)(player + kPlaceOff + 44) = 95.85f;
+    g_camera = camera;
+    *(void**)(camera + kCamPaths) = path;
+    *(void**)(path + kPathNow) = path;
+    door_commands(&sender, list, args);
+    g_camera = NULL;
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    CHECK(!door_opening((const unsigned char*)"open_initial") && !door_opening((const unsigned char*)"close1"));
+    door_commands(&sender, list, args);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1);
+    object[kDoorReverse] = 1;
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    object[kDoorReverse] = 0;
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    door_commands(&sender, list, args);
+    door_commands(&sender, list, NULL); /* script took over the same track */
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    door_commands(&sender, list, args);
+    *(const char**)(object + kDoorTrackName) = "open2";
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    *(const char**)(object + kDoorTrackName) = "open1";
+    door_commands(&sender, list, args);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.playerPush == 1);
+    door_reset(); /* a save can reuse the same level objects */
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    door_commands(&sender, list, args);
+    g_camera = camera;
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    g_camera = NULL;
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.playerPush);
+    door_commands(&sender, list, args);
+    /* Finish the in-flight block while the simulated player is valid. */
+    memcpy(object + kDoorLocal, open, 48);
+    door_reject_detour(object, NULL, blocker);
+    CHECK(doorInversions == 1 && door_samples(&leaf, 1, 0) == 1 && !leaf.blocked);
+    CHECK(game_doors(&leaf, 1) == 1 && leaf.world[11] == 96.25f && leaf.playerPush == 1);
+    CHECK(leaf.blocked && leaf.blocked->actor == blocker &&
+          leaf.blocked->accepted[11] == 96.25f && leaf.blocked->attempted[11] == 97);
+    CHECK(game_doors(&leaf, 1) == 1 && !leaf.blocked && !leaf.playerPush);
+    object[kDoorReverse] = 0;
+    door_commands(&sender, list, args);
+    door_reject_detour(object, NULL, player);
+    CHECK(doorInversions == 2 && game_doors(&leaf, 1) == 1 && !leaf.blocked && !leaf.playerPush);
+    object[kDoorReverse] = 0;
+    door_commands(&sender, list, args);
+    door_reject_detour(object, NULL, blocker);
+    ++*(unsigned*)(blocker + kIdOff);
+    CHECK(doorInversions == 3 && game_doors(&leaf, 1) == 1 && !leaf.blocked && !leaf.playerPush);
+    object[kDoorReverse] = 0;
+    door_reject_detour(object, NULL, blocker);
+    CHECK(doorInversions == 4 && game_doors(&leaf, 1) == 1 && !leaf.blocked && !leaf.playerPush);
+    object[kDoorReverse] = 0;
+    memset(args + 1, 0, 4);
+    *(void**)(object + kDoorTrack) = NULL;
+    g_player = NULL;
 }
 
 /* Campaign placements in the two different mesh bases, with the room
@@ -215,23 +639,12 @@ static void door_game_test(void) {
            A geometry query must not consume the collision. */
         memcpy(object[0] + kDoorAcceptedLocal, closed, sizeof closed);
         memcpy(object[0] + kDoorAcceptedFrame, hinge, sizeof hinge);
-        memcpy(object[0] + kDoorLocal, open, sizeof open);
         g_door_reject = invert_test_door;
         doorInversions = 0;
-        door_reject_detour(object[0], NULL, object[1]);
-        CHECK(doorInversions == 1 && door_samples(leaf, 2, 0) == 1 && !leaf[0].blocked);
-        CHECK(game_doors(leaf, 2) == 1 && leaf[0].world[11] == 96.25f);
-        CHECK(leaf[0].blocked && leaf[0].blocked->actor == object[1] &&
-              leaf[0].blocked->accepted[11] == 96.25f && leaf[0].blocked->attempted[11] == 97);
-        CHECK(game_doors(leaf, 2) == 1 && !leaf[0].blocked);
-        g_player = object[1];
-        door_reject_detour(object[0], NULL, object[1]);
-        g_player = NULL;
-        CHECK(doorInversions == 2 && game_doors(leaf, 2) == 1 && !leaf[0].blocked);
-        door_reject_detour(object[0], NULL, object[1]);
-        ++*(unsigned*)(object[1] + kIdOff);
-        CHECK(doorInversions == 3 && game_doors(leaf, 2) == 1 && !leaf[0].blocked);
+        door_trigger_test(object[0], object[1], open);
         g_door_reject = NULL;
+        if (!failed)
+            puts("player door trigger, script takeover, rollback and reload tests ok");
         memcpy(object[0] + kDoorLocal, open, sizeof open);
         CHECK(game_doors(leaf, 2) == 1 && leaf[0].world[9] == 1.75f && leaf[0].world[11] == 97);
         *(const char**)(object[0] + kDoorName) = "::cr::swing_door_dummy2::switch.DO";

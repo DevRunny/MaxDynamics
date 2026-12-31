@@ -53,15 +53,7 @@ struct RestContacts final : CollideShapeCollector {
             full = true;
     }
 
-    Vec3 correction() const {
-        Vec3 move = Vec3::sZero();
-        if (full)
-            return move;
-        for (int i = 0; i < count; ++i) {
-            const Plane& p = planes[i];
-            if (p.depth > 0.003f)
-                move += p.normal * max(0.0f, min(0.020f, p.depth - 0.002f) - move.Dot(p.normal));
-        }
+    Vec3 allowed(Vec3Arg move) const {
         float scale = 1;
         for (int i = 0; i < count; ++i) {
             float into = -move.Dot(planes[i].normal);
@@ -69,6 +61,31 @@ struct RestContacts final : CollideShapeCollector {
                 scale = min(scale, max(0.0f, 0.002f - planes[i].depth) / into);
         }
         return move * min(scale, 0.028f / max(0.028f, move.Length()));
+    }
+
+    Vec3 correction() const {
+        Vec3 move = Vec3::sZero();
+        if (full)
+            return move;
+        float rise = 0;
+        for (int i = 0; i < count; ++i) {
+            const Plane& p = planes[i];
+            if (p.depth <= 0.003f)
+                continue;
+            float distance = min(0.020f, p.depth - 0.002f);
+            move += p.normal * max(0.0f, distance - move.Dot(p.normal));
+            if (p.normal.GetY() > .995f)
+                rise = max(rise, distance);
+        }
+        Vec3 result = allowed(move);
+        // Opposite faces of a jamb can forbid all sideways motion while
+        // still leaving room above. Check the ceiling on the vertical path.
+        if (rise > result.GetY() && rise > 0) {
+            Vec3 up = allowed(Vec3(0, rise, 0));
+            if (up.GetY() > result.GetY())
+                return up;
+        }
+        return result;
     }
 };
 
@@ -88,6 +105,14 @@ Vec3 rest_correction(const Doll& d) {
     return contacts.correction();
 }
 
+void shift_corpse(Doll& d, Vec3Arg delta) {
+    BodyInterface& bi = g_world->GetBodyInterface();
+    for (BodyID id : d.body)
+        if (!id.IsInvalid())
+            bi.SetPosition(id, bi.GetPosition(id) + delta, EActivation::DontActivate);
+    d.last += delta;
+}
+
 void settle_corpse(Doll& d) {
     // Sample once per transition to sleep and ease the correction in over
     // 0.1 seconds. A new hit cancels it at the very next physics step.
@@ -101,9 +126,5 @@ void settle_corpse(Doll& d) {
         return;
     }
     ++d.rest_steps;
-    BodyInterface& bi = g_world->GetBodyInterface();
-    for (BodyID id : d.body)
-        if (!id.IsInvalid())
-            bi.SetPosition(id, bi.GetPosition(id) + d.rest_step, EActivation::DontActivate);
-    d.last += d.rest_step;
+    shift_corpse(d, d.rest_step);
 }
