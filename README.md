@@ -13,12 +13,13 @@ animation data when you switch levels. These changes apply automatically.
 
 ## Install
 
-1. If you use dgVoodoo or DXVK, rename its `d3d8.dll` to
+1. If you use D3D8to9, dgVoodoo or DXVK, rename its `d3d8.dll` to
    `d3d8.MaxDynamics-backup.dll`. Keep any existing backup safe.
 2. Extract `MaxDynamics-*.zip` into the folder that contains `maxpayne.exe`.
    Install MaxDynamics after other fixes.
 
-Other mods that use `d3d8.dll` are incompatible. To update MaxDynamics,
+Keep the wrapper's other files in place. MaxDynamics loads one graphics
+wrapper. Other mods that use `d3d8.dll` are incompatible. To update MaxDynamics,
 replace only its `d3d8.dll`. To uninstall it, delete that file and restore
 your graphics wrapper's original filename.
 
@@ -75,7 +76,8 @@ enemy still holds it.
 
 To [report a problem](https://github.com/DevRunny/MaxDynamics/issues),
 turn on **General > Logging** and reproduce the problem.
-Attach `MaxDynamics.log` to the issue.
+Attach `MaxDynamics.log` to the issue. For startup crashes, set `Enabled=1`
+under `[Log]` in `MaxDynamics.ini` before starting the game.
 
 ## Build
 

@@ -19,6 +19,7 @@ typedef struct D3D8Proxy {
 
 static HMODULE g_d3d;          /* who does the drawing */
 static const char* g_from;     /* its file name, for the log */
+static const char* g_backend = "system";
 static HINSTANCE g_self;
 static void* g_vtbl[16];
 static volatile LONG g_started;
@@ -30,30 +31,50 @@ static const struct { const wchar_t* file; const char* name; } kSaved[] = {
     { L"d3d8.ragdolls-backup.dll", "d3d8.ragdolls-backup.dll" },
 };
 
-/* Only wrappers that draw are chained. Another mod that also comes as d3d8.dll
-   would hook the same game, so it stays unused. */
-static int is_wrapper(const wchar_t* path) {
-    static const wchar_t* const kKeys[] = { L"ProductName", L"FileDescription" };
+static const wchar_t* version_text(void* info, const WORD* language, const wchar_t* field) {
+    wchar_t key[80];
+    wchar_t* value;
+    UINT length;
+    wsprintfW(key, L"\\StringFileInfo\\%04x%04x\\%s", language[0], language[1], field);
+    if (!VerQueryValueW(info, key, (void**)&value, &length) || !length || !value || value[length - 1])
+        return L"";
+    return value;
+}
+
+/* crosire's d3d8to9 is labelled ReShade. ReShade alone also describes
+   other DLLs, so require the wrapper's own description and original name. */
+static const char* wrapper_type(void* info, const WORD* language) {
+    const wchar_t* product = version_text(info, language, L"ProductName");
+    const wchar_t* description = version_text(info, language, L"FileDescription");
+    if (wcsstr(product, L"dgVoodoo") || wcsstr(description, L"dgVoodoo"))
+        return "dgVoodoo";
+    if (wcsstr(product, L"DXVK") || wcsstr(description, L"DXVK"))
+        return "DXVK";
+    if (!_wcsicmp(description, L"d3d8to9") && !_wcsicmp(product, L"ReShade") &&
+        !_wcsicmp(version_text(info, language, L"CompanyName"), L"crosire") &&
+        !_wcsicmp(version_text(info, language, L"OriginalFilename"), L"d3d8.dll"))
+        return "D3D8to9";
+    return NULL;
+}
+
+/* Check the version resource before loading code. Other d3d8 mods can
+   install their own game hooks as soon as the DLL is loaded. */
+static const char* identify_wrapper(const wchar_t* path) {
     DWORD unused = 0;
     DWORD size = GetFileVersionInfoSizeW(path, &unused);
     void* info;
     WORD* language;
     UINT length;
-    int found = 0, i;
+    const char* found = NULL;
     if (!size)
-        return 0;
+        return NULL;
     info = HeapAlloc(GetProcessHeap(), 0, size);
     if (!info)
-        return 0;
+        return NULL;
     if (GetFileVersionInfoW(path, 0, size, info)
         && VerQueryValueW(info, L"\\VarFileInfo\\Translation", (void**)&language, &length) && length >= 4) {
-        for (i = 0; i < 2 && !found; i++) {
-            wchar_t key[80];
-            wchar_t* value;
-            wsprintfW(key, L"\\StringFileInfo\\%04x%04x\\%s", language[0], language[1], kKeys[i]);
-            if (VerQueryValueW(info, key, (void**)&value, &length) && length)
-                found = wcsstr(value, L"dgVoodoo") != NULL || wcsstr(value, L"DXVK") != NULL;
-        }
+        for (UINT i = 0; i < length / 4 && !found; i++)
+            found = wrapper_type(info, language + i * 2);
     }
     HeapFree(GetProcessHeap(), 0, info);
     return found;
@@ -80,14 +101,29 @@ static HMODULE saved_wrapper(void) {
         return NULL;
     for (i = 0; i < (int)(sizeof kSaved / sizeof kSaved[0]); i++) {
         HMODULE found;
+        const char* backend;
         wcscpy_s(name + 1, MAX_PATH - (name + 1 - path), kSaved[i].file);
-        if (!is_wrapper(path))
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
             continue;
-        found = LoadLibraryW(path);
-        if (found) {
-            g_from = kSaved[i].name;
-            return found;
+        backend = identify_wrapper(path);
+        if (!backend) {
+            game_log("graphics: skipping %s (unrecognized wrapper)", kSaved[i].name);
+            continue;
         }
+        game_log("graphics: loading %s (%s)", kSaved[i].name, backend);
+        found = LoadLibraryW(path);
+        if (!found) {
+            game_log("graphics: %s failed to load, error %lu", kSaved[i].name, GetLastError());
+            continue;
+        }
+        if (!GetProcAddress(found, "Direct3DCreate8")) {
+            game_log("graphics: %s has no Direct3DCreate8", kSaved[i].name);
+            FreeLibrary(found);
+            continue;
+        }
+        g_from = kSaved[i].name;
+        g_backend = backend;
+        return found;
     }
     return NULL;
 }
@@ -99,6 +135,8 @@ static int load_d3d(void) {
     if (!g_d3d) {
         g_d3d = system_d3d();
         g_from = "system";
+        if (!g_d3d)
+            game_log("graphics: system d3d8.dll failed to load, error %lu", GetLastError());
     }
     return g_d3d != NULL;
 }
@@ -275,16 +313,23 @@ void* WINAPI Direct3DCreate8(UINT sdk) {
     boot_once();
     if (!load_d3d())
         return NULL;
+    game_graphics(g_backend);
     real = create_from(g_d3d, sdk);
     if (!real && strcmp(g_from, "system") != 0) {
         game_log("graphics: %s gave no Direct3D", g_from);
+        g_from = g_backend = "system";
+        game_graphics(g_backend);
         g_d3d = system_d3d();
-        g_from = "system";
         real = g_d3d ? create_from(g_d3d, sdk) : NULL;
     }
-    game_log("graphics: %s", g_from);
-    if (!real)
+    if (!real) {
+        game_log("graphics: system Direct3DCreate8 failed, SDK %u", sdk);
         return NULL;
+    }
+    if (!strcmp(g_from, "system"))
+        game_log("graphics: system");
+    else
+        game_log("graphics: %s (%s)", g_from, g_backend);
     init_vtbl();
     proxy = (D3D8Proxy*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *proxy);
     if (!proxy) {

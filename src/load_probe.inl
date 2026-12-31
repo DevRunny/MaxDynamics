@@ -144,13 +144,23 @@ static void texture_open(const void* plan, unsigned char flag) {
     }
 }
 
-static void load_slice(const char* label, LONGLONG now) {
+static LoadRow* load_slice(const char* label, LONGLONG now) {
     LoadTrace* t = &g_load_trace;
     LoadRow* row = load_row(t->stage, kLoadRows, label);
     inner_slice(row->name, now - t->last);
     load_add(row, now - t->last, t->reads.total - t->lastRead);
     t->lastRead = t->reads.total;
     t->last = now;
+    return row;
+}
+
+/* Preserve the last real engine progress call across screen.close and the
+   profiler's synthetic tail. A closed screen can also mean an aborted load. */
+static void load_checkpoint(const char* event) {
+    MEMORYSTATUSEX m = {sizeof m};
+    int available = GlobalMemoryStatusEx(&m) ? (int)(m.ullAvailVirtual >> 20) : -1;
+    game_log("load #%u %s checkpoint=%s last_progress=%s n=%u free_virtual_mib=%d",
+        g_load_trace.serial, g_load_trace.kind, event, g_crash.stage, g_crash.count, available);
 }
 
 /* R_File::load is the buffered reader already hooked for the options menu.
@@ -231,6 +241,7 @@ static void load_report(const char* status, LONGLONG end) {
     int i;
     unsigned id = t->serial;
     g_load_thread = 0;
+    load_checkpoint(status);
     t->haveIO = t->haveIO && GetProcessIoCounters(GetCurrentProcess(), &io);
     game_log("load #%u %s %s screen_ms=%.2f thread_cpu_ms=%.2f present_ms=%.2f process_read_ops=%lld process_read_bytes=%lld",
         id, t->kind, status, load_ms(end - t->start),
@@ -304,6 +315,11 @@ static void __fastcall load_begin(const void* plan, unsigned char flag) {
     memset(&g_inner, 0, sizeof g_inner);
     t->kind = kind;
     t->serial = ++g_load_serial;
+    g_crash.kind = kind;
+    g_crash.stage = "opening";
+    g_crash.count = 0;
+    g_crash.serial = t->serial;
+    load_checkpoint("begin");
     t->haveIO = GetProcessIoCounters(GetCurrentProcess(), &t->io);
     t->cpu = load_cpu();
     t->present = stats_present_ticks();
@@ -322,7 +338,12 @@ static void __fastcall load_progress(const char* label, void* edx, float fractio
         return;
     }
     t->busy = 1;
-    load_slice(label, load_ticks());
+    LoadRow* row = load_slice(label, load_ticks());
+    g_crash.stage = row->name;
+    g_crash.count = row->count;
+    if ((row->count == 1 && (!strcmp(row->name, "MP_GM_LEVEL_INIT4") || !strcmp(row->name, "MP_GM_LOAD1"))) ||
+        ((row->count == 1 || !(row->count % 100)) && !strcmp(row->name, "MP_GM_LEVEL_INIT3")))
+        load_checkpoint("progress");
     g_load_progress(label, edx, fraction);
     load_slice("screen.update", load_ticks());
     t->busy = 0;
@@ -353,7 +374,13 @@ static void __fastcall load_request(void* mode, void* edx) {
     }
     unsigned previous = g_load_serial;
     LONGLONG start = load_ticks();
-    g_load_request(mode, edx);
+    /* A game error dialog can catch the exception above this call. Observe
+       only exceptions escaping the request, never every first-chance throw. */
+    __try {
+        g_load_request(mode, edx);
+    } __except (crash_record("load request exception", GetExceptionInformation())) {
+        /* crash_record always returns EXCEPTION_CONTINUE_SEARCH. */
+    }
     if (g_load_serial == previous + 1 && g_load_trace.start >= start && !g_load_thread)
         game_log("load #%u before_screen_ms=%.2f", g_load_serial, load_ms(g_load_trace.start - start));
 }

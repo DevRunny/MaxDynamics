@@ -45,9 +45,10 @@ steps 3 and 4.
 1. Close the game.
 2. Open the game folder, the one with maxpayne.exe. In Steam, right-click
    Max Payne and choose Manage > Browse local files.
-3. If a graphics wrapper such as dgVoodoo or DXVK already provides
+3. If you use D3D8to9, dgVoodoo or DXVK and it already provides
    d3d8.dll, rename it to d3d8.MaxDynamics-backup.dll. Move any existing
-   backup of the same name somewhere safe first.
+   backup of the same name somewhere safe first. Keep the wrapper's
+   other files in place. MaxDynamics loads one graphics wrapper.
 4. Copy d3d8.dll from this archive into the game folder.
 
 Start the game. No other fix or mod is needed.
@@ -327,6 +328,8 @@ to that folder.
 
 Turn on General > Logging and reproduce the problem. For startup issues,
 set Enabled=1 under [Log] in MaxDynamics.ini before launching the game.
+The log shows the graphics wrapper, loading progress and free virtual
+address space. It can also record the exception code and module offset.
 Attach MaxDynamics.log to your report and describe what happened.
 
 The licence texts are in MaxDynamics-licenses.txt.

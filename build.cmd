@@ -86,6 +86,10 @@ if not "%ERRORLEVEL%"=="0" exit /b 1
 rem The game has no frame rate limit of its own here: the same scenes at 144.
 build\ragdoll_test.exe 144
 if not "%ERRORLEVEL%"=="0" exit /b 1
+cl %CLFLAGS% %INCLUDES% src\wrapper_test.c /Fo:build\wrapper_test.obj /Fe:build\wrapper_test.exe /link user32.lib version.lib
+if errorlevel 1 exit /b 1
+build\wrapper_test.exe
+if errorlevel 1 exit /b 1
 cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:build\proxy_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
 if exist d3d8.lib del d3d8.lib
@@ -117,6 +121,7 @@ if exist MaxDynamics.log exit /b 1
 copy /y original.ini MaxDynamics.ini >nul || exit /b 1
 .\maxpayne.exe --settings || exit /b 1
 findstr /c:"MaxRagdolls.ini is ignored" MaxDynamics.log >nul || exit /b 1
+findstr /c:"diagnostics: crash log ready, large_address_aware=" MaxDynamics.log >nul || exit /b 1
 if exist MaxRagdolls.log exit /b 1
 fc /b original.ini MaxRagdolls.ini >nul || exit /b 1
 fc /b original.ini MaxDynamics.ini >nul || exit /b 1

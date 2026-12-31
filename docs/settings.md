@@ -255,3 +255,8 @@ animation short.
 Turn on **General > Logging** and reproduce the problem. Attach `MaxDynamics.log`
 from the game folder to your [report on GitHub](https://github.com/DevRunny/MaxDynamics/issues).
 For problems during startup, set `Enabled=1` in `[Log]` before launching the game.
+
+The log shows which graphics wrapper loaded, the last loading stage and
+how much virtual address space was free. If MaxDynamics sees an unhandled
+exception, it records the error code, fault address and module offset when
+available. The log stays on your computer.

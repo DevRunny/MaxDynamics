@@ -24,6 +24,7 @@ struct GameSkeleton {
 };
 
 void game_boot(void);
+void game_graphics(const char* backend);
 void game_log(const char* fmt, ...);
 
 int game_skeleton(void* character, struct GameSkeleton* out);

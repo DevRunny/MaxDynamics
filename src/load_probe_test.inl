@@ -56,6 +56,81 @@ static void __fastcall test_load_request(void* mode, void* edx) {
     load_end();
 }
 
+static void __fastcall test_request_error(void* mode, void* edx) {
+    /* A decoder can catch a recoverable error before the request returns. */
+    __try {
+        RaiseException(0xe0011106u, 0, 0, NULL);
+    } __except (GetExceptionCode() == 0xe0011106u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+    RaiseException(0xe0011105u, 0, 0, NULL);
+}
+
+static void __fastcall test_object_progress(const char* label, void* edx, float fraction) {}
+
+static EXCEPTION_POINTERS* test_forwarded;
+static LONG WINAPI test_prior_filter(EXCEPTION_POINTERS* info) {
+    test_forwarded = info;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static LONG WINAPI test_later_filter(EXCEPTION_POINTERS* info) {
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void test_crash_log(void) {
+    char log[8192] = {0};
+    DWORD got;
+    EXCEPTION_RECORD fault = {0};
+    EXCEPTION_POINTERS info = { &fault, NULL };
+    fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    fault.ExceptionAddress = (void*)test_crash_log;
+    fault.NumberParameters = 2;
+    fault.ExceptionInformation[0] = 1;
+    fault.ExceptionInformation[1] = 0x1234;
+    CHECK(large_address_flag(NULL) == -1 && large_address_flag(image) == -1);
+    CHECK(large_address_flag((const BYTE*)GetModuleHandleW(NULL)) >= 0);
+    LPTOP_LEVEL_EXCEPTION_FILTER original = SetUnhandledExceptionFilter(test_prior_filter);
+    crash_open(g_log);
+    CHECK(!g_crash.output && !g_crash.installed); /* unpinned test host */
+    g_crash.pinned = TRUE;
+    crash_open(g_log);
+    CHECK(g_crash.output && g_crash.previous == test_prior_filter);
+    game_graphics("D3D8to9");
+    g_load_progress = test_object_progress;
+    SetFilePointer(g_log, 0, NULL, FILE_BEGIN);
+    SetEndOfFile(g_log);
+    load_begin(image + 0x46c898, 1);
+    for (int i = 0; i < 302; ++i)
+        load_progress("MP_GM_LEVEL_INIT3", image, .5f);
+    load_end();
+    CHECK(!load_active() && g_crash.count == 302 && !strcmp(g_crash.stage, "MP_GM_LEVEL_INIT3"));
+    g_load_request = test_request_error;
+    __try {
+        load_request(image, NULL);
+        CHECK(0);
+    } __except (GetExceptionCode() == 0xe0011105u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+    SetLastError(456);
+    CHECK(crash_filter(&info) == EXCEPTION_CONTINUE_EXECUTION);
+    CHECK(GetLastError() == 456 && test_forwarded == &info);
+    CHECK(SetUnhandledExceptionFilter(test_later_filter) == crash_filter);
+    crash_close();
+    DWORD end = GetFileSize(g_log, NULL);
+    test_forwarded = NULL;
+    CHECK(crash_filter(&info) == EXCEPTION_CONTINUE_EXECUTION && test_forwarded == &info);
+    CHECK(!g_crash.output && GetFileSize(g_log, NULL) == end);
+    crash_open(g_log);
+    CHECK(g_crash.output && SetUnhandledExceptionFilter(original) == test_later_filter);
+    crash_close();
+    SetFilePointer(g_log, 0, NULL, FILE_BEGIN);
+    CHECK(ReadFile(g_log, log, sizeof log - 1, &got, NULL));
+    CHECK(strstr(log, "checkpoint=closed last_progress=MP_GM_LEVEL_INIT3 n=302 free_virtual_mib="));
+    CHECK(strstr(log, "load request exception") && strstr(log, "code=0xE0011105"));
+    const char* report = strstr(log, "unhandled exception");
+    CHECK(report && strstr(report, "code=0xC0000005") && strstr(report, "module=weapon_test.exe offset=0x") &&
+        strstr(report, "write=0x00001234 graphics=D3D8to9") && strstr(report, "last_progress=MP_GM_LEVEL_INIT3 n=302"));
+    CHECK(!strchr(log, '\\') && !strstr(log, "0xE0011106"));
+    if (!failed) puts("crash logging, interrupted map, module offsets and filter chaining test ok");
+}
+
 static HRESULT WINAPI test_filter(void* texture, const void* palette, UINT level, DWORD filter) {
     CHECK(texture == image && palette == image + 4 && level == 3 && filter == 5);
     return S_FALSE;
@@ -204,6 +279,7 @@ static void load_probe_test(const wchar_t* folder, const wchar_t* ini) {
     load_end();
     CHECK(!load_active() && !texture_active());
     if (!failed) puts("map load cancellation and recovery test ok");
+    test_crash_log();
     CloseHandle(g_log);
     g_log = INVALID_HANDLE_VALUE;
     g_base = old;

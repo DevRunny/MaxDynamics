@@ -401,6 +401,8 @@ static struct Model {
     DWORD tick;
 } g_model[kModels];
 
+#include "crash_log.inl"
+
 void game_log(const char* fmt, ...) {
     char line[1200];
     char text[1000];
@@ -424,6 +426,7 @@ void game_log(const char* fmt, ...) {
             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (g_log == INVALID_HANDLE_VALUE)
             return;
+        crash_open(g_log);
     }
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
@@ -431,8 +434,27 @@ void game_log(const char* fmt, ...) {
     GetLocalTime(&st);
     n = snprintf(line, sizeof line, "%02u:%02u:%02u %s\r\n",
         st.wHour, st.wMinute, st.wSecond, text);
-    if (n > 0)
+    if (n > 0 && n < (int)sizeof line)
         WriteFile(g_log, line, (DWORD)n, &wrote, NULL);
+}
+
+static int large_address_flag(const BYTE* base) {
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS nt;
+    if (!base || !rd(base, &dos, sizeof dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < (LONG)sizeof dos || dos.e_lfanew > 0x100000 ||
+        !rd(base + dos.e_lfanew, &nt, sizeof nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+        return -1;
+    return !!(nt.FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE);
+}
+
+static void log_session(void) {
+    if (!config_log()) return;
+    game_log("MaxDynamics %s, build %s %s", MAXDYNAMICS_VERSION, __DATE__, __TIME__);
+    game_log("diagnostics: crash log %s, large_address_aware=%d graphics=%s",
+        g_crash.output ? "ready" : "unavailable",
+        large_address_flag((const BYTE*)GetModuleHandleW(NULL)),
+        g_crash.backend ? g_crash.backend : "initializing");
 }
 
 static void reset_jumps(void) {
@@ -3335,7 +3357,10 @@ static void game_menu_changed(int id) {
     switch (id) {
     case MENU_LOG:
         stats_reset();
-        if (!config_log() && g_log != INVALID_HANDLE_VALUE) {
+        if (config_log()) {
+            log_session();
+        } else if (g_log != INVALID_HANDLE_VALUE) {
+            crash_close();
             CloseHandle(g_log);
             g_log = INVALID_HANDLE_VALUE;
         }
@@ -3556,7 +3581,8 @@ void game_boot(void) {
         wcscpy_s(name, MAX_PATH - (name - exe), ini);
         config_load(exe);
     }
-    game_log("MaxDynamics %s, build %s %s", MAXDYNAMICS_VERSION, __DATE__, __TIME__);
+    g_crash.pinned = pinned;
+    log_session();
     game_log("MaxRagdolls is now MaxDynamics. Only MaxDynamics.ini is used. MaxRagdolls.ini is ignored.");
     fix_jpeg();
     install_hooks(pinned);
