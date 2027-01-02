@@ -2,9 +2,19 @@
 
 [Русский](settings.ru.md)
 
-Pause the game and open **Options > MaxDynamics**. All 54 settings are
+Pause the game and open **Options > MaxDynamics**. All 55 settings are
 built into the game's menu. Changes take effect without a restart and
 save automatically to `MaxDynamics.ini` next to `maxpayne.exe`.
+
+All 23 sliders show the current setting in parentheses on the right.
+The value updates when you drag the marker or use the arrow keys.
+For example, All weapons shows `(2.5)` at its default setting. Workers
+shows `(Auto)` when the game chooses the number of physics workers.
+
+Right-click a slider's marker or track, or a toggle's icon or name, to
+restore the default for that setting. The change saves immediately.
+Holding the button while moving across other settings leaves them unchanged.
+To reset a locked option, first enable the settings it depends on.
 
 | Page | Settings |
 | --- | --- |
@@ -13,7 +23,7 @@ save automatically to `MaxDynamics.ini` next to `maxpayne.exe`.
 | Bosses | Bullet knockdown requires Hit reactions. Blast knockdown uses Blasts vs foes and Props vs foes. Disarm requires Weapon physics. |
 | Shoot dodge | Turn on Wall impacts for Active ragdoll. Dive height and Prone fire work independently. |
 | Knockdowns | The Knockdowns switch controls all six options. Grenade hit requires Body contact. Blasts vs foes, Blasts vs Max, Props vs foes and Props vs Max work independently of Body contact. |
-| Bodies | Weight, Gravity, Blast time, Burn time. |
+| Bodies | Weight, Gravity, Blast time, Burn time, [Wounds](#wounds). |
 | Impulse | Impulse, All weapons, Lead pipe, Baseball bat, Beretta, Dual Berettas, Desert Eagle, Sawed-off, Pump shotgun, Jackhammer. |
 | Impulse > More weapons | Ingram, Dual Ingrams, Colt Commando, Sniper rifle, Grenade, M79, Molotov. |
 | General | Jump height, High FPS fix, Workers, Logging. |
@@ -38,6 +48,7 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[Impulse]` | weapon name | `1.0` | 0 to 5 | Force multiplier for one weapon. |
 | `[Body]` | `Weight` | `1.0` | 0.2 to 5 | Heavier bodies are harder to move. |
 | `[Body]` | `Gravity` | `1.0` | 0.2 to 3 | Higher values make bodies fall faster. |
+| `[Wounds]` | `Enabled` | `1` | 0 or 1 | Show wounds, bruises, burns, blood trails, pools and bloody footprints. |
 | `[Explosion]` | `AnimationTime` | `0.2` | 0 to 3 s | Length of the death animation after a blast. |
 | `[Molotov]` | `AnimationTime` | `2.5` | 0 to 6 s | Length of the burning animation. |
 | `[WeaponPhysics]` | `Enabled` | `0` | 0 or 1 | Max can shoot guns out of enemies’ hands. |
@@ -64,6 +75,35 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 | `[PhysicsFixes]` | `JumpHeight` | `1.0` | 0.25 to 2.0 | Height multiplier for normal jumps. |
 | `[PhysicsFixes]` | `ShootDodgeHeight` | `2.0` | 0.25 to 2.0 | Height multiplier for shoot dodges. |
 | `[Log]` | `Enabled` | `0` | 0 or 1 | Writes `MaxDynamics.log` in the game folder. |
+
+## Wounds
+
+In 1.12.0-test28, **Options > MaxDynamics > Bodies > Wounds** controls all wound effects.
+
+The switch is on by default. Turning it off clears all current marks and
+blood trails, and disables the extra wet impact sound of pipe and bat hits on dead bodies.
+Turning it back on enables effects for subsequent hits. Pools can form again under existing bodies.
+
+- Max and enemies leave bloody footprints after stepping in a pool or smear. Each shoe
+  picks up blood separately. New prints fade as the character walks.
+  Turning Wounds off clears the prints and cleans both shoes.
+- On stationary floors, pools grow around the drops where they landed. When a body slides,
+  it pulls the pool into uneven streaks with gaps and scattered drops.
+  The trail breaks when the body leaves the floor. Pools, smears and
+  footprints share the colour of the blood around the wound.
+- Floor blood draws once per view after the last room. A small mask protects the visible aiming dot.
+- Bullet and pellet marks vary with the weapon and distance. Blood spreads
+  through clothes around the hole over six seconds of game time.
+- Pipe and bat hits on exposed skin leave red marks that darken into
+  bruises over eight seconds of game time. The larger marks still produce one thin trickle.
+- Fire leaves dry burns where it touches the body or head.
+  Characters who die from fire always receive a head burn.
+- Blood can keep flowing after death, and new hits can leave marks.
+  Max's face stays clear while he is alive.
+
+In `MaxDynamics.ini`, set `Enabled=1` or `Enabled=0` under `[Wounds]`.
+If the key is missing, wounds are on. Changing the switch saves just this
+key and leaves unrelated sections and comments intact.
 
 ## Enemy reactions and weapons
 
@@ -244,6 +284,20 @@ To disable its push, set `PumpShotgun=0`.
 `Grenade`, `M79`, `Sniper`.
 
 ## Death animations
+
+Living characters and scripted death animations keep their native shadows.
+Once the first ragdoll pose appears, the mod restores that pose after each
+animation update. With **Character Shadows** enabled, shadows follow the
+head, torso and limbs across the floor. Their direction follows the first
+suitable light in the game's priority list for the model. The farther a
+part rises off the floor, the farther its shadow moves and the more it
+fades. A contact shadow remains under the body in ambient light.
+These shadows work with **Wounds** off.
+
+When a ragdoll hits the floor, the mod requests the original landing effect
+at the impact point. The game selects the effect for the surface. A body
+sliding across the floor does not trigger a second puff. This works even
+when weapon physics, character shadows and wound effects are off.
 
 `AnimationTime` sets how many seconds the animation plays before ragdoll
 physics takes over. Set it separately in `[Explosion]` and `[Molotov]`.

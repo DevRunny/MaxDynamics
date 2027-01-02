@@ -25,9 +25,13 @@ your graphics wrapper's original filename.
 
 ## In-game settings
 
-Pause the game and open **Options > MaxDynamics**. All 54 settings are
+Pause the game and open **Options > MaxDynamics**. All 55 settings are
 part of the game's own menu. Changes take effect without a restart and
 save automatically to `MaxDynamics.ini`.
+Each slider shows its current value in parentheses on the right. The
+number updates as you move the slider. Workers shows `(Auto)` in automatic mode.
+Right-click a slider, a toggle icon or a toggle's name to restore that
+setting's default. Locked options keep their saved values.
 
 You can also edit `MaxDynamics.ini` next to `maxpayne.exe` while the game
 is closed. The mod creates it on first launch.
@@ -46,6 +50,7 @@ To try the combat features, start with **Enemies > Hit reactions** and
 | Shoot dodge | Wall impacts | Max braces against walls and furniture during a shoot dodge. Turn on Active ragdoll here to simulate the impact through his joints. |
 | Shoot dodge | Prone fire | Hold fire as Max lands to keep shooting from the ground. Release fire or press a movement key to stand up. |
 | Knockdowns | Body contact | Max can knock enemies over during a jump, roll or shoot dodge. The impact deals no damage. |
+| Bodies | Wounds | Show wounds, blood pools and bloody footprints. Play an extra sound on melee hits to dead bodies. |
 
 **Wall impacts** and **Body contact** work together. Max can knock an enemy
 down and rebound off a wall in the same dive. Turning off **Knockdowns**
@@ -61,6 +66,60 @@ Enable weapon physics too and Max can pick up a gun while the falling
 enemy still holds it.
 
 [All settings](docs/settings.md) · [Все настройки](docs/settings.ru.md)
+
+## Ragdoll shadows and landing effects
+
+With **Character Shadows** enabled, the head, torso and limbs cast soft
+shadows away from the main light on the model. A contact shadow stays
+under the body even in rooms with only ambient lighting. This works
+with **Wounds** off. In test25 the shadows are slightly darker with a
+narrower soft edge.
+
+The first body impact triggers the game's landing effect at the point
+of contact. Later cues from the same death animation are skipped. Steps,
+jumps and rolls keep their usual effects.
+
+## Wounds
+
+In **1.12.0-test28**, use **Options > MaxDynamics > Bodies > Wounds** to show or
+hide wounds on enemies and Max. The switch is on by default. Turning the switch
+off clears current marks and stops the extra impact sound. Turning it
+back on enables effects for new hits and lets pools form under grounded bodies.
+
+The switch saves to `[Wounds]` in `MaxDynamics.ini` as `Enabled=1` or
+`Enabled=0`. If this key is missing, wounds are on by default.
+
+- When Max or an enemy steps in a pool or a smear, the wet shoe leaves tread marks.
+  Each new print is lighter. Stepping in blood again replenishes that sole.
+  The original snow prints and footstep sounds still work.
+- Drops stay where they land. The pool spreads at different speeds along
+  its edge and covers each drop as it reaches it.
+- Floor blood draws once the last room is complete. A small mask protects
+  the centre dot while the crosshair is visible.
+- Pools, smears and footprints take their colour from the blood around
+  wounds. A sliding body draws the pool into uneven bands that separate
+  and merge, leaving fine streaks and drops along the path. Blood can
+  pool again at the end of the trail.
+- The renderer generates the brushes in memory. Unidentified rounds use
+  the three Beretta patterns and keep their own size and range scaling.
+- Bullet and pellet marks vary with the weapon and range. Blood follows
+  the surface as the character moves. Fabric absorbs the blood over six
+  seconds of game time. The hole itself keeps its size.
+- Old trails make room for incoming rounds in long firefights. If the
+  remaining marks fill the entire history, the oldest complete marks
+  leave first. Closely spaced shots can overlap.
+- A lead pipe or bat leaves a red scrape on exposed skin that gradually
+  darkens into a bruise over eight seconds. Both stages are twice as wide
+  and tall as in test12. The trickle keeps its size. A strike on a dead body also
+  requests a wet impact sound, even through clothing.
+- Burns follow contact on the head and body. Fire on the face covers the
+  forehead, cheeks and chin. Dying from fire always leaves a head burn,
+  even when the flames only reached a limb. Explosions leave soot and
+  fragment cuts. Dead bodies can receive new marks.
+- Max's face stays clear until death. Existing animations, mesh geometry
+  and gameplay damage remain unchanged. Loading a save clears the marks.
+
+[Settings and defaults](docs/settings.md)
 
 ## Known issues
 

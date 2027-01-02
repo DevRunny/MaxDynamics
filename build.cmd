@@ -39,13 +39,33 @@ if exist build\mod rmdir /s /q build\mod
 mkdir build\mod
 cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c src\menu_script.c src\menu_settings.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp src\dive.cpp src\knockdown.cpp /Fo:build\mod\
+cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp src\dive.cpp src\knockdown.cpp src\wounds.cpp src\body_mesh.cpp src\body_atlas.cpp src\body_skin.cpp src\body_render.cpp src\body_sim.cpp src\body_pool.cpp src\body_drag.cpp src\step_floor.cpp src\body_steps.cpp /Fo:build\mod\
 if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% /c third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde32.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
 rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
 if errorlevel 1 exit /b 1
 link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib build\jpeg111\native\jpeg-static.lib user32.lib version.lib
+if errorlevel 1 exit /b 1
+set SIMOBJS=build\mod\body_mesh.obj build\mod\body_atlas.obj build\mod\body_skin.obj build\mod\body_sim.obj build\mod\body_pool.obj build\mod\body_drag.obj
+set HOOKOBJS=build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj
+for %%T in (body_mesh body_skin body_atlas body_sim body_pool) do (
+    cl %CLFLAGS% %INCLUDES% src\%%T_test.cpp %SIMOBJS% %HOOKOBJS% build\mod\config.obj build\mod\menu_settings.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+    build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+)
+rem StepFloor needs a scene geometry callback supplied by these fixtures.
+set SIMOBJS=%SIMOBJS% build\mod\step_floor.obj build\mod\body_steps.obj
+for %%T in (step_floor body_steps wounds) do (
+    cl %CLFLAGS% %INCLUDES% src\%%T_test.cpp %SIMOBJS% %HOOKOBJS% build\mod\config.obj build\mod\menu_settings.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+    build\%%T_test.exe
+    if errorlevel 1 exit /b 1
+)
+cl %CLFLAGS% %INCLUDES% src\body_render_test.cpp build\mod\body_render.obj build\mod\body_drag.obj build\mod\d3d8.res /Fo:build\body_render_test.obj /Fe:build\body_render_test.exe /link user32.lib
+if errorlevel 1 exit /b 1
+build\body_render_test.exe
 if errorlevel 1 exit /b 1
 for %%T in (menu_config menu_script menu_controls) do (
     cl %CLFLAGS% %INCLUDES% src\%%T_test.c build\mod\config.obj build\mod\menu_settings.obj build\mod\menu_script.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
@@ -62,6 +82,8 @@ if errorlevel 1 exit /b 1
 rem Start the weapon scenarios in independent worlds. Jolt reuses body IDs
 rem and the previous scene's fractional time step affects the next drop.
 for %%F in (25 30 60 144) do (
+    build\ragdoll_test.exe %%F wounds
+    if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F corpse-contact
     if errorlevel 1 exit /b 1
     build\ragdoll_test.exe %%F cabs

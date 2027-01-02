@@ -94,13 +94,14 @@ static const struct SettingCase {
     { MENU_DISARM_COLT, "DisarmWeapons", "ColtCommando", 0, "1" },
     { MENU_DISARM_JACKHAMMER, "DisarmWeapons", "Jackhammer", 0, "1" },
     { MENU_DISARM_SNIPER, "DisarmWeapons", "Sniper", 1, "0" },
+    { MENU_WOUNDS_MASTER, "Wounds", "Enabled", 1, "0" },
 };
 
 static int all_settings(void) {
     char expected[256];
     int id = MENU_FIRST;
     const char legacy[] = "; history\n[Other]\nEnabled=0\n";
-    CHECK(sizeof cases / sizeof cases[0] == MENU_END - MENU_FIRST);
+    CHECK(sizeof cases / sizeof cases[0] == MENU_VISIBLE_END - MENU_FIRST);
     CHECK(DeleteFileW(path));
     config_load(path);
     CHECK(MENU_IMPULSE_ENABLED == 140 && GetPrivateProfileIntW(L"Impulse", L"Enabled", -1, path) == 1);
@@ -108,13 +109,26 @@ static int all_settings(void) {
     CHECK(GetPrivateProfileIntW(L"Bosses", L"BulletKnockdowns", -1, path) == 0);
     CHECK(GetPrivateProfileIntW(L"Bosses", L"Disarm", -1, path) == 0);
     CHECK(GetPrivateProfileIntW(L"Bosses", L"BlastKnockdowns", -1, path) == 1);
-    for (id = MENU_FIRST; id < MENU_END; ++id) {
+    CHECK(MENU_WOUNDS_MASTER == 155 && MENU_WOUNDS_CORPSES == 164);
+    CHECK(MENU_WOUNDS_ENEMIES == 165 && MENU_WOUNDS_CORPSE_FLOW == 174);
+    CHECK(MENU_WOUNDS_BULLET_RANGE == 175 && MENU_WOUNDS_HEAVY_BLEED == 176 && MENU_WOUNDS_RICHER_BLOOD == 177);
+    CHECK(MENU_WOUNDS_SOAK == 178 && MENU_WOUNDS_STRONG_BURNS == 179);
+    CHECK(MENU_WOUNDS_CORPSE_BURNS == 180 && MENU_WOUNDS_FRESH_BRUISES == 181);
+    CHECK(MENU_WOUNDS_MELEE_SOUND == 182);
+    for (id = MENU_FIRST; id < MENU_VISIBLE_END; ++id) {
         const struct SettingCase* entry = &cases[id - MENU_FIRST];
         CHECK(id == entry->id && config_menu_get(id) == entry->initial);
         if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER)
             CHECK(GetPrivateProfileIntW(L"DisarmWeapons", menu_setting(id)->key, -1, path) == (UINT)entry->initial);
+        if (id == MENU_WOUNDS_MASTER) {
+            CHECK(GetPrivateProfileIntW(L"Wounds", L"Enabled", -1, path) == 1);
+            wchar_t keys[64];
+            CHECK(GetPrivateProfileStringW(L"Wounds", NULL, L"", keys, 64, path) == 8);
+            CHECK(!wcscmp(keys, L"Enabled"));
+            CHECK(config_wounds(id) && config_switch_available(id));
+        }
     }
-    for (id = MENU_FIRST; id < MENU_END; ++id) {
+    for (id = MENU_FIRST; id < MENU_VISIBLE_END; ++id) {
         const struct SettingCase* entry = &cases[id - MENU_FIRST];
         float target = strtof(entry->changed, NULL);
         PUT(legacy);
@@ -126,17 +140,17 @@ static int all_settings(void) {
                           legacy, entry->section, entry->key, entry->changed);
         CHECK(n > 0 && matches(expected, (DWORD)n));
         config_load(path);
-        for (int j = MENU_FIRST; j < MENU_END; ++j)
+        for (int j = MENU_FIRST; j < MENU_VISIBLE_END; ++j)
             CHECK(config_menu_get(j) == (j == id ? target : cases[j - MENU_FIRST].initial));
     }
 
     /* All keys in one file, including sections sharing the same key. */
     PUT(legacy);
     config_load(path);
-    for (id = MENU_FIRST; id < MENU_END; ++id)
+    for (id = MENU_FIRST; id < MENU_VISIBLE_END; ++id)
         CHECK(config_menu_set(id, strtof(cases[id - MENU_FIRST].changed, NULL)));
     config_load(path);
-    for (id = MENU_FIRST; id < MENU_END; ++id)
+    for (id = MENU_FIRST; id < MENU_VISIBLE_END; ++id)
         CHECK(config_menu_get(id) == strtof(cases[id - MENU_FIRST].changed, NULL));
     CHECK(config_log() && !config_high_fps_fix() && config_workers() == 2);
     CHECK(config_jump_height(0) == .875f && config_jump_height(1) == 1.75f);
@@ -164,6 +178,142 @@ static int all_settings(void) {
     return 1;
 done:
     fprintf(stderr, "setting ID %d\n", id);
+    return 0;
+}
+
+static int wound_settings(void) {
+    PUT("[Other]\nEnabled=0\n");
+    config_load(path);
+    CHECK(!config_wounds(MENU_IMPULSE_ENABLED) && !config_wounds(MENU_END));
+    for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+        CHECK(config_wounds(id));
+    EXPECT("[Other]\nEnabled=0\n");
+
+    /* Only [Wounds] Enabled is public. Foreign keys and sections are
+       ignored on load and survive both insertion and updates. */
+#define EXTRA_KEYS "BulletWounds=0\nMeleeSound=0\n[Other]\nEnabled=0\n"
+    PUT("[Wounds]\n" EXTRA_KEYS);
+    config_load(path);
+    CHECK(config_wounds(MENU_WOUNDS_MASTER) && config_wounds(MENU_WOUNDS_MELEE_SOUND));
+    EXPECT("[Wounds]\n" EXTRA_KEYS);
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 0));
+    EXPECT("[Wounds]\nEnabled=0\n" EXTRA_KEYS);
+    config_load(path);
+    for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+        CHECK(!config_wounds(id));
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 1));
+    EXPECT("[Wounds]\nEnabled=1\n" EXTRA_KEYS);
+    config_load(path);
+    for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+        CHECK(config_wounds(id));
+    for (int id = MENU_VISIBLE_END; id < MENU_END; ++id) {
+        CHECK(!menu_setting(id));
+        CHECK(config_menu_set(id, 0) && !config_menu_get(id));
+    }
+    EXPECT("[Wounds]\nEnabled=1\n" EXTRA_KEYS);
+    config_load(path);
+    for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+        CHECK(config_wounds(id));
+    PUT("\xef\xbb\xbf[Wounds]\n" EXTRA_KEYS);
+    config_load(path);
+    CHECK(config_wounds(MENU_WOUNDS_MASTER));
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 0));
+    EXPECT("\xef\xbb\xbf[Wounds]\nEnabled=0\n" EXTRA_KEYS);
+    config_load(path);
+    CHECK(!config_wounds(MENU_WOUNDS_MASTER));
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 1));
+    EXPECT("\xef\xbb\xbf[Wounds]\nEnabled=1\n" EXTRA_KEYS);
+    config_load(path);
+    CHECK(config_wounds(MENU_WOUNDS_MASTER) && config_wounds(MENU_WOUNDS_BULLETS));
+#undef EXTRA_KEYS
+    PUT("[Wounds]\nEnabled=invalid\n[Other]\nEnabled=0\n");
+    config_load(path);
+    CHECK(config_wounds(MENU_WOUNDS_MASTER));
+    PUT("[Wounds]\nEnabled=0\n[Other]\nEnabled=1\n");
+    config_load(path);
+    CHECK(!config_wounds(MENU_WOUNDS_MASTER));
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 1));
+    EXPECT("[Wounds]\nEnabled=1\n[Other]\nEnabled=1\n");
+
+    /* Internal overrides still let the simulation tests isolate individual effects. */
+    for (int mask = 0; mask < 16; ++mask) {
+        int master = mask & 1, bruises = (mask >> 1) & 1;
+        int trails = (mask >> 2) & 1, melee = (mask >> 3) & 1;
+        CHECK(config_menu_set(MENU_WOUNDS_MASTER, (float)master));
+        CHECK(config_menu_set(MENU_WOUNDS_BRUISES, (float)bruises));
+        CHECK(config_menu_set(MENU_WOUNDS_TRAILS, (float)trails));
+        CHECK(config_menu_set(MENU_WOUNDS_MELEE_BLOOD, (float)melee));
+        CHECK(config_switch_available(MENU_WOUNDS_MASTER));
+        CHECK(config_wounds(MENU_WOUNDS_MASTER) == master);
+        CHECK(config_wounds(MENU_WOUNDS_BRUISES) == (master && bruises));
+        CHECK(config_wounds(MENU_WOUNDS_TRAILS) == (master && trails));
+        CHECK(config_switch_available(MENU_WOUNDS_MELEE_BLOOD) == (master && bruises && trails));
+        CHECK(config_wounds(MENU_WOUNDS_MELEE_BLOOD) == (mask == 15));
+        CHECK(config_menu_get(MENU_WOUNDS_MELEE_BLOOD) == melee);
+        CHECK(config_wounds(MENU_WOUNDS_BULLETS) == master && config_wounds(MENU_WOUNDS_CORPSES) == master);
+        CHECK(config_wounds(MENU_WOUNDS_PIPE) == (master && bruises));
+        CHECK(config_wounds(MENU_WOUNDS_BAT) == (master && bruises));
+        CHECK(config_wounds(MENU_WOUNDS_FRESH_BRUISES) == (master && bruises));
+        CHECK(config_wounds(MENU_WOUNDS_MELEE_SOUND) == master);
+        CHECK(config_wounds(MENU_WOUNDS_CORPSE_FLOW) == (master && trails));
+        CHECK(config_wounds(MENU_WOUNDS_HEAVY_BLEED) == (master && trails));
+        CHECK(config_wounds(MENU_WOUNDS_RICHER_BLOOD) == master);
+        CHECK(config_wounds(MENU_WOUNDS_SOAK) == master && config_wounds(MENU_WOUNDS_STRONG_BURNS) == master);
+    }
+    CHECK(config_menu_set(MENU_WOUNDS_CORPSES, 0) && config_wounds(MENU_WOUNDS_CORPSE_FLOW));
+    CHECK(config_wounds(MENU_WOUNDS_FRESH_BRUISES));
+    CHECK(config_menu_set(MENU_WOUNDS_FRESH_BRUISES, 0));
+    CHECK(!config_wounds(MENU_WOUNDS_FRESH_BRUISES));
+    CHECK(config_wounds(MENU_WOUNDS_PIPE) && config_wounds(MENU_WOUNDS_BAT));
+    CHECK(config_menu_set(MENU_WOUNDS_FRESH_BRUISES, 1));
+    CHECK(config_menu_set(MENU_WOUNDS_CORPSES, 1));
+    for (int mask = 0; mask < 16; ++mask) {
+        int bullet = mask & 1, shotgun = (mask >> 1) & 1;
+        int blast = (mask >> 2) & 1, trails = (mask >> 3) & 1;
+        CHECK(config_menu_set(MENU_WOUNDS_BULLETS, (float)bullet));
+        CHECK(config_menu_set(MENU_WOUNDS_PELLETS, (float)shotgun));
+        CHECK(config_menu_set(MENU_WOUNDS_BLASTS, (float)blast));
+        CHECK(config_menu_set(MENU_WOUNDS_TRAILS, (float)trails));
+        CHECK(config_wounds(MENU_WOUNDS_CALIBER) == bullet);
+        CHECK(config_wounds(MENU_WOUNDS_BULLET_RANGE) == bullet);
+        CHECK(config_wounds(MENU_WOUNDS_RANGE) == shotgun);
+        CHECK(config_wounds(MENU_WOUNDS_SOAK) == (bullet || shotgun));
+        CHECK(config_wounds(MENU_WOUNDS_BULLET_BLOOD) == (bullet && trails));
+        CHECK(config_wounds(MENU_WOUNDS_PELLET_BLOOD) == (shotgun && trails));
+        CHECK(config_wounds(MENU_WOUNDS_BLAST_BLOOD) == (blast && trails));
+        CHECK(config_wounds(MENU_WOUNDS_MELEE_BLOOD) == trails);
+        CHECK(config_wounds(MENU_WOUNDS_CORPSE_FLOW) == trails && config_wounds(MENU_WOUNDS_CORPSES));
+    }
+    CHECK(config_menu_set(MENU_WOUNDS_CALIBER, 0) && config_menu_set(MENU_WOUNDS_RANGE, 0));
+    CHECK(config_wounds(MENU_WOUNDS_BULLET_RANGE));
+    CHECK(config_menu_set(MENU_WOUNDS_BULLET_RANGE, 0) && config_menu_set(MENU_WOUNDS_RANGE, 1));
+    CHECK(!config_wounds(MENU_WOUNDS_BULLET_RANGE) && config_wounds(MENU_WOUNDS_RANGE));
+    CHECK(config_menu_set(MENU_WOUNDS_HEAVY_BLEED, 0) && config_menu_set(MENU_WOUNDS_RICHER_BLOOD, 0));
+    CHECK(!config_wounds(MENU_WOUNDS_HEAVY_BLEED) && !config_wounds(MENU_WOUNDS_RICHER_BLOOD));
+    CHECK(config_wounds(MENU_WOUNDS_TRAILS) && config_wounds(MENU_WOUNDS_BULLET_BLOOD));
+    CHECK(config_menu_set(MENU_WOUNDS_BURNS, 0) && !config_wounds(MENU_WOUNDS_STRONG_BURNS));
+    CHECK(config_menu_get(MENU_WOUNDS_STRONG_BURNS) && config_wounds(MENU_WOUNDS_SOAK));
+    CHECK(config_menu_set(MENU_WOUNDS_BURNS, 1) && config_wounds(MENU_WOUNDS_STRONG_BURNS));
+    for (int mask = 0; mask < 16; ++mask) {
+        CHECK(config_menu_set(MENU_WOUNDS_MASTER, (float)(mask & 1)));
+        CHECK(config_menu_set(MENU_WOUNDS_BURNS, (float)((mask >> 1) & 1)));
+        CHECK(config_menu_set(MENU_WOUNDS_CORPSES, (float)((mask >> 2) & 1)));
+        CHECK(config_menu_set(MENU_WOUNDS_CORPSE_BURNS, (float)((mask >> 3) & 1)));
+        CHECK(config_switch_available(MENU_WOUNDS_CORPSE_BURNS) == ((mask & 7) == 7));
+        CHECK(config_wounds(MENU_WOUNDS_CORPSE_BURNS) == (mask == 15));
+        CHECK(config_menu_get(MENU_WOUNDS_CORPSE_BURNS) == (mask >> 3));
+        CHECK(config_wounds(MENU_WOUNDS_BURNS) == ((mask & 3) == 3));
+        CHECK(config_wounds(MENU_WOUNDS_CORPSES) == ((mask & 5) == 5));
+        CHECK(config_switch_available(MENU_WOUNDS_MELEE_SOUND) == ((mask & 5) == 5));
+        CHECK(config_wounds(MENU_WOUNDS_MELEE_SOUND) == ((mask & 5) == 5));
+    }
+    CHECK(config_menu_set(MENU_WOUNDS_MELEE_SOUND, 0));
+    CHECK(!config_wounds(MENU_WOUNDS_MELEE_SOUND) && config_wounds(MENU_WOUNDS_CORPSES));
+    CHECK(config_wounds(MENU_WOUNDS_PIPE) && config_wounds(MENU_WOUNDS_BAT));
+    CHECK(config_menu_set(MENU_WOUNDS_PIPE, 0) && config_menu_set(MENU_WOUNDS_BAT, 0));
+    CHECK(config_menu_set(MENU_WOUNDS_MELEE_SOUND, 1) && config_wounds(MENU_WOUNDS_MELEE_SOUND));
+    return 1;
+done:
     return 0;
 }
 
@@ -346,6 +496,7 @@ int main(void) {
     if (!length || length >= MAX_PATH || !GetTempFileNameW(build, L"mcf", 0, path))
         return 1;
     CHECK(all_settings());
+    CHECK(wound_settings());
     CHECK(impulse_settings());
     CHECK(disarm_settings());
     CHECK(dependencies());

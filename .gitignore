@@ -1,14 +1,49 @@
-# Built here, not stored.
+# Project output. MinHook ships project files under third_party/minhook/build/.
 /build/
 /dist/
-/d3d8.dll
-/d3d8.exp
-/d3d8.lib
-*.obj
+/*.dll
+/*.asi
+/*.exe
+/*.exp
+/*.lib
+/*.zip
+/*.zip.sha256
+/Deferred-*/
+/Wounds-*.patch
 
-# Written by the game.
+# Local compiler and debugger output.
+*.obj
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.res
+*.tlog
+*.dmp
+*.mdmp
+*.log
+
+# Local settings and backups from the game and installer.
 MaxDynamics.ini
-MaxDynamics.log
-# Local files from previous versions.
 MaxRagdolls.ini
-MaxRagdolls.log
+MaxDynamics-before-*/
+MaxRagdolls-before-*/
+d3d8.MaxDynamics-backup.dll
+d3d8.MaxRagdolls-backup.dll
+d3d8.ragdolls-backup.dll
+
+# Editor, OS and temporary files.
+.vs/
+.idea/
+*.suo
+*.vcxproj.user
+*.VC.db
+*.VC.opendb
+__pycache__/
+*.pyc
+*.tmp
+*.bak
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store

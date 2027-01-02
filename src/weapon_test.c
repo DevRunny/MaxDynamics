@@ -2,16 +2,36 @@
    Link with /Gy and /OPT:REF to omit unused game code. */
 #define game_level_triangles native_level_triangles
 #define ragdoll_bone test_bone
+#define ragdoll_restore_corpse_pose test_corpse_pose
+#define ragdoll_has_corpse_pose test_has_corpse_pose
+#define ragdoll_owns_landing test_owns_landing
+#define ragdoll_area_contacts test_area_contacts
 #define ragdoll_reaction_aim test_aim
 #define ragdoll_reacting test_reacting
 #define ragdoll_downed test_down
 #define ragdoll_dodge_pending test_dodge_pending
 #define ragdoll_dodge_progress test_dodge_progress
 #define policy_on_death test_physical_death
+#define wounds_hit test_wound_hit
+#define wounds_place test_wound_place
+#define wounds_frame test_wound_frame
+#define wounds_disable test_wound_disable
+#define wounds_clear test_wound_clear
+#define wounds_forget test_wound_forget
 #include "game.c"
+#undef wounds_hit
+#undef wounds_place
+#undef wounds_frame
+#undef wounds_disable
+#undef wounds_clear
+#undef wounds_forget
 #undef policy_on_death
 #undef game_level_triangles
 #undef ragdoll_bone
+#undef ragdoll_restore_corpse_pose
+#undef ragdoll_has_corpse_pose
+#undef ragdoll_owns_landing
+#undef ragdoll_area_contacts
 #undef ragdoll_reaction_aim
 #undef ragdoll_reacting
 #undef ragdoll_downed
@@ -1096,6 +1116,79 @@ static void weapon_scene(int id) {
     gun_load_clip(arsenal, 0, 3);
 }
 
+static int physicalCorpse, landingCalls;
+static unsigned char landingMessage[0x60];
+static float landingPoint[3];
+int test_owns_landing(void* character) { return character == actor && physicalCorpse; }
+
+static void __fastcall fake_landing(void* sys, void* edx, void* message, unsigned owner, void* here,
+                                   const float* from, const float* at, const float* axes, void* extra) {
+    CHECK(sys == system_object && here == room && owner == 123 && !extra && !g_request);
+    CHECK(!memcmp(from,at,12) && !memcmp(axes+9,at,12));
+    memcpy(landingMessage,message,sizeof landingMessage);
+    memcpy(landingPoint,at,sizeof landingPoint);
+    ++landingCalls;
+}
+
+static void landing_test(void) {
+    unsigned char table[124*kCharacterStride] = {0}, *entry = table+123*kCharacterStride;
+    unsigned char time[0x1c] = {0}, msg[0x60];
+    const float turn[] = {0,0,-1, 0,1,0, 1,0,0, 12,3,-7};
+    float p[3] = {13,3,-9}, up[3] = {0,1,0}, local[12];
+    int wasReady = g_gun_fire_ready, oldBlood = g_wounds_enabled;
+    struct GunRequest outer = {0};
+    weapon_scene(3);
+    rooms_identity(local);
+    memcpy(g_rooms.frame[0],turn,sizeof turn);
+    *(void**)(actor+kCharacterProjectiles) = system_object;
+    *(void**)(image+kCharacterTable) = table;
+    *(unsigned*)(image+kCharacterCapacity) = 124;
+    *(void**)entry = actor;
+    entry[kCharacterOccupied] = 1;
+    *(void**)time = image+kTimeVtableRva;
+    *(float*)(time+4) = 1.f/60;
+    g_landing_time = time;
+    g_gun_fire_ready = physicalCorpse = 1;
+    g_gun_create = fake_landing;
+    g_weapon_enabled = g_wounds_enabled = 0;
+    g_request = &outer;
+    game_corpse_landed(actor,p,up);
+    CHECK(landingCalls == 1 && g_request == &outer);
+    CHECK(fabsf(landingPoint[0]-2) < .001f && fabsf(landingPoint[1]-.015f) < .001f &&
+          fabsf(landingPoint[2]-1) < .001f);
+    CHECK(!memcmp(time,landingMessage+0x11,sizeof time) && *(int*)(landingMessage+kCreateCount)==1);
+    CHECK(!_stricmp((char*)landingMessage+kCreateName,"dummy_character_land") &&
+          !_stricmp((char*)landingMessage+kCreateBone,"torso"));
+    memcpy(msg,landingMessage,sizeof msg);
+    g_landing_time = NULL;
+    // Two late animation events. Both must leave the outer request alone.
+    for (int i=0; i<2; ++i)
+        gun_create(system_object,NULL,msg,123,room,local+9,local+9,local,NULL);
+    CHECK(landingCalls==1 && g_request==&outer);
+    g_request = NULL;
+    physicalCorpse = 0;
+    gun_create(system_object,NULL,msg,123,room,local+9,local+9,local,NULL);
+    CHECK(landingCalls==2);
+    physicalCorpse = 1;
+    strcpy_s((char*)msg+kCreateBone,12,"pelvis");
+    gun_create(system_object,NULL,msg,123,room,local+9,local+9,local,NULL);
+    CHECK(landingCalls==3);
+    strcpy_s((char*)msg+kCreateBone,12,"Torso");
+    strcpy_s((char*)msg+kCreateName,28,"dummy_character_roll");
+    gun_create(system_object,NULL,msg,123,room,local+9,local+9,local,NULL);
+    CHECK(landingCalls==4);
+    entry[kCharacterOccupied] = 0;
+    game_corpse_landed(actor,p,up);
+    CHECK(landingCalls==4 && !physical_landing_cue(system_object,landingMessage,123));
+    *(void**)(image+kCharacterTable) = NULL;
+    *(unsigned*)(image+kCharacterCapacity) = 0;
+    *(void**)(actor+kCharacterProjectiles) = NULL;
+    physicalCorpse = 0;
+    g_gun_fire_ready = wasReady;
+    g_wounds_enabled = oldBlood;
+    puts("Landing: contact position, native timing, duplicate torso events and live cues OK");
+}
+
 static void drop_test(void) {
     int i;
     unsigned char message[0x60] = {0};
@@ -1241,6 +1334,1352 @@ static void enemy_scene(int id) {
     if (weapon_single(id) != id)
         gun_load_clip(arsenal, 1, 7);
     *(int*)pocket[weapon_single(id)] = 22;
+}
+
+static int woundHits, woundFrames, woundDraws, woundClears, woundDrops;
+static int woundDisabled, woundDisables;
+static int woundPlayer, woundPart, woundWeapon, woundDead, woundDrawDead;
+static void* woundTop;
+static float woundRoot[12], woundHand[12], woundRange;
+static float areaDir[3], areaSource[3], areaDamage = 7.5f;
+static struct RagdollAreaContact nearby;
+static int areaQueries, nativeFire;
+int test_area_contacts(const float center[3], float radius, struct RagdollAreaContact* out, int capacity) {
+    ++areaQueries;
+    if (!nearby.character || nearby.distance > radius || !capacity) return 0;
+    CHECK(fabsf(center[0]-12) < .001f && fabsf(center[2]-.25f) < .001f);
+    out[0] = nearby;
+    return 1;
+}
+static float bruisePoint[3], bruiseDir[3], bruiseDamage;
+static int cooling;
+int wounds_fire_cooling(void* who, unsigned id, void* top) {
+    CHECK(who == actor && id == 6 && top == woundTop);
+    return cooling;
+}
+void test_wound_hit(void* who, unsigned id, void* top, int part, const float point[3],
+                    const float dir[3], int weapon, float damage, int dead, int player, float rangeMeters) {
+    float m[12];
+    CHECK(who == actor && id == 6 && top == woundTop && player == woundPlayer);
+    if (weapon == WOUNDS_FATAL_FIRE) {
+        CHECK(part == kHead && dead && !point && !dir && damage == 0);
+        woundWeapon = weapon;
+        ++woundHits;
+        return;
+    }
+    CHECK(point && dir && !!dead == !!game_is_dead(actor));
+    CHECK(game_wounds_bone(who, part, m));
+    if (weapon == WOUNDS_PIPE || weapon == WOUNDS_BAT) {
+        memcpy(bruisePoint, point, sizeof bruisePoint);
+        memcpy(bruiseDir, dir, sizeof bruiseDir);
+        bruiseDamage = damage;
+    } else if (weapon == WOUNDS_FIRE || weapon == WOUNDS_BLAST) {
+        CHECK(damage == areaDamage);
+        if (nearby.character)
+            CHECK(!memcmp(nearby.point, point, 12));
+        else
+            CHECK(!memcmp(m + 9, point, 12));
+        CHECK(fabsf(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2] - 1) < .001f);
+        for (int i = 0; i < 3; ++i)
+            areaSource[i] = point[i] - dir[i] * rangeMeters;
+        memcpy(areaDir, dir, sizeof areaDir);
+    } else {
+        CHECK(damage == 5);
+        if (!player)
+            CHECK(weapon == 3 && part == kTorso && !memcmp(m + 9, point, 12));
+    }
+    woundPart = part;
+    woundWeapon = weapon;
+    woundDead = dead;
+    woundRange = rangeMeters;
+    ++woundHits;
+}
+void test_wound_place(void* top, const float roomToLevel[12], const float placement[12], int player, int dead) {
+    float m[12];
+    CHECK(top == woundTop && game_wounds_bone(actor, kHandL, m));
+    CHECK(player == woundPlayer && !!dead == !!game_is_dead(actor));
+    woundDrawDead = dead;
+    for (int i = 0; i < 12; ++i) {
+        CHECK(roomToLevel[i] == g_draw[i]);
+        CHECK(fabsf(placement[i] - woundRoot[i]) < .001f);
+        CHECK(fabsf(m[i] - woundHand[i]) < .001f);
+    }
+    ++woundDraws;
+}
+void test_wound_frame(float dt) { ++woundFrames; }
+void test_wound_disable(int id) { woundDisabled = id; ++woundDisables; }
+void test_wound_clear(void) { ++woundClears; }
+static void* expectedDrop = actor;
+void test_wound_forget(void* who) { CHECK(who == expectedDrop); ++woundDrops; }
+
+static void* shownCorpse;
+int test_has_corpse_pose(void) { return shownCorpse != NULL; }
+static int shadowsUpdated, shadowThrows;
+int test_corpse_pose(void* character) { return character == shownCorpse; }
+static void __fastcall update_shadow(void* character, void* edx) {
+    CHECK(character == actor && edx == image);
+    CHECK(actor[kSettledOff] == (shadowsUpdated != 0));
+    ++shadowsUpdated;
+    if (shadowThrows) RaiseException(0xe0011234, 0, 0, NULL);
+}
+static void corpse_shadow_test(void) {
+    unsigned char saved = actor[kSettledOff];
+    g_shadow_update = update_shadow;
+    actor[kSettledOff] = 0;
+    shadow_update_detour(actor, image);
+    CHECK(shadowsUpdated == 1 && !actor[kSettledOff]);
+    shownCorpse = actor;
+    shadow_update_detour(actor, image);
+    CHECK(shadowsUpdated == 2 && !actor[kSettledOff]);
+    actor[kSettledOff] = 1;
+    shadow_update_detour(actor, image);
+    CHECK(shadowsUpdated == 3 && actor[kSettledOff] == 1);
+    actor[kSettledOff] = 0;
+    shadowThrows = 1;
+    __try {
+        shadow_update_detour(actor, image);
+        CHECK(0);
+    } __except (GetExceptionCode() == 0xe0011234 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        CHECK(shadowsUpdated == 4 && !actor[kSettledOff]);
+    }
+    shadowThrows = 0;
+    actor[kSettledOff] = saved;
+    g_shadow_update = NULL;
+    shownCorpse = NULL;
+    if (!failed) puts("Corpse shadow update, native fall and exception cleanup ok");
+}
+
+static int scenePasses, poolFrames, poolDraws, poolPass;
+static unsigned char reticleRoot[kParent+4], reticleChild[kParent+4], otherMesh[kParent+4];
+static int showReticle, protectedDot, drawnShadows, drawnBlood;
+static int stepPass, stepQueries;
+void wounds_pool_scene(void) {
+    CHECK(g_scene && g_scene == g_view_scene);
+    ++stepQueries;
+    stepPass = scenePasses;
+}
+static float poolRoom[12];
+
+static void* __fastcall pool_view(void* view, void* edx) { return view; }
+static unsigned char __fastcall pool_visible(void* scene, void* edx) { return *(unsigned char*)scene; }
+static void __fastcall pool_render(void* scene, void* edx, void* camera) {
+    CHECK(camera == image);
+    if (showReticle) {
+        int before = poolDraws;
+        game_wounds_before_output(NULL);
+        game_wounds_before_output(otherMesh);
+        CHECK(poolDraws == before);
+        game_wounds_before_output(reticleChild);
+        game_wounds_before_output(reticleRoot);
+        CHECK(poolDraws == before); /* the floor is not ready yet */
+    }
+    ++scenePasses;
+}
+void wounds_pool_frame(float dt) {
+    CHECK(dt == g_world_dt);
+    ++poolFrames;
+}
+static int lightPasses, samplingLights;
+void wounds_shadow_view(void) { CHECK(!samplingLights); }
+void wounds_shadow_pass(const float room[12]) {
+    CHECK((room != NULL) != samplingLights);
+    if (room) {
+        CHECK(!memcmp(room,g_draw,sizeof g_draw));
+        ++lightPasses;
+    }
+    samplingLights = room != NULL;
+}
+int game_shadow_ray(void* top, const float center[3], float ray[3]) { return 0; }
+int wounds_floor_draw(const float room_to_level[12], int reticle, int blood, int shadows) {
+    CHECK(!samplingLights);
+    drawnBlood = blood;
+    drawnShadows = shadows;
+    protectedDot = reticle;
+    ++poolDraws;
+    poolPass = scenePasses;
+    memcpy(poolRoom, room_to_level, sizeof poolRoom);
+    return 1;
+}
+
+static void pool_scene_test(void) {
+    unsigned char level[16] = {0}, here[96] = {0}, *rooms[] = {here};
+    unsigned char view[kViewPassIndex + 4] = {0}, scene = 1, other = 1;
+    const float turn[] = {0,0,-1, 0,1,0, 1,0,0, 12,3,-7};
+    *(void**)(level + kLevelRooms) = rooms;
+    *(void**)(level + kLevelRooms + 4) = rooms + 1;
+    *(void**)(here + kRoomLevel) = level;
+    *(void**)(view + kViewRoom) = here;
+    *(void**)(view + kViewScene) = &scene;
+    g_view_begin = pool_view;
+    g_render_scene = pool_render;
+    g_does_render = pool_visible;
+    g_ready.pools = g_wounds_enabled = 1;
+    after_camera(NULL);
+    CHECK(poolFrames == 1 && woundFrames == 1);
+    /* No model_added callback. A pool can be visible without its owner. */
+    CHECK(view_detour(view, NULL) == view && !g_scene);
+    render_scene_detour(&other, NULL, image);
+    scene = 0;
+    render_scene_detour(&scene, NULL, image);
+    CHECK(!poolDraws);
+    scene = 1;
+    render_scene_detour(&scene, NULL, image);
+    CHECK(poolDraws == 1 && poolPass == 3 && !memcmp(poolRoom, g_rooms.frame[0], sizeof poolRoom));
+    CHECK(stepQueries==1 && stepPass==2);
+    memcpy(g_rooms.frame[0], turn, sizeof turn);
+    view_detour(view, NULL);
+    render_scene_detour(&scene, NULL, image);
+    CHECK(poolDraws == 2 && poolPass == 4 && !memcmp(poolRoom, turn, sizeof turn) && poolFrames == 1);
+    g_wounds_enabled = 0;
+    after_camera(NULL);
+    render_scene_detour(&scene, NULL, image);
+    g_wounds_enabled = 1;
+    *(void**)(view + kViewRoom) = NULL;
+    view_detour(view, NULL);
+    render_scene_detour(&scene, NULL, image);
+    CHECK(scenePasses == 6 && poolDraws == 2 && poolFrames == 1);
+    CHECK(stepQueries==2 && stepPass==3);
+    {
+        void* savedPlayer = g_player;
+        unsigned char* savedBase = g_base;
+        unsigned char player[0x800] = {0};
+        g_base = image;
+        g_player = player;
+        *(void**)(view + kViewRoom) = here;
+        view_detour(view, NULL);
+        *(void**)(player + kCrosshair + kCrosshairMesh) = reticleRoot;
+        *(void**)(reticleChild + kParent) = reticleRoot;
+        *(void**)(otherMesh + kParent) = otherMesh;
+        showReticle = 2;
+        render_scene_detour(&scene, NULL, image); /* unrecognised layout */
+        CHECK(poolDraws == 3 && poolPass == 7 && !protectedDot);
+        *(void**)(player + kCrosshair) = image + kCrosshairVtableRva;
+        render_scene_detour(&other, NULL, image);
+        CHECK(poolDraws == 3 && scenePasses == 8);
+        showReticle = 1;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 4 && poolPass == 9 && protectedDot);
+        game_wounds_before_output(reticleChild);
+        CHECK(poolDraws == 4);
+        showReticle = 0;
+        render_scene_detour(&scene, NULL, image); /* known but hidden */
+        CHECK(poolDraws == 5 && poolPass == 10 && !protectedDot);
+
+        /* Three room groups share the device and scene. Even a reticle
+           in an early group must not use up the final floor draw. */
+        *(void**)(view + kViewPassBegin) = image;
+        *(void**)(view + kViewPassEnd) = image + 3*kViewPassBytes;
+        *(unsigned*)(view + kViewPassIndex) = 1;
+        showReticle = 2;
+        render_scene_detour(&scene, NULL, image);
+        showReticle = 0;
+        *(unsigned*)(view + kViewPassIndex) = 2;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 5 && scenePasses == 12);
+        *(unsigned*)(view + kViewPassIndex) = 3;
+        showReticle = 0; /* only the first room had a reticle */
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 6 && poolPass == 13 && protectedDot);
+        CHECK(stepQueries == 8); /* ground queries remain available in all groups */
+
+        /* Starting a new view discards an unfinished view's reticle. */
+        view_detour(view, NULL);
+        showReticle = 1;
+        *(unsigned*)(view + kViewPassIndex) = 1;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 6);
+        view_detour(view, NULL);
+        showReticle = 0;
+        *(unsigned*)(view + kViewPassIndex) = 1;
+        *(void**)(view + kViewPassEnd) = image + 2*kViewPassBytes;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 6);
+        *(unsigned*)(view + kViewPassIndex) = 2;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 7 && poolPass == 16 && !protectedDot);
+        showReticle = 1;
+        *(unsigned*)(view + kViewPassIndex) = 1;
+        *(void**)(view + kViewPassEnd) = image + kViewPassBytes;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 8 && poolPass == 17 && protectedDot);
+        showReticle = 0;
+        *(void**)(view + kViewPassEnd) = image + 2*kViewPassBytes + 1;
+        render_scene_detour(&scene, NULL, image);
+        CHECK(poolDraws == 9 && poolPass == 18 && !protectedDot);
+        CHECK(drawnBlood && !drawnShadows);
+        {
+            unsigned char character[0x800] = {0}, props[0x80] = {0};
+            int* mode = (int*)(image + kCharacterShadowsRva);
+            int savedMode = *mode, queries = stepQueries;
+            CHECK(!game_casts_shadow(character));
+            *(void**)(character + kSkinOff) = props;
+            CHECK(!game_casts_shadow(character));
+            props[kSkinCastsShadow] = 1;
+            CHECK(game_casts_shadow(character));
+            g_ready.shadows = 1;
+            g_wounds_enabled = 0;
+            CHECK(game_wounds_ready());
+            showReticle = 1;
+            *mode = 1;
+            render_scene_detour(&scene, NULL, image);
+            CHECK(poolDraws == 9); /* no physics corpse yet */
+            CHECK(!lightPasses);
+            shownCorpse = character;
+            render_scene_detour(&scene, NULL, image);
+            CHECK(poolDraws == 10 && drawnShadows && !drawnBlood && protectedDot);
+            CHECK(lightPasses == 1);
+            *mode = 0;
+            render_scene_detour(&scene, NULL, image);
+            CHECK(poolDraws == 10 && stepQueries == queries);
+            CHECK(lightPasses == 1);
+            *mode = 2;
+            g_wounds_enabled = 1;
+            render_scene_detour(&scene, NULL, image);
+            CHECK(poolDraws == 11 && drawnShadows && drawnBlood && stepQueries == queries+1);
+            CHECK(lightPasses == 2);
+            *mode = savedMode;
+            shownCorpse = NULL;
+            g_ready.shadows = 0;
+            showReticle = 0;
+        }
+        g_player = savedPlayer;
+        g_base = savedBase;
+        *(void**)(view + kViewRoom) = NULL;
+        view_detour(view, NULL);
+    }
+    g_ready.pools = 0;
+    after_camera(NULL);
+    CHECK(poolFrames == 1 && woundFrames == 2); /* ordinary wounds still run */
+    g_wounds_enabled = woundFrames = 0;
+    g_view_begin = NULL;
+    g_render_scene = NULL;
+    g_does_render = NULL;
+    memset(&g_rooms, 0, sizeof g_rooms);
+    if (!failed)
+        puts("Wounds scene-end floor, 1-3 room groups, reticle isolation and independent simulation test ok");
+}
+
+static int __fastcall shoot_player(void* shot, void* edx, void* name) {
+    if (!name) {
+        /* Stop half a metre short of the target until the next update. */
+        *(float*)((unsigned char*)shot + kShotPosOff + 8) = .5f;
+        return 17;
+    }
+    void* message[2] = {NULL, name};
+    int result = bullet_detour(actor, NULL, 5, 1, image, message);
+    /* A repeated native report for this projectile must not duplicate
+       the entry, even if health just crossed zero. */
+    CHECK(!policy_on_bullet(actor, image, game_is_dead(actor), *(float*)(actor + kHealthOff), 5, 1, name));
+    return result;
+}
+
+static void wound_ingram_test(void) {
+    unsigned char shot[0x300] = {0}, db[0x80] = {0};
+    int saved = game_weapon_id(image);
+    unsigned owner = *(unsigned*)(image + kIdOff);
+    CHECK(g_player == image && !g_woundFlight.type);
+    CHECK(wound_weapon(15) == 15); /* synchronous sniper hit */
+    db[kTypeHarmsOff] = 1;
+    *(void**)(shot + kShotTypeOff) = db;
+    g_woundFlight.projectile = shot;
+    g_woundFlight.type = db;
+    for (int effects = 0; effects < 2; ++effects) {
+        *(const char**)(db + kTypeName) = effects ? "bullet_ingram" : "bullet_ingram_noeffects";
+        for (int gun = 8; gun <= 9; ++gun) {
+            *(int*)(image + kWeaponOff) = gun;
+            gun_track_round(shot, owner);
+            *(int*)(image + kWeaponOff) = 17 - gun; /* switched before impact */
+            g_woundFlight.shooterWeapon = game_weapon_id(image);
+            CHECK(wound_weapon(8) == gun && wound_weapon(9) == gun);
+        }
+    }
+    *(const char**)(db + kTypeName) = "bullet_ingram_extra";
+    gun_track_round(shot, owner); /* the pool reuses this projectile */
+    CHECK(wound_weapon(8) == 0);
+    *(const char**)(db + kTypeName) = "bullet_ingram";
+    CHECK(wound_weapon(9) == 9 && wound_weapon(8) == 8);
+    memset(&g_woundFlight, 0, sizeof g_woundFlight);
+    *(int*)(image + kWeaponOff) = saved;
+}
+
+static void player_wound_test(void* top) {
+    static unsigned char rounds[2][0x300];
+    static const struct { const char *type, *bone; int shooter, appearance; float range; } cases[] = {
+        {"bullet_sawedshotgun_group", "Torso", 6, 6, 0},
+        {"bullet_pumpshotgun", "Head", 7, 7, .06f},
+        {"bullet_shotgun_straight", "Torso", 6, 6, 2},
+        {"bullet_jackhammer_group", "Torso", 11, 11, 12},
+        /* Wrong launch ID and a different weapon in the shooter's hands. */
+        {"bullet_beretta", "Torso", 7, 3, .03f},
+        {"BULLET_BERETTADUAL", "Torso", 3, 4, .8f},
+        {"bullet_deserteagle", "Torso", 15, 5, 4},
+        {"bullet_mp5", "Torso", 9, 10, 12.5f},
+        {"bullet_sniper", "Torso", 3, 15, 30},
+        {"bullet_sniper2x", "Torso", 3, 15, 64},
+        {"bullet_sniper4x", "Torso", 3, 15, 90},
+        {"bullet_ingram_noeffects", "Torso", 7, 8, 8},
+        {"bullet_ingram", "Torso", 7, 9, 21},
+        {"bullet_sawedshotgun", "Torso", 3, 6, 2.5f},
+        {"bullet_pumpshotgun_group", "Torso", 3, 7, 6},
+        {"bullet_jackhammer", "Torso", 3, 11, 12},
+        {"bullet_shotgun_straight", "Torso", 11, 11, 18},
+        {"bullet_sniper_custom", "Torso", 15, 0, 5},
+        {"bullet_beretta_extra", "Torso", 3, 0, 5},
+        {"bullet_shotgun_straight", "Head", 7, 7, 25}
+    };
+    const int count = sizeof cases / sizeof cases[0];
+    unsigned char db[0x80] = {0};
+    float old[12];
+    memcpy(old, g_draw, sizeof old);
+    rooms_identity(g_draw);
+    rooms_identity(woundRoot);
+    rooms_identity(woundHand);
+    woundRoot[9] = 12;
+    woundHand[9] = 12.12f;
+    game_write_top(top, woundRoot);
+    db[kTypeHarmsOff] = 1;
+    g_flight = shoot_player;
+    g_player = actor;
+    woundPlayer = 1;
+    skin[kAutoAimTarget] = 0;
+    *(float*)(actor + kHealthOff) = count * 5.f;
+    int hits = woundHits, native = damages, draws = woundDraws;
+    unsigned char* head = find_node(skeleton_of(actor), "Head", 1);
+    CHECK(head != NULL);
+    if (head) {
+        *(const char**)(head + kName) = "unknown";
+        body_hit(actor, kHead, NULL, NULL, 7, 5, 0, NULL);
+        CHECK(woundHits == hits); /* missing Head cannot create a torso mark */
+        *(const char**)(head + kName) = "Head";
+    }
+    for (int i = 0; i < count; ++i) {
+        *(int*)(image + kWeaponOff) = cases[i].shooter;
+        *(const char**)(db + kTypeName) = cases[i].type;
+        /* An unknown launch owner gives the physics policy weapon 8. */
+        unsigned char* shot = rounds[i % 2]; /* the pool reuses projectile addresses */
+        fake_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+        if (cases[i].appearance == 9) {
+            /* The dual Ingram launch was known before losing its owner. */
+            g_player = image;
+            *(int*)(image + kWeaponOff) = 9;
+            gun_track_round(shot, *(unsigned*)(image + kIdOff));
+            *(int*)(image + kWeaponOff) = cases[i].shooter;
+            g_player = actor;
+        } else
+            gun_track_round(shot, 65001);
+        *(float*)(shot + kShotWayOff + 8) = -20;
+        *(float*)(shot + kShotPosOff + 8) = cases[i].range + (!strcmp(cases[i].bone, "Head") ? .10f : .16f);
+        CHECK(!shooter_weapon(shot));
+        if (cases[i].range > 1) {
+            /* The launch room has a different origin from the impact room. */
+            g_rooms.frame[0][9] = 4;
+            *(float*)(shot + kShotPosOff) -= 4;
+            CHECK(flight_detour(shot, NULL, NULL) == 17 && woundHits == hits + i);
+            *(float*)(shot + kShotPosOff) += 4;
+            g_rooms.frame[0][9] = 0;
+        }
+        CHECK(flight_detour(shot, NULL, (void*)cases[i].bone) == 17);
+        CHECK(woundHits == hits + i + 1 && woundWeapon == cases[i].appearance && !woundDead);
+        CHECK(fabsf(woundRange - cases[i].range) < .001f);
+        CHECK(woundPart == (!strcmp(cases[i].bone, "Head") ? kHead : kTorso));
+        CHECK(damages == native + i + 1 && *(float*)(actor + kHealthOff) == (count - i - 1) * 5.f);
+        if (i == count - 1) g_player = image; /* camera left Max before the death draw */
+        draw_wounds(top);
+        CHECK(woundDraws == draws + i + 1 && woundDrawDead == (i == count - 1));
+    }
+    float way[] = {0, 0, -1};
+    float origin[] = {9, 4, 0};
+    body_hit(actor, kHead, NULL, way, 7, 5, 1, origin);
+    CHECK(woundHits == hits + count + 1 && woundPart == kHead && woundDead && fabsf(woundRange - 5) < .001f);
+    int drops = woundDrops;
+    *(float*)(actor + kHealthOff) = 100;
+    follow_wounds(.01f);
+    CHECK(woundDrops == drops + 1 && !g_woundEnd);
+    /* A save can reuse both the projectile address and its last position. */
+    game_menu_loaded_save();
+    g_player = actor;
+    CHECK(flight_detour(rounds[(count - 1) % 2], NULL, "Head") == 17);
+    CHECK(woundHits == hits + count + 2 && fabsf(woundRange - .4f) < .001f);
+    /* The pool can hand out the same address at exactly that endpoint.
+       Another round is already in flight and must keep its own origin. */
+    unsigned char *again = rounds[(count - 1) % 2], *other = rounds[count % 2];
+    float launch[12];
+    memcpy(launch, woundRoot, sizeof launch);
+    launch[11] = 5.1f;
+    gun_init(other, NULL, 65001, db, room, NULL, NULL, launch);
+    *(float*)(other + kShotWayOff + 8) = -20;
+    CHECK(flight_detour(other, NULL, NULL) == 17);
+    launch[11] = .5f;
+    int before = woundHits;
+    for (int i = 1; i <= 2; ++i) {
+        gun_init(again, NULL, 65001, db, room, NULL, NULL, launch);
+        *(float*)(again + kShotWayOff + 8) = -20;
+        CHECK(flight_detour(again, NULL, "Head") == 17);
+        CHECK(flight_detour(again, NULL, "Head") == 17);
+        CHECK(woundHits == before + i && fabsf(woundRange - .4f) < .001f);
+    }
+    CHECK(flight_detour(other, NULL, "Head") == 17);
+    CHECK(woundHits == before + 3 && fabsf(woundRange - 5) < .001f);
+    /* A corpse without a Jolt slot uses the separate wounded list. */
+    actor[kDeadOff] = 1;
+    *(float*)(actor + kHealthOff) = 0;
+    for (int i = 1; i <= 2; ++i) {
+        gun_init(again, NULL, 65001, db, room, NULL, NULL, launch);
+        *(float*)(again + kShotWayOff + 8) = -20;
+        CHECK(!flight_detour(again, NULL, "Head"));
+        CHECK(!flight_detour(again, NULL, "Head"));
+        CHECK(woundHits == before + 3 + i && woundDead);
+    }
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 95;
+    game_menu_loaded_save();
+    g_player = image;
+    g_flight = NULL;
+    woundPlayer = 0;
+    skin[kAutoAimTarget] = 1;
+    *(int*)(image + kWeaponOff) = 3;
+    memcpy(g_draw, old, sizeof old);
+}
+
+static void __fastcall area_damage(void* shot, void* edx, void* message) {
+    void* name[2] = {NULL, ""};
+    int type = ((unsigned char*)message)[0x40] ? 2 : 4;
+    CHECK(g_woundFlight.ignore); /* explosive flight is not a bullet */
+    CHECK(bullet_detour(actor, NULL, areaDamage, type, image, name) == (actor[kDeadOff] ? 0 : 17));
+}
+
+static int __fastcall area_flight(void* shot, void* edx, void* message) {
+    explosion_detour(shot, NULL, message);
+    return 17;
+}
+
+static void area_wound_test(unsigned char bones[][0x130]) {
+    unsigned char shot[0x300] = {0}, db[0x80] = {0}, message[0x44] = {0};
+    int hits = woundHits, native = damages;
+    *(float*)(message + 0x34) = 5.f;
+    *(const char**)(db + kTypeName) = "bullet_m79";
+    db[kTypeHarmsOff] = db[kTypeExplosionsOff] = 1;
+    g_explode = area_damage;
+    g_flight = area_flight;
+    *(float*)(actor + kHealthOff) = 100;
+    *(float*)(bones[kUpArmL] + kLocal + 36) = -.3f;
+    *(float*)(bones[kUpArmR] + kLocal + 36) = .3f;
+    /* A blast on the right, then fire on the left. The source's room
+       is shifted, so using the raw projectile position picks the wrong arm. */
+    g_rooms.frame[0][9] = 4;
+    for (int i = 0; i < 2; ++i) {
+        int side = i ? -1 : 1;
+        if (i) {
+            game_menu_loaded_save();
+            g_player = actor;
+            woundPlayer = 1;
+            skin[kAutoAimTarget] = 0;
+        }
+        message[0x40] = (unsigned char)i;
+        message[0x41] = (unsigned char)!i;
+        fake_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+        *(float*)(shot + kShotPosOff) += side * 2.3f - 4;
+        CHECK(flight_detour(shot, NULL, message) == 17);
+        CHECK(woundHits == hits + i + 1 && woundWeapon == (i ? WOUNDS_FIRE : WOUNDS_BLAST) && !woundDead);
+        CHECK(woundPart == (i ? kUpArmL : kUpArmR) && fabsf(woundRange - 2) < .001f);
+        CHECK(fabsf(areaDir[0] + side) < .001f && !g_woundCenter);
+    }
+    CHECK(damages == native + 2 && *(float*)(actor + kHealthOff) == 85);
+    actor[kDeadOff] = 1;
+    *(float*)(actor + kHealthOff) = 0;
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(woundHits == hits + 3 && woundWeapon == WOUNDS_FIRE && woundDead && damages == native + 2);
+    message[0x40] = 0;
+    message[0x41] = 1;
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(woundHits == hits + 4 && woundWeapon == WOUNDS_BLAST && woundDead && damages == native + 2);
+    /* A scripted tick has no source. The previous blast must not leak. */
+    CHECK(!policy_on_bullet(actor, actor, 1, 0, 7.5f, 2, ""));
+    CHECK(woundHits == hits + 5 && woundWeapon == WOUNDS_FIRE && woundPart == kPelvis && woundRange == -1);
+    cooling = 1;
+    CHECK(!policy_on_bullet(actor, actor, 1, 0, 7.5f, 2, ""));
+    CHECK(woundHits == hits + 5);
+    cooling = 0;
+    /* A fire near the forehead must be allowed to pick the head. An
+       explicit head contact wins even if the fire origin is at the arm. */
+    {
+        float* headY = (float*)(bones[kHead] + kLocal + 40);
+        float previous = *headY, m[12], incident[3] = {0,0,-1};
+        *headY = .55f;
+        CHECK(game_wounds_bone(actor,kHead,m));
+        m[10] += .04f;
+        body_hit(actor,kPelvis,NULL,incident,WOUNDS_FIRE,areaDamage,1,m+9);
+        CHECK(woundHits == hits+6 && woundPart == kHead && fabsf(woundRange-.04f)<.001f);
+        CHECK(game_wounds_bone(actor,kUpArmR,m));
+        body_hit(actor,kHead,NULL,incident,WOUNDS_FIRE,areaDamage,1,m+9);
+        CHECK(woundHits == hits+7 && woundPart == kHead && woundDead);
+        cooling = 1;
+        body_hit(actor,kHead,NULL,NULL,WOUNDS_FATAL_FIRE,0,1,NULL);
+        CHECK(woundHits == hits+8 && woundWeapon == WOUNDS_FATAL_FIRE);
+        cooling = 0;
+        *headY = previous;
+    }
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 100;
+    g_rooms.frame[0][9] = 0;
+    g_player = image;
+    woundPlayer = 0;
+    skin[kAutoAimTarget] = 1;
+    g_flight = NULL;
+    g_explode = NULL;
+    game_menu_loaded_save();
+}
+
+static int __fastcall swing_direct(void* shot, void* edx, void* bone) {
+    void* name[2] = {NULL, bone};
+    int result = bullet_detour(actor, NULL, 1, 0, image, name);
+    *(unsigned*)((unsigned char*)shot + kShotOwnerOff) = 6;
+    return result;
+}
+
+static void __fastcall swing_wave(void* shot, void* edx, void* message) {
+    CHECK(bullet_detour(actor, NULL, 9, 0, image, NULL) == 17);
+}
+
+static void swing_wound_test(unsigned char bones[][0x130]) {
+    unsigned char shot[0x300] = {0}, db[0x80] = {0}, message[0x44] = {0};
+    int hits = woundHits, native = damages;
+    *(float*)(bones[kHead] + kLocal + 40) = .55f;
+    *(float*)(message + 0x34) = .8f;
+    message[0x42] = db[kTypeHarmsOff] = 1;
+    g_explode = swing_wave;
+    g_flight = swing_direct;
+    CHECK(!g_weapon_enabled);
+    *(int*)(image + kWeaponOff) = 5; /* weapon switched mid-flight */
+    g_rooms.frame[0][9] = 4;
+    for (int i = 0; i < 2; ++i) {
+        int kind = i ? WOUNDS_BAT : WOUNDS_PIPE;
+        *(const char**)(db + kTypeName) = i ? "BULLET_BASEBALLBAT" : "bullet_leadpipe";
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+        *(float*)(shot + kShotPosOff) -= 4;
+        *(float*)(shot + kShotPosOff + 4) = i ? .55f : .25f;
+        *(float*)(shot + kShotPosOff + 8) = .2f;
+        *(float*)(shot + kShotWayOff + 8) = -20;
+        CHECK(flight_detour(shot, NULL, i ? "Head" : "Torso") == 17);
+        CHECK(woundHits == hits + i + 1 && woundWeapon == kind && bruiseDamage == 1);
+        CHECK(woundPart == (i ? kHead : kTorso) && fabsf(bruiseDir[2] + 1) < .001f);
+        CHECK(fabsf(bruisePoint[0] - 12) < .001f && fabsf(bruisePoint[2] - (i ? .1f : .16f)) < .001f);
+        /* A delayed wave can be centred over exposed skin even when
+           the original strike was absorbed by a jacket. */
+        *(float*)(shot + kShotPosOff + 4) = .6f;
+        explosion_detour(shot, NULL, message);
+        CHECK(woundHits == hits + i + 1 && woundPart == (i ? kHead : kTorso));
+    }
+    CHECK(damages == native + 4 && *(float*)(actor + kHealthOff) == 80);
+
+    /* A fresh swing at the same address, without a direct contact. */
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+    *(float*)(shot + kShotPosOff) -= 4;
+    *(float*)(shot + kShotPosOff + 4) = .6f;
+    *(float*)(shot + kShotPosOff + 8) = .2f;
+    explosion_detour(shot, NULL, message);
+    CHECK(woundHits == hits + 3 && woundWeapon == WOUNDS_BAT && woundPart == kHead && bruiseDamage == 9);
+    CHECK(damages == native + 5 && *(float*)(actor + kHealthOff) == 71);
+
+    /* A held bat does not turn a different projectile into a bruise. */
+    *(int*)(image + kWeaponOff) = kBat;
+    *(const char**)(db + kTypeName) = "bullet_baseballbat_custom";
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+    explosion_detour(shot, NULL, message);
+    CHECK(woundHits == hits + 3 && damages == native + 6);
+    *(const char**)(db + kTypeName) = "bullet_leadpipe";
+    for (int i = 0; i < 2; ++i) {
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+        CHECK(flight_detour(shot, NULL, i ? "JBack" : "Gun") == 17);
+        explosion_detour(shot, NULL, message);
+        CHECK(woundHits == hits + 3);
+    }
+    CHECK(damages == native + 10 && *(float*)(actor + kHealthOff) == 42);
+    *(int*)(image + kWeaponOff) = 3;
+    *(float*)(actor + kHealthOff) = 100;
+    g_rooms.frame[0][9] = 0;
+    g_flight = NULL;
+    g_explode = NULL;
+    game_menu_loaded_save();
+}
+
+static void wound_toggle(int id, int value) {
+    CHECK(config_menu_set(id, (float)value));
+    game_menu_changed(id);
+}
+
+static void wound_options_test(void) {
+    static const struct { int option, weapon; } cases[] = {
+        {MENU_WOUNDS_BULLETS, 3}, {MENU_WOUNDS_PELLETS, 7}, {MENU_WOUNDS_BURNS, WOUNDS_FIRE},
+        {MENU_WOUNDS_BLASTS, WOUNDS_BLAST}, {MENU_WOUNDS_BRUISES, WOUNDS_PIPE}, {MENU_WOUNDS_BRUISES, WOUNDS_BAT},
+        {MENU_WOUNDS_PIPE, WOUNDS_PIPE}, {MENU_WOUNDS_BAT, WOUNDS_BAT}, {MENU_WOUNDS_HEAD, 3}
+    };
+    float way[] = {0, 0, -1};
+    unsigned char shot[0x300] = {0}, db[0x80] = {0};
+    int hits = woundHits, native = damages, clears = woundClears, drops = woundDrops;
+    void* name[2] = {NULL, "Torso"};
+    g_player = actor;
+    woundPlayer = 1;
+    skin[kAutoAimTarget] = 0;
+    *(float*)(actor + kHealthOff) = 100;
+    /* Starting with the master off still allows device initialization. */
+    CHECK(config_menu_set(MENU_WOUNDS_MASTER, 0));
+    apply_wound_master();
+    CHECK(game_wounds_ready() && !g_wounds_enabled);
+    CHECK(bullet_detour(actor, NULL, 5, 0, image, name) == 17);
+    CHECK(!g_woundEnd && woundHits == hits && damages == native + 1 && *(float*)(actor + kHealthOff) == 95);
+    wound_toggle(MENU_WOUNDS_MASTER, 1);
+    CHECK(g_wounds_enabled && woundClears == clears);
+
+    for (int i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        wound_toggle(cases[i].option, 0);
+        CHECK(woundDisabled == cases[i].option && woundDisables == i + 1);
+        body_hit(actor, cases[i].option == MENU_WOUNDS_HEAD ? kHead : kTorso, NULL, way, cases[i].weapon, 5, 0, NULL);
+        CHECK(!g_woundEnd && woundHits == hits);
+        wound_toggle(cases[i].option, 1);
+        CHECK(woundDisables == i + 1);
+    }
+
+    /* A pellet can be assigned Ingram's impulse. A pistol can outlive
+       a weapon switch. Test both switches against the actual round. */
+    g_woundFlight.type = db;
+    *(const char**)(db + kTypeName) = "bullet_pumpshotgun";
+    wound_toggle(MENU_WOUNDS_PELLETS, 0);
+    body_hit(actor, kTorso, NULL, way, 8, 5, 0, NULL);
+    CHECK(!g_woundEnd && woundHits == hits);
+    wound_toggle(MENU_WOUNDS_PELLETS, 1);
+    wound_toggle(MENU_WOUNDS_BULLETS, 0);
+    body_hit(actor, kTorso, NULL, way, 8, 5, 0, NULL);
+    CHECK(woundHits == hits + 1 && woundWeapon == 7);
+    *(const char**)(db + kTypeName) = "bullet_beretta";
+    body_hit(actor, kTorso, NULL, way, 7, 5, 0, NULL);
+    CHECK(woundHits == hits + 1);
+    g_woundFlight.type = NULL;
+    wound_toggle(MENU_WOUNDS_BULLETS, 1);
+    int disabled = woundDisables;
+    wound_toggle(MENU_WOUNDS_MELEE_BLOOD, 0);
+    CHECK(woundDisabled == MENU_WOUNDS_MELEE_BLOOD && woundDisables == disabled + 1);
+    wound_toggle(MENU_WOUNDS_MELEE_BLOOD, 1);
+    wound_toggle(MENU_WOUNDS_TRAILS, 0);
+    CHECK(woundDisabled == MENU_WOUNDS_TRAILS && woundDisables == disabled + 2);
+    wound_toggle(MENU_WOUNDS_TRAILS, 1);
+    for (int id = MENU_WOUNDS_BULLET_BLOOD; id <= MENU_WOUNDS_FRESH_BRUISES; ++id) {
+        int calls = woundDisables;
+        int removes = id <= MENU_WOUNDS_CORPSE_FLOW || id == MENU_WOUNDS_SOAK;
+        wound_toggle(id, 0);
+        CHECK((!removes || woundDisabled == id) && woundDisables == calls + removes);
+        wound_toggle(id, 1);
+        CHECK(woundDisables == calls + removes);
+    }
+    disabled = woundDisables;
+    wound_toggle(MENU_WOUNDS_CALIBER, 0);
+    wound_toggle(MENU_WOUNDS_RANGE, 0);
+    CHECK(woundDisables == disabled && woundClears == clears);
+    wound_toggle(MENU_WOUNDS_CALIBER, 1);
+    wound_toggle(MENU_WOUNDS_RANGE, 1);
+
+    /* Disable and restore the effect between two steps of a real flight.
+       Its original position must survive, unlike the old visual marks. */
+    g_flight = shoot_player;
+    db[kTypeHarmsOff] = 1;
+    fake_init(shot, NULL, 65001, db, room, NULL, NULL, woundRoot);
+    *(float*)(shot + kShotPosOff + 8) = 5.16f;
+    *(float*)(shot + kShotWayOff + 8) = -20.f;
+    CHECK(flight_detour(shot, NULL, NULL) == 17);
+    wound_toggle(MENU_WOUNDS_MASTER, 0);
+    CHECK(game_wounds_ready() && !g_wounds_enabled && woundClears == clears + 1 && !g_woundEnd);
+    wound_toggle(MENU_WOUNDS_MASTER, 1);
+    CHECK(flight_detour(shot, NULL, "Torso") == 17);
+    CHECK(woundHits == hits + 2 && woundWeapon == 3 && fabsf(woundRange - 5) < .001f);
+    CHECK(damages == native + 2 && *(float*)(actor + kHealthOff) == 90);
+    wound_toggle(MENU_WOUNDS_CORPSES, 0);
+    *(float*)(actor + kHealthOff) = 0;
+    body_hit(actor, kTorso, NULL, way, 3, 5, 1, NULL);
+    CHECK(woundHits == hits + 2 && g_woundEnd == 1 && woundDrops == drops);
+    wound_toggle(MENU_WOUNDS_CORPSES, 1);
+    body_hit(actor, kTorso, NULL, way, 3, 5, 1, NULL);
+    CHECK(woundHits == hits + 3 && woundDead);
+
+    /* The death camera follows another actor. Both switches must target
+       the original owner, whatever the current camera is following. */
+    memset(&g_woundOwner[1], 0, sizeof g_woundOwner[1]);
+    g_woundOwner[1].actor = image;
+    g_woundEnd = 2;
+    g_player = image;
+    expectedDrop = image;
+    wound_toggle(MENU_WOUNDS_ENEMIES, 0);
+    CHECK(woundDrops == drops + 1 && g_woundEnd == 1 && g_woundOwner[0].actor == actor);
+    expectedDrop = actor;
+    body_hit(actor, kHead, NULL, way, 3, 5, 1, NULL);
+    CHECK(woundHits == hits + 4 && woundPart == kHead);
+    wound_toggle(MENU_WOUNDS_ENEMIES, 1);
+    g_woundOwner[1].actor = image;
+    g_woundEnd = 2;
+    wound_toggle(MENU_WOUNDS_PLAYER, 0);
+    CHECK(woundDrops == drops + 2 && !g_woundOwner[0].actor && g_woundOwner[1].actor == image);
+    g_player = actor;
+    body_hit(actor, kHead, NULL, way, 3, 5, 1, NULL);
+    CHECK(woundHits == hits + 4 && !g_woundOwner[0].actor);
+    wound_toggle(MENU_WOUNDS_PLAYER, 1);
+    CHECK(woundDisables == disabled && woundClears == clears + 1);
+    *(float*)(actor + kHealthOff) = 100;
+    g_player = image;
+    woundPlayer = 0;
+    skin[kAutoAimTarget] = 1;
+    g_flight = NULL;
+    game_menu_loaded_save();
+    wound_toggle(MENU_WOUNDS_ENEMIES, 0);
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    CHECK(!g_woundEnd && woundHits == hits + 4);
+    wound_toggle(MENU_WOUNDS_ENEMIES, 1);
+    wound_toggle(MENU_WOUNDS_HEAD, 0);
+    body_hit(actor, kHead, NULL, way, 3, 5, 0, NULL);
+    CHECK(!g_woundEnd && woundHits == hits + 4);
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    CHECK(g_woundEnd == 1 && woundHits == hits + 5);
+    wound_toggle(MENU_WOUNDS_HEAD, 1);
+    game_menu_loaded_save();
+    if (!failed)
+        puts("Wounds live options, flight continuity and native damage test ok");
+}
+
+static void grenade_wound_test(void) {
+    /* test9, 23:59:22/28. Each grenade generated two type-4 reports with
+       empty bone names. The second grenade's outer wave hit a corpse.
+       00:00:41 was a blast against Max without a known launch owner. */
+    static const struct { float x, z, radius, hp, damage; int player; } waves[] = {
+        {-30.28f, -12.29f,  5, 56, 18, 0},
+        {-30.28f, -12.29f, 10, 38, 16, 0},
+        {-34.09f, -12.11f,  5, 22, 50, 0},
+        {-34.09f, -12.11f, 10,  0, 20, 0},
+        {-11.80f,  13.84f, 10,  3, 12, 1}
+    };
+    unsigned char shot[0x300] = {0}, db[0x80] = {0}, message[0x44] = {0};
+    float pose[12];
+    rooms_identity(pose);
+    pose[9] = -35.10f;
+    pose[10] = -15.47f;
+    pose[11] = -11.37f;
+    *(const char**)(db + kTypeName) = "grenade";
+    db[kTypeHarmsOff] = db[kTypeExplosionsOff+1] = message[0x41] = 1;
+    g_explode = area_damage;
+    g_flight = area_flight;
+    *(int*)(image + kWeaponOff) = 13;
+    for (int i = 0; i < sizeof waves / sizeof waves[0]; ++i) {
+        unsigned owner = *(unsigned*)(image + kIdOff);
+        int hits = woundHits, native = damages;
+        if (waves[i].player) {
+            game_menu_loaded_save();
+            g_player = actor;
+            woundPlayer = 1;
+            skin[kAutoAimTarget] = 0;
+            owner = 65001;
+            *(int*)(image + kWeaponOff) = 3;
+            pose[9] = waves[i].x;
+            pose[11] = waves[i].z + 5.90f; /* synthetic pose at logged range */
+        }
+        remember_placement(woundTop, pose);
+        g_rooms.frame[0][9] = 4;
+        fake_init(shot, NULL, owner, db, room, NULL, NULL, pose);
+        float* at = (float*)(shot + kShotPosOff);
+        at[0] = waves[i].x - 4;
+        at[1] = -15.94f;
+        at[2] = waves[i].z;
+        actor[kDeadOff] = waves[i].hp == 0;
+        *(float*)(actor + kHealthOff) = waves[i].hp;
+        *(float*)(message + 0x34) = waves[i].radius;
+        areaDamage = waves[i].damage;
+        CHECK(waves[i].player ? !shooter_weapon(shot) : game_weapon_id(game_player()) == 13);
+        CHECK(flight_detour(shot, NULL, message) == 17);
+        CHECK(woundHits == hits + 1 && woundWeapon == WOUNDS_BLAST && !!woundDead == !!actor[kDeadOff]);
+        CHECK(woundRange > 0 && fabsf(areaSource[0] - waves[i].x) < .001f &&
+              fabsf(areaSource[1] - at[1]) < .001f && fabsf(areaSource[2] - waves[i].z) < .001f);
+        CHECK(damages == native + !actor[kDeadOff]);
+        CHECK(*(float*)(actor + kHealthOff) == (actor[kDeadOff] ? 0 : waves[i].hp - areaDamage));
+    }
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 100;
+    g_rooms.frame[0][9] = 0;
+    areaDamage = 7.5f;
+    remember_placement(woundTop, woundRoot);
+    g_player = image;
+    woundPlayer = 0;
+    skin[kAutoAimTarget] = 1;
+    g_flight = NULL;
+    g_explode = NULL;
+    game_menu_loaded_save();
+    if (!failed)
+        puts("Wounds grenade waves, translated origins and native damage test ok");
+}
+
+static void __fastcall corpse_wave(void* shot, void* edx, void* message) {
+    if (nativeFire) {
+        int hits = woundHits;
+        CHECK(!bullet_detour(actor, NULL, areaDamage, 2, image, NULL));
+        cooling = woundHits > hits; /* actual WOUNDS_FIRE starts the shared cooldown */
+    }
+}
+
+static int swingSounds, swingPending, swingWrongActor;
+static unsigned char swingMessage[32];
+static const char* expectedCue;
+static void* __fastcall parse_swing_sound(const char* text, void* names, const char* owner) {
+    CHECK(!swingPending && names == actor + kActorNames && !strcmp(owner, "MaxDynamics"));
+    CHECK(expectedCue && !strcmp(text, expectedCue));
+    *(void**)(swingMessage + 8) = actor + kIdOff + 4;
+    *(unsigned*)(swingMessage + 12) = *(unsigned*)(actor + kIdOff) + swingWrongActor;
+    swingPending = 1;
+    return swingMessage;
+}
+
+static void __fastcall send_swing_sound(void* message, const unsigned* sender, void* locals, void* context) {
+    CHECK(message == swingMessage && swingPending && !swingWrongActor && !locals && !context);
+    CHECK(sender && !memcmp(sender, actor + kIdOff, 2 * sizeof *sender) && game_is_dead(actor));
+    ++swingSounds;
+}
+
+static void __fastcall free_swing_sound(void* message, void* edx) {
+    CHECK(message == swingMessage && swingPending);
+    swingPending = 0;
+}
+
+static int __fastcall swing_zero_damage(void* shot, void* edx, void* bone) {
+    void* name[2] = {NULL, bone};
+    return bullet_detour(actor, NULL, 0, 0, image, name);
+}
+
+static void corpse_area_test(unsigned char* entry) {
+    unsigned char shot[0x300] = {0}, db[0x80] = {0}, message[0x44] = {0};
+    int hits = woundHits, native = damages;
+    db[kTypeHarmsOff] = db[kTypeExplosionsOff] = message[0x40] = 1;
+    *(const char**)(db + kTypeName) = "molotov";
+    *(float*)(message + 0x34) = .4f;
+    *(float*)(message + 0x38) = *(float*)(message + 0x3c) = areaDamage;
+    g_explode = corpse_wave;
+    g_flight = area_flight;
+    actor[kDeadOff] = 1;
+    *(float*)(actor + kHealthOff) = 0;
+    g_rooms.frame[0][9] = 4;
+    float pose[12];
+    memcpy(pose, woundRoot, sizeof pose);
+    pose[9] -= 4;
+    pose[11] = .25f;
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    *(float*)(shot + kShotWayOff + 8) = -20;
+    nearby.character = actor;
+    nearby.top = woundTop;
+    nearby.part = kHandL;
+    nearby.point[0] = 12;
+    nearby.point[2] = .1f;
+    nearby.distance = .15f;
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(woundHits == hits + 1 && woundWeapon == WOUNDS_FIRE && woundDead && woundPart == kHandL);
+    CHECK(fabsf(woundRange-.15f) < .001f && areaDir[2] < -.999f);
+    nativeFire = 1;
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(woundHits == hits + 2 && cooling && woundPart == kHandL); /* same contact, no second mark */
+    nativeFire = 0;
+    explosion_detour(shot, NULL, message);
+    CHECK(woundHits == hits + 2); /* a further tick in the cooldown */
+    cooling = 0;
+    int switches[] = {MENU_WOUNDS_CORPSE_BURNS, MENU_WOUNDS_BURNS, MENU_WOUNDS_CORPSES, MENU_WOUNDS_MASTER};
+    for (int i = 0; i < sizeof switches / sizeof switches[0]; ++i) {
+        int queries = areaQueries;
+        wound_toggle(switches[i], 0);
+        nativeFire = 1;
+        explosion_detour(shot, NULL, message);
+        nativeFire = 0;
+        CHECK(woundHits == hits + 2 && areaQueries == queries && !cooling);
+        wound_toggle(switches[i], 1);
+    }
+    entry[kCharacterOccupied] = 0;
+    explosion_detour(shot, NULL, message);
+    entry[kCharacterOccupied] = 1;
+    nearby.top = image;
+    explosion_detour(shot, NULL, message);
+    nearby.top = woundTop;
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 5;
+    explosion_detour(shot, NULL, message);
+    actor[kDeadOff] = 1;
+    *(float*)(actor + kHealthOff) = 0;
+    nearby.distance = .5f;
+    explosion_detour(shot, NULL, message);
+    CHECK(woundHits == hits + 2); /* removed, replaced, revived or out of reach */
+    nearby.distance = .15f;
+    *(float*)(message + 0x38) = *(float*)(message + 0x3c) = 0;
+    areaDamage = 1;
+    explosion_detour(shot, NULL, message);
+    CHECK(woundHits == hits + 3 && woundWeapon == WOUNDS_FIRE && woundDead);
+    areaDamage = 7.5f;
+    /* No movement and no CharacterHit. A delayed or repeated wave at
+       the same tip must not apply a second bruise. */
+    message[0x40] = 0;
+    message[0x42] = 1;
+    ParseActorMessageFn parse = g_parse_actor;
+    DispatchMessageFn send = g_send_pickup;
+    ThisFn release = g_free_pickup;
+    g_parse_actor = parse_swing_sound;
+    g_send_pickup = send_swing_sound;
+    g_free_pickup = free_swing_sound;
+    CHECK(config_wounds(MENU_WOUNDS_MELEE_SOUND));
+    for (int i = 0; i < 2; ++i) {
+        nearby.part = i ? kHead : kHandR;
+        expectedCue = i ? "this->A_Play3DSound( subway, bullethit_character, \"Head\" );" :
+                          "this->A_Play3DSound( subway, bullethit_character, \"Hand-R\" );";
+        *(float*)(message + 0x34) = i ? 1.2f : .8f;
+        *(const char**)(db + kTypeName) = i ? "bullet_baseballbat" : "bullet_leadpipe";
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+        if (i) *(float*)(shot + kShotWayOff + 8) = 0; /* stopped tip, use this contact's own direction */
+        CHECK(flight_detour(shot, NULL, message) == 17);
+        explosion_detour(shot, NULL, message);
+        CHECK(woundHits == hits + 4 + i && woundDead && woundWeapon == (i ? WOUNDS_BAT : WOUNDS_PIPE));
+        CHECK(woundPart == nearby.part && !memcmp(bruisePoint, nearby.point, 12) && bruiseDir[2] < -.999f);
+        CHECK(swingSounds == 2*i + 1 && !swingPending);
+        wound_toggle(i ? MENU_WOUNDS_BAT : MENU_WOUNDS_PIPE, 0);
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+        explosion_detour(shot, NULL, message);
+        CHECK(swingSounds == 2*i + 2 && woundHits == hits + 4 + i);
+        wound_toggle(MENU_WOUNDS_MELEE_SOUND, 0);
+        int queries = areaQueries;
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+        explosion_detour(shot, NULL, message);
+        CHECK(areaQueries == queries && woundHits == hits + 4 + i);
+        wound_toggle(i ? MENU_WOUNDS_BAT : MENU_WOUNDS_PIPE, 1);
+        wound_toggle(MENU_WOUNDS_MELEE_SOUND, 1);
+    }
+    wound_toggle(MENU_WOUNDS_MELEE_SOUND, 0);
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    explosion_detour(shot, NULL, message);
+    CHECK(swingSounds == 4 && woundHits == hits + 6);
+    wound_toggle(MENU_WOUNDS_MELEE_SOUND, 1);
+    wound_toggle(MENU_WOUNDS_BRUISES, 0);
+    nearby.part = kTorso; /* clothed contact, no visible mark */
+    expectedCue = "this->A_Play3DSound( subway, bullethit_character, \"Torso\" );";
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    explosion_detour(shot, NULL, message);
+    explosion_detour(shot, NULL, message);
+    CHECK(swingSounds == 5 && woundHits == hits + 6);
+    /* A direct CharacterHit can play a floor sound. Add the blood cue
+       immediately, once, even at zero damage or through a coat. */
+    for (int i = 0; i < 2; ++i) {
+        g_flight = i ? swing_direct : swing_zero_damage;
+        *(const char**)(db + kTypeName) = i ? "bullet_baseballbat" : "bullet_leadpipe";
+        expectedCue = i ? "this->A_Play3DSound( subway, bullethit_character, \"Torso\" );" :
+                          "this->A_Play3DSound( subway, bullethit_character, \"UpArm-L\" );";
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+        CHECK(!flight_detour(shot, NULL, i ? "JBack" : "UpArm-L"));
+        CHECK(swingSounds == 6 + i && !swingPending);
+        CHECK(!flight_detour(shot, NULL, "Head"));
+        explosion_detour(shot, NULL, message);
+        CHECK(swingSounds == 6 + i && woundHits == hits + 6);
+    }
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    CHECK(!flight_detour(shot, NULL, "Gun") && swingSounds == 7);
+    wound_toggle(MENU_WOUNDS_MELEE_SOUND, 0);
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    CHECK(!flight_detour(shot, NULL, "JBack") && swingSounds == 7);
+    wound_toggle(MENU_WOUNDS_MELEE_SOUND, 1);
+    /* A wave report is not a direct projectile impact. Require a real
+       tip contact before sounding it. Keep the two duplicate guards
+       independent if the wave already supplied a bruise. */
+    g_flight = area_flight;
+    g_explode = area_damage;
+    wound_toggle(MENU_WOUNDS_BRUISES, 1);
+    gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(swingSounds == 8 && woundHits == hits + 7);
+    CHECK(flight_detour(shot, NULL, message) == 17);
+    CHECK(swingSounds == 8 && woundHits == hits + 7);
+    g_explode = corpse_wave;
+    wound_toggle(MENU_WOUNDS_BRUISES, 0);
+    /* Ignore stale slots, changed models, living characters, bad message
+       destinations, missing receivers, and swings that pass out of reach. */
+    for (int i = 0; i < 8; ++i) {
+        if (i == 0) entry[kCharacterOccupied] = 0;
+        if (i == 1) nearby.top = image;
+        if (i == 2) { actor[kDeadOff] = 0; *(float*)(actor + kHealthOff) = 10; }
+        if (i == 3) swingWrongActor = 1;
+        if (i == 4) g_parse_actor = NULL;
+        if (i == 5) nearby.distance = .17f;
+        if (i == 6) wound_toggle(MENU_WOUNDS_CORPSES, 0);
+        if (i == 7) wound_toggle(MENU_WOUNDS_MASTER, 0);
+        gun_init(shot, NULL, 65001, db, room, NULL, NULL, pose);
+        explosion_detour(shot, NULL, message);
+        CHECK(swingSounds == 8 && !swingPending && woundHits == hits + 7);
+        entry[kCharacterOccupied] = actor[kDeadOff] = 1;
+        *(float*)(actor + kHealthOff) = 0;
+        nearby.top = woundTop;
+        swingWrongActor = 0;
+        g_parse_actor = parse_swing_sound;
+        nearby.distance = .15f;
+        if (i == 6) wound_toggle(MENU_WOUNDS_CORPSES, 1);
+        if (i == 7) wound_toggle(MENU_WOUNDS_MASTER, 1);
+    }
+    wound_toggle(MENU_WOUNDS_BRUISES, 1);
+    g_parse_actor = parse;
+    g_send_pickup = send;
+    g_free_pickup = release;
+    CHECK(damages == native && *(float*)(actor + kHealthOff) == 0);
+    memset(&nearby, 0, sizeof nearby);
+    g_rooms.frame[0][9] = 0;
+    actor[kDeadOff] = 0;
+    *(float*)(actor + kHealthOff) = 100;
+    g_explode = NULL;
+    g_flight = NULL;
+    game_menu_loaded_save();
+    if (!failed) puts("Wounds corpse flame, melee contact, positional sound, native dedup and removal test ok");
+}
+
+static struct {
+    int active, nearPool, queries, poses, native[2];
+    float sole[2][3], facing[2][3], height[2];
+    const char* cue;
+    unsigned owner;
+} steps;
+int wounds_steps_active(void) { return steps.active || showReticle; }
+int wounds_steps_near(void* who, unsigned number, const float root[3]) {
+    ++steps.queries;
+    CHECK(who == actor && number == 6 && root[0] == 12 && root[1] == 3 && root[2] == -7);
+    return steps.nearPool;
+}
+void wounds_foot_pose(void* who, unsigned number, void* top, int left,
+                      const float sole[3], const float facing[3], float height, int nativeStep) {
+    CHECK(who == actor && top == woundTop && number == 6 && left == steps.poses % 2);
+    ++steps.poses;
+    memcpy(steps.sole[left], sole, 12);
+    memcpy(steps.facing[left], facing, 12);
+    steps.height[left] = height;
+    steps.native[left] = nativeStep;
+}
+
+static void __fastcall step_tick(void* who, void* edx, void* time) {
+    CHECK(who == actor);
+    if (steps.cue) {
+        unsigned char shot[0x300] = {0}, type[0x80] = {0};
+        *(const char**)(type + kTypeName) = steps.cue;
+        gun_init(shot, NULL, steps.owner, type, room, NULL, NULL, (float*)(actor + kPlaceOff));
+        CHECK(rd_ptr(shot, kShotTypeOff) == type && rd_ptr(shot, kShotRoomOff) == room);
+    }
+}
+
+static void footstep_test(unsigned char bones[][0x130], unsigned char* entry) {
+    const float turn[] = {0,0,-1, 0,1,0, 1,0,0, 12,3,-7};
+    unsigned char toe[0x130] = {0}, anim[0x50] = {0}, lower[0x60] = {0}, *tracks[] = {lower};
+    float *r = (float*)(bones[kFootR] + kLocal), *l = (float*)(bones[kFootL] + kLocal);
+    float *tip = (float*)(toe + kLocal), *place = (float*)(actor + kPlaceOff);
+    int oldJump = g_jump_enabled;
+    CharacterTickFn oldTick = g_character_tick;
+    g_character_tick = step_tick;
+    g_ready.pools = 1;
+    memcpy(g_rooms.frame[0], turn, sizeof turn);
+    place[10] = .975f;
+    *(void**)(bones[kFootR] + kChild) = toe;
+    *(void**)(toe + kParent) = bones[kFootR];
+    *(const char**)(toe + kName) = "Toe-R";
+    rooms_identity(tip);
+    tip[9] = .09f; tip[10] = -.055f; tip[11] = .12f;
+    r[9] = .11f; l[9] = -.11f; r[10] = l[10] = .095f;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(!steps.queries && !steps.poses);
+    steps.active = 1;
+    g_ready.pools = 0;
+    character_tick_detour(actor, NULL, NULL);
+    g_ready.pools = 1;
+    g_wounds_enabled = 0;
+    character_tick_detour(actor, NULL, NULL);
+    g_wounds_enabled = 1;
+    CHECK(!steps.queries && !steps.poses);
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.queries == 1 && !steps.poses);
+    /* No wound, draw or native step required for the NPC. The right shoe
+       points outwards. The left has no toe and uses the actor's heading. */
+    steps.nearPool = 1;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 2 && !steps.native[0] && !steps.native[1]);
+    CHECK(fabsf(steps.sole[0][0]-12.06f) < .001f && fabsf(steps.sole[0][2]+7.155f) < .001f &&
+          fabsf(steps.facing[0][0]-.8f) < .001f && fabsf(steps.facing[0][2]+.6f) < .001f);
+    CHECK(fabsf(steps.sole[1][0]-12.07f) < .001f && fabsf(steps.sole[1][2]+6.89f) < .001f &&
+          steps.facing[1][0] == 1 && steps.facing[1][2] == 0);
+    CHECK(fabsf(steps.height[0]) < .001f && fabsf(steps.height[1]) < .001f);
+    *(const char**)(entry + kCharacterName) = "::10_Containers1::truck01::enemy01";
+    character_tick_detour(actor, NULL, NULL);
+    *(void**)(entry + kCharacterName) = NULL;
+    CHECK(steps.poses == 2);
+    g_player = actor;
+    g_jump_enabled = 1;
+    steps.cue = "dummy_footstep_right";
+    steps.owner = 6;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 4 && steps.native[0] && !steps.native[1] && !g_step_tick);
+    r[10] += .2f;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 6 && !steps.native[0] && fabsf(steps.height[0]-.2f) < .001f);
+    steps.cue = "dummy_footstep_left";
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 8 && !steps.native[0] && steps.native[1]);
+    steps.owner = 7;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 10 && !steps.native[0] && !steps.native[1]);
+    steps.cue = NULL;
+    actor[kDeadOff] = 1;
+    character_tick_detour(actor, NULL, NULL);
+    actor[kDeadOff] = 0;
+    actor[kActorProperties + kAirborne] = 1;
+    character_tick_detour(actor, NULL, NULL);
+    actor[kActorProperties + kAirborne] = 0;
+    knocked_down = 1;
+    character_tick_detour(actor, NULL, NULL);
+    knocked_down = 0;
+    *(void**)(actor + kAnimsOff) = anim;
+    *(void**)(anim + 0x25) = tracks;
+    *(int*)(lower + 0x5a) = 168;
+    character_tick_detour(actor, NULL, NULL);
+    *(void**)(actor + kAnimsOff) = NULL;
+    CHECK(steps.poses == 10);
+    rooms_identity(tip); /* coincident toe on a replacement rig */
+    r[10] = .095f;
+    character_tick_detour(actor, NULL, NULL);
+    CHECK(steps.poses == 12 && steps.facing[0][0] == 1 && fabsf(steps.height[0]) < .001f);
+    steps.active = g_ready.pools = 0;
+    g_jump_enabled = oldJump;
+    g_player = image;
+    g_character_tick = oldTick;
+    place[10] = kStands;
+    rooms_identity(g_rooms.frame[0]);
+    rooms_identity(r);
+    rooms_identity(l);
+    *(void**)(bones[kFootR] + kChild) = NULL;
+    memset(g_model, 0, sizeof g_model);
+    if (!failed)
+        puts("Wounds NPC and Max sole positions, floor height, exclusions and native cues ok");
+}
+
+static void wound_owner_test(void) {
+    static unsigned char view[kViewScene + 4], top[0x130], nodes[6][0x130], bones[RAGDOLL_PARTS][0x130];
+    unsigned char table[7 * kCharacterStride] = {0}, *entry = table + 6 * kCharacterStride;
+    unsigned char message[8] = {0};
+    float m[12], way[3] = {0, 0, -1}, oldDraw[12];
+    void *oldView = g_view, *oldCamera = g_camera;
+    enemy_scene(3);
+    CHECK(!config_enemy_reactions());
+    g_weapon_enabled = 0;
+    g_camera = NULL;
+    g_ready.wounds = 1;
+    apply_wound_master();
+    *(unsigned*)(actor + kIdOff) = 6;
+    *(void**)(image + kCharacterTable) = table;
+    *(unsigned*)(image + kCharacterCapacity) = 7;
+    *(void**)entry = actor;
+    entry[kCharacterOccupied] = 1;
+    *(void**)(actor + kSkelOff) = nodes[0];
+    *(void**)(nodes[0] + kListOff) = nodes[1];
+    *(void**)(nodes[1] + 0x11C) = nodes[2];
+    *(void**)(nodes[2] + 4) = nodes[3];
+    *(void**)(nodes[3] + kListOff) = nodes[4];
+    *(void**)nodes[4] = nodes[5];
+    *(void**)(nodes[5] + kName) = "test skeleton";
+    *(void**)(nodes[5] + kParent) = top;
+    *(void**)top = image + kModelVtableRva;
+    woundTop = top;
+    for (int p = 0; p < RAGDOLL_PARTS; ++p) {
+        unsigned char* parent = p ? bones[kBoneParent[p]] : nodes[5];
+        *(void**)(bones[p] + kName) = (void*)kBoneName[p];
+        *(void**)(bones[p] + kParent) = parent;
+        *(void**)(bones[p] + kNext) = *(void**)(parent + kChild);
+        *(void**)(parent + kChild) = bones[p];
+        rooms_identity((float*)(bones[p] + kLocal));
+    }
+    footstep_test(bones, entry);
+    *(float*)(bones[kHandL] + kLocal + 36) = .12f;
+    *(const char**)(message + 4) = "Torso";
+    skin[kAutoAimTarget] = 0;
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    skin[kAutoAimTarget] = 1;
+    CHECK(!woundHits && !g_woundEnd);
+    CHECK(bullet_detour(actor, NULL, 5, 0, image, message) == 17);
+    CHECK(woundHits == 1 && g_woundEnd == 1 && *(float*)(actor + kHealthOff) == 95);
+    CHECK(woundRange == -1.f); /* no projectile or readable shooter skeleton */
+    /* A physical hand is used at impact, but the drawn hand is authoritative
+       inside wounds_place. Both matrices include the room transform. */
+    firing_mask = 0;
+    CHECK(game_wounds_bone(actor, kHandL, m) && m[9] == -.25f);
+    memcpy(oldDraw, g_draw, sizeof oldDraw);
+    rooms_identity(g_draw);
+    g_draw[9] = 10;
+    rooms_identity((float*)(top + kLocal));
+    *(float*)(top + kLocal + 36) = 2;
+    rooms_identity(woundRoot);
+    rooms_identity(woundHand);
+    woundRoot[9] = 12;
+    woundHand[9] = 12.12f;
+    *(void**)(view + kViewScene) = g_scene;
+    g_view = view;
+    model_added(top, g_scene);
+    CHECK(woundDraws == 1);
+    g_view = oldView;
+    memcpy(g_draw, oldDraw, sizeof oldDraw);
+    firing_mask = -1;
+    for (int i = 0; i < 180; ++i)
+        follow_wounds(1.f / 30);
+    CHECK(woundFrames == 180 && !woundDrops); /* offscreen */
+    *(float*)(actor + kHealthOff) = 0;
+    follow_wounds(1.f / 30);
+    CHECK(!woundDrops);
+    body_hit(actor, kTorso, NULL, way, 3, 5, 1, NULL);
+    CHECK(woundHits == 2 && g_woundEnd == 1);
+    /* A corpse can move metres away from the original controller. Repeat
+       the draw after Jolt rewrites the root in a different camera room. */
+    const float roomTurn[12] = {0,0,1, 0,1,0, -1,0,0, 110,2,-50};
+    const float corpse[12] = {0,0,-1, 0,1,0, 1,0,0, -6,-3,9};
+    memcpy(g_draw, roomTurn, sizeof g_draw);
+    memcpy(woundRoot, corpse, sizeof corpse);
+    memcpy(woundHand, corpse, sizeof corpse);
+    woundHand[11] -= .12f;
+    game_write_top(top, corpse);
+    draw_wounds(top); /* local-chain fallback */
+    /* The final engine bone takes precedence over a stale local transform.
+       Its world matrix is in the current room, not level coordinates. */
+    ThisFn oldCalc = g_calc_world;
+    g_calc_world = fake_refresh;
+    woundHand[10] += .17f;
+    CHECK(rooms_invert(g_draw, m));
+    rooms_compose(m, woundHand, (float*)(bones[kHandL] + kWorld));
+    draw_wounds(top);
+    CHECK(woundDraws == 3 && game_placement(top, m) && m[9] == 12);
+    g_calc_world = oldCalc;
+    memcpy(g_draw, oldDraw, sizeof oldDraw);
+    *(float*)(actor + kHealthOff) = 80;
+    follow_wounds(1.f / 30);
+    CHECK(woundDrops == 1 && !g_woundEnd); /* revived */
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    entry[kCharacterOccupied] = 0;
+    follow_wounds(1.f / 30);
+    CHECK(woundDrops == 2 && !g_woundEnd); /* slot released, model still readable */
+    entry[kCharacterOccupied] = 1;
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    *(void**)entry = image;
+    follow_wounds(1.f / 30);
+    CHECK(woundDrops == 3 && !g_woundEnd); /* slot reused */
+    *(void**)entry = actor;
+    body_hit(actor, kTorso, NULL, way, 3, 5, 0, NULL);
+    game_menu_loaded_save();
+    CHECK(woundClears == 1 && !g_woundEnd && !game_wounds_bone(actor, kTorso, m));
+    player_wound_test(top);
+    wound_ingram_test();
+    area_wound_test(bones);
+    swing_wound_test(bones);
+    wound_options_test();
+    grenade_wound_test();
+    corpse_area_test(entry);
+    g_ready.wounds = 0;
+    apply_wound_master();
+    *(void**)(image + kCharacterTable) = NULL;
+    *(unsigned*)(image + kCharacterCapacity) = 0;
+    g_camera = oldCamera;
+    guns_clear();
+    if (!failed)
+        puts("Wounds ownership, headshots, bullet IDs, fire, blasts, pipe, bat, corpse transforms and save test ok");
 }
 
 static void __fastcall cab_native_tick(void* who, void* edx, void* time) {
@@ -2456,6 +3895,8 @@ int main(void) {
     character_guard_test();
     CHECK(!config_weapon_physics());
     room_reload_test();
+    pool_scene_test();
+    corpse_shadow_test();
     boss_skin_test();
     scripted_bed_test();
     door_game_test();
@@ -2537,8 +3978,10 @@ int main(void) {
     CHECK(gun_receive(&item, actor) && flags[8] && !*(int*)pocket[8]);
     item.retired = 1;
     CHECK(!gun_receive(&item, actor));
+    landing_test();
     drop_test();
     explosive_disarm_test();
+    wound_owner_test();
     CHECK(WritePrivateProfileStringW(L"EnemyReactions", L"Enabled", L"1", ini));
     config_load(ini);
     CHECK(config_enemy_reactions());

@@ -39,6 +39,7 @@
 #include <Jolt/Skeleton/Skeleton.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -302,6 +303,7 @@ Walk g_player_walk;
    slot, and the corpses he appeared inside do not feel him. */
 void support_contact(const Body& a, const Body& b, const ContactManifold& m);
 void brace_contact(const Body& a, const Body& b, const ContactManifold& m);
+void landing_contact(const Body& a, const Body& b, const ContactManifold& m);
 bool reverse_door_contact(const Body& a, const Body& b, Vec3Arg axis);
 int g_balancing = 0;
 
@@ -315,9 +317,12 @@ public:
     // Player impacts can involve many different pairs, so their steps
     // run on the game thread. Never call the game from a Jolt callback.
     void OnContactAdded(const Body& a, const Body& b, const ContactManifold& m, ContactSettings&) override {
-        if (g_balancing && (!a.IsDynamic() || !b.IsDynamic())) {
-            support_contact(a, b, m);
-            brace_contact(a, b, m);
+        if (!a.IsDynamic() || !b.IsDynamic()) {
+            landing_contact(a, b, m);
+            if (g_balancing) {
+                support_contact(a, b, m);
+                brace_contact(a, b, m);
+            }
         }
         if (!thrown || (a.GetObjectLayer() != kMan && b.GetObjectLayer() != kMan))
             return;
@@ -491,10 +496,19 @@ struct Rider {
     bool moved = false;
 };
 
+enum class Dust { Armed, Pending, Sent };
+
 struct Doll {
     void* character = nullptr;
     GameSkeleton skel = {};
     Mat44 frozen[RAG_MAX_NODES];   /* bone locals at death or the target of a get-up */
+    float corpsePose[RAG_MAX_NODES][12];  /* local transforms from the last physical draw */
+    bool corpsePoseReady = false;
+    std::atomic<Dust> dust{Dust::Armed};
+    Vec3 dustPoint, dustNormal;
+    RagdollShadowContact shadows[2 * (RAGDOLL_PARTS + 1)];
+    Vec3 shadowRay = Vec3::sZero();
+    int shadowCount = -1; /* cache only while asleep on a stationary surface */
     int part_of_node[RAG_MAX_NODES];
     Ref<Ragdoll> ragdoll;
     char name[RAG_MAX_NODES][24];
@@ -591,6 +605,46 @@ OwnGround g_own_ground;
 Doll g_doll[kMaxDolls];
 Doll* g_thrown;
 float g_throw_end;
+
+// Different limbs can hit in parallel. Just one solver callback claims the
+// impact. The game reads its point only after Update has joined all workers.
+void landing_contact(const Body& a, const Body& b, const ContactManifold& m) {
+    const bool first = !a.IsDynamic();
+    const Body& part = first ? b : a;
+    const Body& surface = first ? a : b;
+    const ObjectLayer layer = part.GetObjectLayer();
+    if (layer < kDollLayers || layer >= kGunLayers || !(layer & 1))
+        return;
+    Doll& d = g_doll[(layer - kDollLayers) / 2];
+    if (!d.live || !d.built || d.down || part.GetUserData() != d.born ||
+        d.dust.load(std::memory_order_relaxed) != Dust::Armed ||
+        (surface.GetID() != d.level && surface.GetObjectLayer() != kDoor))
+        return; // excludes the private catch plane
+    const Vec3 normal = first ? m.mWorldSpaceNormal : -m.mWorldSpaceNormal;
+    if (normal.GetY() < .6f)
+        return;
+    const BodyID id = part.GetID();
+    const bool core = id == d.body[kPelvis] || id == d.body[kTorso] || id == d.body[kHead];
+    const bool hip = id == d.body[kUpLegL] || id == d.body[kUpLegR];
+    if (!core && !hip && id != d.body[kUpArmL] && id != d.body[kUpArmR])
+        return;
+    for (uint i = 0; i < m.mRelativeContactPointsOn1.size(); ++i) {
+        const RVec3 p = first ? m.GetWorldSpaceContactPointOn1(i) : m.GetWorldSpaceContactPointOn2(i);
+        // A folded thigh or upper arm may support the torso. A first knee
+        // touch with the hips still high is not the body's landing.
+        if (!core && (d.was_at[hip ? kPelvis : kTorso] - Vec3(p)).Dot(normal) > .36f)
+            continue;
+        const float closing = (surface.GetPointVelocity(p) - part.GetPointVelocity(p)).Dot(normal);
+        if (!(closing > .9f) || m.mPenetrationDepth < -closing * (.5f * kStep))
+            continue;
+        Dust expected = Dust::Armed;
+        if (d.dust.compare_exchange_strong(expected, Dust::Pending, std::memory_order_relaxed)) {
+            d.dustPoint = Vec3(p);
+            d.dustNormal = normal;
+        }
+        return;
+    }
+}
 
 void track_throw(Doll& d) {
     if (config_knockdown() && d.character == game_player()) {
@@ -1079,8 +1133,8 @@ void pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* world,
     if (write) {
         store(top, m);
         game_write_top(d.skel.top, m);
-        store(d.frozen[0], m);
-        game_write_local(d.skel.node[0], m);
+        store(d.frozen[0], d.corpsePose[0]);
+        game_write_local(d.skel.node[0], d.corpsePose[0]);
     }
     world[0] = top * d.frozen[0];
     for (int n = 1; n < d.skel.count; n++) {
@@ -1101,12 +1155,14 @@ void pose(Doll& d, Mat44Arg top, const Mat44* desired, bool write, Mat44* world,
         }
         world[n] = parent * local;
         if (write) {
-            store(local, m);
-            game_write_local(d.skel.node[n], m);
+            store(local, d.corpsePose[n]);
+            game_write_local(d.skel.node[n], d.corpsePose[n]);
         }
     }
-    if (write)
+    if (write) {
+        d.corpsePoseReady = !d.down;
         game_invalidate(d.skel.top);
+    }
 }
 
 float floor_below(const Doll& d, Vec3Arg at, float depth);
@@ -2674,6 +2730,7 @@ void add_level(Doll& d, Vec3Arg at) {
     drop_body(d.level);
     d.level = body;
     d.level_shape = shape;
+    d.shadowCount = -1;
     d.retry_at = FLT_MAX;
     d.rest_steps = 0;
     d.clear_steps = 12;
@@ -3705,6 +3762,48 @@ extern "C" int ragdoll_has(void* character) {
     return slot >= 0 && !g_doll[slot].down;
 }
 
+extern "C" int ragdoll_owns_landing(void* character) {
+    const int slot = find(character);
+    if (slot < 0) return 0;
+    const Doll& d = g_doll[slot];
+    return d.built && !d.down && valid_owner(d);
+}
+
+static bool shadow_model(const Doll& d) {
+    return d.live && !d.down && d.built && d.drawn && d.corpsePoseReady;
+}
+
+extern "C" int ragdoll_shadow_models(void** out, int capacity) {
+    const bool any = !out && !capacity;
+    if (!any && (!out || capacity <= 0)) return 0;
+    int count = 0;
+    for (const Doll& d : g_doll) {
+        if (!shadow_model(d)) continue;
+        if (any) return 1;
+        out[count++] = d.skel.top;
+        if (count == capacity) break;
+    }
+    return count;
+}
+
+extern "C" int ragdoll_has_corpse_pose(void) {
+    return ragdoll_shadow_models(nullptr, 0);
+}
+
+extern "C" int ragdoll_restore_corpse_pose(void* character) {
+    const int slot = find(character);
+    if (slot < 0) return 0;
+    const Doll& d = g_doll[slot];
+    if (d.down || !d.built || !d.drawn || !d.corpsePoseReady || !valid_owner(d)) return 0;
+    // The animation tick runs for sounds, equipment and scripts. Its
+    // intermediate pose must not escape to the shadow or scene passes.
+    // Leave the room-relative model root to the renderer.
+    for (int n = 0; n < d.skel.count; ++n)
+        game_write_local(d.skel.node[n], d.corpsePose[n]);
+    game_invalidate(d.skel.top);
+    return 1;
+}
+
 extern "C" int ragdoll_downed(void* character) {
     int slot = find(character);
     return slot >= 0 && g_doll[slot].down && !g_doll[slot].reaction.active && valid_owner(g_doll[slot]);
@@ -3939,6 +4038,9 @@ static int spawn_doll(void* character, float follow, bool down, bool reacting = 
     d.layer = ObjectLayer(kDollLayers + 2 * slot);
     d.checked = false;
     d.drawn = false;
+    d.corpsePoseReady = false;
+    d.dust = Dust::Armed;
+    d.shadowCount = -1;
     d.scanned = false;
     d.rest_steps = 0;
     d.doorPressSteps = 0;
@@ -4495,6 +4597,10 @@ void hold_inside(Doll& d) {
     if (under >= 0.0f) {
         d.over = now;
         d.ground = now.GetY() - under;
+        // A fresh fall from a ledge or an explosion can lift a corpse clear
+        // again. Keep the latch through bounces and floor-level hits.
+        if (under > .65f && d.dust == Dust::Sent && part_position(d, kTorso).GetY() > d.ground + .65f)
+            d.dust = Dust::Armed;
         d.lost = 0;
     } else {
         Vec3 back = d.over - now;
@@ -4655,16 +4761,26 @@ extern "C" void ragdoll_advance(float seconds) {
         weapon_sample_step();
         g_ahead += kStep;
         for (Doll& d : g_doll) {
+            if (d.live && d.dust == Dust::Pending) {
+                d.dust = Dust::Sent;
+                const Vec3 p = d.dustPoint, n = d.dustNormal;
+                const float point[] = {p.GetX(), p.GetY(), p.GetZ()};
+                const float normal[] = {n.GetX(), n.GetY(), n.GetZ()};
+                game_corpse_landed(d.character, point, normal);
+            }
             if (!d.live || !d.built || d.cab.key || d.reaction.active)
                 continue;
             if (d.ragdoll->IsActive()) {
                 d.rest_steps = 0;
+                d.shadowCount = -1;
                 hold_inside(d);
                 if (moves || d.doorPressSteps)
                     free_pinned_corpse(d, moving, moves);
             } else {
                 d.doorPressSteps = 0;
+                int previous = d.rest_steps;
                 settle_corpse(d);
+                if (previous != d.rest_steps) d.shadowCount = -1;
             }
         }
         for (Doll& d : g_doll) {
@@ -4859,6 +4975,350 @@ extern "C" int ragdoll_segment(void* character, const float from[3], const float
         return 0;
     *along = best;
     return 1;
+}
+
+namespace {
+constexpr float kShadowHeight = .70f;
+
+struct FootOfShadow {
+    Vec3 point, normal;
+    float gap;
+};
+
+Vec3 shadow_ray(const Doll& d) {
+    const int part = d.body[kTorso].IsInvalid() ? kPelvis : kTorso;
+    const Vec3 center = shown_matrix(d, part) * ((d.axis_a[part] + d.axis_b[part]) * .5f);
+    float at[] = {center.GetX(), center.GetY(), center.GetZ()}, ray[3];
+    if (!game_shadow_ray(d.skel.top, at, ray)) return Vec3::sZero();
+    const Vec3 dir(ray[0], ray[1], ray[2]);
+    // A light straight overhead already coincides with the contact shadow.
+    if (!(dir.GetY() < 0 && std::isfinite(dir.LengthSq()) &&
+          ray[0]*ray[0] + ray[2]*ray[2] > .0001f)) return Vec3::sZero();
+    return dir;
+}
+
+// Unlike permanent stains, a shadow can follow a moving lift or cab.
+// Never cast against the private catch slab beneath an open shaft.
+bool shadow_point(const TransformedShape& level, Vec3Arg axis, float radius, Vec3Arg ray, FootOfShadow& out) {
+    if (!std::isfinite(axis.LengthSq())) return false;
+    // Trace from the displayed axis, not the contact point. Even a resting
+    // capsule intercepts light a radius above the floor.
+    const bool cast = !ray.IsNearZero();
+    const Vec3 from = cast ? axis : axis + Vec3(0, .02f, 0);
+    const Vec3 way = cast ? ray * 2.35f : Vec3(0, -2.f, 0);
+    float fraction = 1.f;
+    Vec3 normal;
+    bool hit = level.mShape && first_surface(level, from, way, fraction, normal);
+    if (cast) {
+        // A slant ray can cross the edge of a lift or strike a wall first.
+        // Stop at that surface even if it cannot receive a floor shadow.
+        hit = door_surface(from, way, fraction, normal) || hit;
+        if (!hit || !(normal.Dot(ray) < -.25f)) return false;
+    } else if (g_platformCount) {
+        int slot = -1;
+        if (platform_below(from, hit ? fraction * 2.f : 2.f, &slot) >= 0) {
+            const auto lift = level_for_cast(g_doors[slot].body);
+            hit = lift.mShape && first_surface(lift, from, way, fraction, normal);
+        }
+    }
+    if (!hit || !(normal.GetY() >= .55f)) return false;
+    out.point = from + way * fraction;
+    out.normal = normal;
+    out.gap = max(0.f, (axis - out.point).Dot(normal) - radius);
+    return true;
+}
+
+bool same_shadow_plane(const FootOfShadow& a, const FootOfShadow& b) {
+    Vec3 delta = a.point - b.point;
+    return a.normal.Dot(b.normal) > .97f && std::abs(delta.Dot(a.normal)) < .018f &&
+           std::abs(delta.Dot(b.normal)) < .018f;
+}
+
+int project_shadow(Doll& d, Vec3Arg ray) {
+    const TransformedShape level = level_for_cast(d.level);
+    if (!level.mShape && !g_platformCount) return 0;
+    int count = 0;
+    auto project = [&](int part, Vec3Arg a, Vec3Arg b, float radius, Vec3Arg direction) {
+        FootOfShadow x, y;
+        bool left = shadow_point(level, a, radius, direction, x);
+        bool right = part == kHead ? left : shadow_point(level, b, radius, direction, y);
+        if (part == kHead && left) y = x;
+        if (!left && !right) return;
+        // A foot over a ledge must not stretch a shadow down the riser.
+        // For long limbs check the middle too, to catch gaps between floors.
+        if (!left || !right || (a - b).LengthSq() > .15f*.15f || !same_shadow_plane(x, y)) {
+            FootOfShadow mid;
+            if (!shadow_point(level, (a + b)*.5f, radius, direction, mid)) return;
+            if (!left || !same_shadow_plane(x, mid)) x = mid;
+            if (!right || !same_shadow_plane(y, mid)) y = mid;
+        }
+        if (min(x.gap, y.gap) >= kShadowHeight) return;
+        auto& contact = d.shadows[count++];
+        contact.character = d.character;
+        contact.part = part;
+        contact.cast = direction.IsNearZero() ? 0.f : 1.f;
+        contact.radius = radius;
+        contact.gapA = x.gap;
+        contact.gapB = y.gap;
+        for (int j = 0; j < 3; ++j) {
+            contact.a[j] = x.point[j];
+            contact.b[j] = y.point[j];
+            contact.normal[j] = x.normal[j];
+        }
+    };
+    auto capsule = [&](int part, Vec3 a, Vec3 b, float radius) {
+        if (part == kHead) a = b = (a + b) * .5f;
+        else core(a, b, radius);
+        const int first = count;
+        project(part, a, b, radius, Vec3::sZero());
+        if (!ray.IsNearZero()) {
+            project(part, a, b, radius, ray);
+            if (count == first + 2) d.shadows[first].cast = -1.f;
+        }
+    };
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        if (d.body[i].IsInvalid()) continue;
+        const Mat44 m = shown_matrix(d, i);
+        capsule(i, m * d.axis_a[i], m * d.axis_b[i], kRadius[i]);
+        if (i == kTorso && d.shoulders)
+            capsule(i, m * d.shoulder_a, m * d.shoulder_b, kShoulderRadius);
+    }
+    return count;
+}
+} // namespace
+
+extern "C" int ragdoll_shadow_contacts(RagdollShadowContact* out, int capacity) {
+    if (!g_world || !out || capacity <= 0) return 0;
+    bool movingDoor = false;
+    for (int i = 0; i < g_doorCount; ++i) movingDoor |= g_doors[i].moving;
+    int count = 0;
+    for (Doll& d : g_doll) {
+        if (!shadow_model(d) || d.body[kPelvis].IsInvalid() || !valid_owner(d)) continue;
+        const Vec3 ray = shadow_ray(d);
+        const bool stationary = d.rest_steps && !d.cab.key && !g_platformCount && d.rider.floor.IsInvalid() &&
+                                (!movingDoor || ray.IsNearZero());
+        int size = d.shadowCount;
+        if (size < 0 || !stationary || ray != d.shadowRay) {
+            size = project_shadow(d, ray);
+            d.shadowRay = ray;
+            d.shadowCount = stationary ? size : -1;
+        }
+        size = min(size, capacity - count);
+        memcpy(out + count, d.shadows, size * sizeof(*out));
+        count += size;
+        if (count == capacity) break;
+    }
+    return count;
+}
+
+// A pool stays in level space. Exclude living knockdowns, moving supports
+// and the private safety slab that keeps a body from falling into a void.
+static bool pool_source(const Doll& d) {
+    return d.live && !d.down && d.built && !d.cab.key && d.rider.floor.IsInvalid() &&
+        !d.level.IsInvalid() && !d.body[kPelvis].IsInvalid() && valid_owner(d);
+}
+
+static constexpr float kPoolUp = .6f;
+
+static bool pool_surface(const TransformedShape& level, Vec3Arg from, float depth, Vec3& point, Vec3& normal) {
+    const Vec3 down(0, -depth, 0);
+    float fraction;
+    if (!std::isfinite(from.LengthSq()) || !first_surface(level, from, down, fraction, normal) ||
+        !(normal.GetY() >= kPoolUp) || platform_below(from, depth * fraction, nullptr) >= 0)
+        return false;
+    point = from + down * fraction;
+    return true;
+}
+
+// On his side or curled against a wall he can rest on the head or an
+// upper arm. Verify that support on the same floor before accepting a
+// higher chest, so a body lifted off the floor still breaks its trail.
+static bool pool_braced(const Doll& d, const TransformedShape& level, Vec3Arg floor, Vec3Arg up) {
+    for (int i : {kHead, kUpArmL, kUpArmR}) {
+        if (d.body[i].IsInvalid())
+            continue;
+        Mat44 m = shown_matrix(d, i);
+        Vec3 a = m * d.axis_a[i], b = m * d.axis_b[i];
+        if (i == kHead) a = b = (a + b) * .5f;
+        else core(a, b, kRadius[i]);
+        Vec3 low = a.Dot(up) < b.Dot(up) ? a : b;
+        float reach = kRadius[i] + .025f;
+        Vec3 point, normal;
+        if ((low - floor).Dot(up) <= reach && pool_surface(level, low, reach / kPoolUp, point, normal) &&
+            (low.GetY() - point.GetY()) * normal.GetY() <= reach && std::abs((point - floor).Dot(up)) < .03f)
+            return true;
+    }
+    return false;
+}
+
+extern "C" int ragdoll_pool_contacts(RagdollPoolContact* out, int capacity) {
+    if (!out || capacity <= 0)
+        return 0;
+    int count = 0;
+    for (const Doll& d : g_doll) {
+        if (!pool_source(d))
+            continue;
+        const TransformedShape level = level_for_cast(d.level);
+        for (int i : {kTorso, kPelvis}) {
+            if (d.body[i].IsInvalid())
+                continue;
+            // Follow one capsule centre, even as the body rolls. Measure
+            // clearance along the normal so sloping ground still counts.
+            Vec3 from = shown_matrix(d, i) * ((d.axis_a[i] + d.axis_b[i]) * .5f);
+            float reach = kRadius[i] + .04f;
+            float limit = i == kTorso ? .33f : reach;
+            Vec3 point, normal;
+            if (!pool_surface(level, from, limit / kPoolUp, point, normal))
+                continue;
+            float gap = (from.GetY() - point.GetY()) * normal.GetY();
+            if (gap > limit || (gap > reach && !pool_braced(d, level, point, normal)))
+                continue;
+            out[count++] = {d.character, d.skel.top, {point.GetX(), point.GetY(), point.GetZ()},
+                {normal.GetX(), normal.GetY(), normal.GetZ()}, d.born, i};
+            break;
+        }
+        if (count == capacity)
+            break;
+    }
+    return count;
+}
+
+extern "C" int ragdoll_pool_floor(void* character, const float from[3], float depth, const float center[3],
+    float point[3], float normal[3]) {
+    if (!from || !point || !normal || !(depth > 0 && depth <= 3.f))
+        return 0;
+    int slot = find(character);
+    if (slot < 0 || !pool_source(g_doll[slot]))
+        return 0;
+    const TransformedShape level = level_for_cast(g_doll[slot].level);
+    Vec3 p, n;
+    if (!pool_surface(level, Vec3(from[0], from[1], from[2]), depth, p, n))
+        return 0;
+    if (center) {
+        // A floor can continue uninterrupted behind a thin wall. Keep the
+        // test just above the floor at both ends, including on ramps.
+        Vec3 start(center[0], center[1], center[2]);
+        Vec3 way = p - start;
+        float distanceSq = way.LengthSq();
+        if (!std::isfinite(distanceSq))
+            return 0;
+        if (distanceSq > 1.e-8f) {
+            start += Vec3(0, .03f, 0);
+            RayCastResult hit;
+            float fraction = 1.f;
+            Vec3 ignored;
+            if (level.CastRay(RRayCast(start, way), hit) || door_surface(start, way, fraction, ignored))
+                return 0;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        point[i] = p[i];
+        normal[i] = n[i];
+    }
+    return 1;
+}
+
+extern "C" int ragdoll_step_floor(const float from[3], float depth, float point[3], float normal[3]) {
+    if (!g_world || !from || !point || !normal || !(depth > 0 && depth <= 3.f))
+        return 0;
+    Vec3 at(from[0], from[1], from[2]);
+    if (!std::isfinite(at.LengthSq()))
+        return 0;
+    // The render list may already be detached during the camera tick.
+    // Nearby bodies keep the real room triangles in level coordinates.
+    // Shared cooked meshes have the same transform. Skip duplicate casts.
+    const MeshShape* seen[kMaxDolls];
+    int count = 0;
+    Vec3 up;
+    float below = depth;
+    bool found = false;
+    for (const Doll& d : g_doll) {
+        if (!d.live || !d.built || d.cab.key || d.level.IsInvalid() || !d.level_shape)
+            continue;
+        Vec3 offset = (at - d.scan_at).Abs();
+        if (max(offset.GetX(), offset.GetZ()) > kLevelReach)
+            continue;
+        const MeshShape* shape = d.level_shape.GetPtr();
+        if (std::find(seen, seen + count, shape) != seen + count)
+            continue;
+        seen[count++] = shape;
+        float fraction;
+        Vec3 n;
+        if (first_surface(level_for_cast(d.level), at, Vec3(0, -below, 0), fraction, n) &&
+            n.GetY() >= kPoolUp) {
+            found = true;
+            up = n;
+            below *= fraction;
+            if (below <= 0) break;
+        }
+    }
+    if (platform_below(at, below, nullptr) >= 0)
+        return -1;
+    if (!found)
+        return 0;
+    point[0] = at.GetX();
+    point[1] = at.GetY() - below;
+    point[2] = at.GetZ();
+    for (int i = 0; i < 3; ++i)
+        normal[i] = up[i];
+    return 1;
+}
+
+extern "C" int ragdoll_area_contacts(const float center[3], float radius, RagdollAreaContact* out, int capacity) {
+    if (!center || !out || capacity <= 0 || !(radius > 0 && radius < 100))
+        return 0;
+    Wave wave;
+    wave.center = Vec3(center[0], center[1], center[2]);
+    int count = 0;
+    for (const Doll& d : g_doll) {
+        if (!d.live || d.down || !d.built || d.body[kPelvis].IsInvalid())
+            continue;
+        // A Molotov can send many small pulses per frame. Reject distant
+        // bodies before resolving ownership or visiting individual limbs.
+        const Mat44 pelvis = shown_matrix(d, kPelvis);
+        const float reach = radius + 2.0f;
+        if (!((pelvis.GetTranslation() - wave.center).LengthSq() <= reach*reach) || !valid_owner(d))
+            continue;
+        float best = radius;
+        Vec3 point = Vec3::sZero();
+        int site = -1;
+        auto consider = [&](int part, Vec3Arg a, Vec3Arg b, float thickness) {
+            Vec3 axis = b - a;
+            float lengthSq = axis.LengthSq();
+            float t = lengthSq > 1e-10f ? Clamp((wave.center - a).Dot(axis) / lengthSq, 0.f, 1.f) : 0.f;
+            Vec3 at = a + axis*t;
+            Vec3 to = at - wave.center;
+            float limit = best + thickness;
+            if (limit <= 0 || to.LengthSq() > limit*limit)
+                return;
+            float length = to.Length();
+            best = length - thickness;
+            // Inside a capsule keep the direction towards the axis rather
+            // than projecting back through the source and reversing it.
+            point = best > 0 ? wave.center + to * (best / length) : at;
+            site = part;
+        };
+        for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+            if (d.body[i].IsInvalid()) continue;
+            Mat44 m = i == kPelvis ? pelvis : shown_matrix(d, i);
+            Vec3 a = m * d.axis_a[i], b = m * d.axis_b[i];
+            if (i == kHead) a = b = (a + b)*.5f;
+            else core(a, b, kRadius[i]);
+            consider(i, a, b, kRadius[i]);
+            if (i == kTorso && d.shoulders) {
+                a = m * d.shoulder_a;
+                b = m * d.shoulder_b;
+                core(a, b, kShoulderRadius);
+                consider(i, a, b, kShoulderRadius);
+            }
+        }
+        if (site < 0 || sheltered(d, wave, point))
+            continue;
+        out[count++] = {d.character, d.skel.top, site,
+            {point.GetX(), point.GetY(), point.GetZ()}, max(0.f, best)};
+        if (count == capacity) break;
+    }
+    return count;
 }
 
 extern "C" void ragdoll_wave(const float center[3], float from, float inner, float outer, float peak, float rim,

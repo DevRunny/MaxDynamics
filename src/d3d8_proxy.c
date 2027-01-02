@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <string.h>
 #include "game.h"
+#include "wounds.h"
 #include "stats.h"
 #include "config.h"
 
@@ -241,32 +242,73 @@ static HMONITOR WINAPI p_GetAdapterMonitor(D3D8Proxy* self, UINT adapter) {
 }
 
 typedef HRESULT (WINAPI *DevicePresentFn)(void*, const void*, const void*, HWND, const void*);
-static DevicePresentFn g_real_present;
+typedef HRESULT (WINAPI *DeviceResetFn)(void*, void*);
+
+/* A wrapper can return several device implementations. Their vtables
+   stay patched while the game runs, so keep each pair of originals. */
+typedef struct DeviceHooks {
+    void** table;
+    DeviceResetFn reset;
+    DevicePresentFn present;
+} DeviceHooks;
+static DeviceHooks g_device_hooks[8];
+static unsigned g_device_tables;
+static void* g_body_device;
+
+static DeviceHooks* device_hooks(void** table) {
+    for (unsigned i = 0; i < g_device_tables; ++i)
+        if (g_device_hooks[i].table == table)
+            return &g_device_hooks[i];
+    return NULL;
+}
+
+static HRESULT WINAPI p_DeviceReset(void* device, void* params) {
+    DeviceHooks* hooks = device_hooks(*(void***)device);
+    if (!hooks) return E_FAIL;
+    if (device == g_body_device)
+        wounds_reset();
+    return hooks->reset(device, params);
+}
 
 static HRESULT WINAPI p_DevicePresent(void* device, const void* src, const void* dst, HWND wnd, const void* dirty) {
     HRESULT hr;
+    DeviceHooks* hooks = device_hooks(*(void***)device);
+    if (!hooks) return E_FAIL;
+    if (device == g_body_device)
+        wounds_present();
     if (!config_log())
-        return g_real_present(device, src, dst, wnd, dirty);
+        return hooks->present(device, src, dst, wnd, dirty);
     stats_enter(STAT_PRESENT);
-    hr = g_real_present(device, src, dst, wnd, dirty);
+    hr = hooks->present(device, src, dst, wnd, dirty);
     stats_leave();
     stats_frame();
     return hr;
 }
 
-static void hook_present(void* device) {
-    void** vt;
+static int hook_present(void* device) {
+    void** vt = *(void***)device;
+    DeviceHooks* hooks;
     DWORD old = 0;
-    if (!device)
-        return;
-    vt = *(void***)device;
-    if (!vt || vt[15] == (void*)p_DevicePresent)
-        return;
-    if (!VirtualProtect(&vt[15], sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
-        return;
-    g_real_present = (DevicePresentFn)vt[15];
+    if (!vt || !vt[14] || !vt[15])
+        return 0;
+    hooks = device_hooks(vt);
+    if (hooks)
+        return vt[14] == (void*)p_DeviceReset && vt[15] == (void*)p_DevicePresent;
+    /* Never save our own callback as the original on a copied table. */
+    if (vt[14] == (void*)p_DeviceReset || vt[15] == (void*)p_DevicePresent ||
+        g_device_tables == sizeof g_device_hooks / sizeof g_device_hooks[0])
+        return 0;
+    if (!VirtualProtect(&vt[14], 2 * sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    hooks = &g_device_hooks[g_device_tables];
+    hooks->table = vt;
+    hooks->reset = (DeviceResetFn)vt[14];
+    hooks->present = (DevicePresentFn)vt[15];
+    ++g_device_tables;
+    vt[14] = (void*)p_DeviceReset;
     vt[15] = (void*)p_DevicePresent;
-    VirtualProtect(&vt[15], sizeof(void*), old, &old);
+    VirtualProtect(&vt[14], 2 * sizeof(void*), old, &old);
+    return 1;
 }
 
 static void boot_once(void) {
@@ -280,8 +322,15 @@ static HRESULT WINAPI p_CreateDevice(D3D8Proxy* self, UINT adapter, DWORD devtyp
     HRESULT hr = ((Fn)real_vt(self)[15])(self->real, adapter, devtype, window, flags, present, device);
     if (hr >= 0)
         boot_once();
-    if (hr >= 0 && device && *device)
-        hook_present(*device);
+    if (hr >= 0 && device && *device) {
+        int hooked = hook_present(*device);
+        if (!hooked)
+            game_log("graphics: device hooks unavailable, skipping Wounds");
+        if (game_wounds_ready()) {
+            g_body_device = hooked ? *device : NULL;
+            wounds_device(g_body_device);
+        }
+    }
     return hr;
 }
 

@@ -1000,7 +1000,16 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
             if (!g_drop[i].shot && !g_drop[i].retired && slot < 0)
                 slot = i;
         }
+    policy_projectile_init(shot);
     g_gun_init(shot, edx, owner, manager, room, from, at, axes);
+    /* Max's step cues also drive the original snow decals. Observe only,
+       leaving the projectile, its sound and any material effects intact. */
+    if (g_step_tick && owner == g_step_tick->owner) {
+        char name[32];
+        read_text((const char*)rd_ptr(rd_ptr(shot, kShotTypeOff), kTypeName), name, sizeof name);
+        if (!_stricmp(name, "dummy_footstep_right")) g_step_tick->hints |= 1;
+        if (!_stricmp(name, "dummy_footstep_left"))  g_step_tick->hints |= 2;
+    }
     if (g_weapon_enabled) {
         gun_track_round(shot, owner);
         melee_track(shot, owner);
@@ -1082,11 +1091,83 @@ static void __fastcall gun_init(void* shot, void* edx, unsigned owner, void* man
              q->disarm ? "disarmed" : "death", owner, d->id, side, d->ammo, shot);
 }
 
+// Stock death clips can send this torso cue twice, long after the physical
+// impact. Live landings use the pelvis. Never filter them or a scripted fall.
+static int g_landing_failed;
+static int physical_landing_cue(void* system, void* message, unsigned owner) {
+    char name[28], bone[12];
+    unsigned char *table, *slot, *actor, occupied;
+    unsigned capacity, id;
+    int amount;
+    if (!g_gun_fire_ready || g_landing_failed || !message || !g_base ||
+        rd_ptr(message, 0) != g_base + kBoneMessageVtableRva)
+        return 0;
+    read_text((const char*)message + kCreateName, name, sizeof name);
+    if (_stricmp(name, "dummy_character_land")) return 0;
+    read_text((const char*)message + kCreateBone, bone, sizeof bone);
+    if (_stricmp(bone, "torso") || !rd((unsigned char*)message + kCreateCount, &amount, 4) || amount != 1 ||
+        owner > 0xffff || !rd(g_base + kCharacterCapacity, &capacity, 4) || owner >= capacity ||
+        !(table = rd_ptr(g_base, kCharacterTable)))
+        return 0;
+    slot = table + owner * kCharacterStride;
+    if (!rd(slot + kCharacterOccupied, &occupied, 1) || occupied != 1 || !(actor = rd_ptr(slot, 0)) ||
+        !rd(actor + kIdOff, &id, 4) || id != owner || rd_ptr(actor, kCharacterProjectiles) != system ||
+        rd_ptr(rd_ptr(system, 0), 0x2c) != (unsigned char*)g_create_projectile)
+        return 0;
+    return ragdoll_owns_landing(actor);
+}
+
+// Use the original zero-damage floor probe. The game picks particles and
+// decals for this surface (including snow and water). Start just above the
+// actual contact, in the room the body reached, with this frame's time.
+void game_corpse_landed(void* character, const float at[3], const float normal[3]) {
+    unsigned char msg[0x60] = {0}, *room, *system;
+    float frame[12], inverse[12], place[12], local[12], turn[12], point[3];
+    unsigned owner;
+    int amount = 1;
+    struct GunRequest* save = g_request;
+    if (!g_gun_fire_ready || !g_gun_create || g_landing_failed || !character || !at || !normal ||
+        !rd((unsigned char*)character + kIdOff, &owner, 4) || wound_slot_live(character, owner) != 1 ||
+        !(system = rd_ptr(character, kCharacterProjectiles)) ||
+        rd_ptr(rd_ptr(system, 0), 0x2c) != (unsigned char*)g_create_projectile ||
+        !read_place(character, &room, place) || !room_frame(room, frame) || !rooms_invert(frame, inverse))
+        return;
+    for (int i = 0; i < 3; ++i)
+        point[i] = at[i] + .015f * normal[i];
+    rooms_point(inverse, point, point);
+    room = room_after(room, place + 9, point, turn);
+    if (!room) return;
+    rooms_compose(turn, inverse, local);
+    memcpy(local + 9, point, sizeof point);
+    if (!matrix_ok(local)) return;
+    *(void**)msg = g_base + kBoneMessageVtableRva;
+    if (g_landing_time && rd_ptr(g_landing_time, 0) == g_base + kTimeVtableRva)
+        rd(g_landing_time, msg + 0x11, 0x1c);
+    strcpy_s((char*)msg + kCreateName, 28, "dummy_character_land");
+    memcpy(msg + kCreateCount, &amount, 4);
+    strcpy_s((char*)msg + kCreateBone, 12, "torso");
+    msg[0x2f] = msg[0x50] = msg[0x5d] = 1;
+    // Call the original directly, bypassing animation filtering and keeping
+    // the landing independent of weapon physics and the Wounds switch.
+    g_request = NULL;
+    __try {
+        g_gun_create(system, NULL, msg, owner, room, local + 9, local + 9, local, NULL);
+        if (config_log())
+            game_log("rag %p landing dust at %.2f %.2f %.2f", character, at[0], at[1], at[2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_landing_failed = 1;
+        game_log("physics landing effects unavailable, keeping animation cues");
+    }
+    g_request = save;
+}
+
 static void __fastcall gun_create(void* system, void* edx, void* message, unsigned owner, void* room,
                                   const float* from, const float* at, const float* axes, void* extra) {
     struct GunRequest q = {0}, *save = g_request;
     struct GunOwner* o = gun_lookup(owner);
     char name[32] = {0};
+    if (physical_landing_cue(system, message, owner))
+        return;
     g_request = NULL;
     if (g_weapon_enabled)
         g_gun_system = system;
@@ -2023,14 +2104,14 @@ static int gun_melee_id(void* arsenal) {
 
 // Use the same actor-local "this" binding as the skin's OnInit messages.
 // The sender alone does not select a recipient. A null destination would
-// broadcast the message. Verify both parts of the resolved ID before equip.
-static void* gun_combat_message(const struct GunOwner* o, const char* text, unsigned sender[2]) {
+// broadcast the message. Verify both parts of the resolved ID before dispatch.
+static void* actor_message(void* actor, unsigned expected, const char* text, unsigned sender[2]) {
     unsigned number, type;
     unsigned char *message, *dest;
     if (!g_parse_actor || !g_send_pickup || !g_free_pickup ||
-        !rd((unsigned char*)o->actor + kIdOff, sender, 2 * sizeof *sender) || sender[0] != o->number)
+        !rd((unsigned char*)actor + kIdOff, sender, 2 * sizeof *sender) || sender[0] != expected)
         return NULL;
-    message = g_parse_actor(text, (unsigned char*)o->actor + kActorNames, "MaxDynamics");
+    message = g_parse_actor(text, (unsigned char*)actor + kActorNames, "MaxDynamics");
     if (!message)
         return NULL;
     dest = rd_ptr(message, 8);
@@ -2039,6 +2120,10 @@ static void* gun_combat_message(const struct GunOwner* o, const char* text, unsi
         return message;
     g_free_pickup(message, NULL);
     return NULL;
+}
+
+static void* gun_combat_message(const struct GunOwner* o, const char* text, unsigned sender[2]) {
+    return actor_message(o->actor, o->number, text, sender);
 }
 
 static int gun_melee(struct GunOwner* o) {
@@ -2538,15 +2623,24 @@ static int install_pool_clear(void) {
     return install_hook(find_sig(0x25a9e0, pool, sizeof pool), (void*)gun_pool_clear, (void**)&g_gun_pool_clear);
 }
 
-static int guns_install(void) {
-    static const unsigned char clock[] = {0x8b, 0x4e, 0x22, 0x8b, 0x46, 0x5a, 0x8b, 0x11, 0x50, 0xff, 0x52, 0x78};
-    static const unsigned char choose[] = {0x51, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x32,
-                                           0xdb, 0xc7, 0x44, 0x24, 0x0c, 0,    0};
+/* The corpse impact cue also needs the native dispatcher when weapon
+   pickup, inventory or attachment hooks are unavailable. */
+static void resolve_game_messages(void) {
     static const unsigned char parse[] = {0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x70, 0xce, 0x79, 0, 0x64, 0xa1};
     static const unsigned char actorParse[] = {0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x90, 0xce, 0x79, 0, 0x64, 0xa1};
     static const unsigned char send[] = {0x6a, 0xff, 0x68, 0x69, 0xcb, 0x79, 0, 0x64, 0xa1, 0, 0, 0, 0, 0x50};
     static const unsigned char release[] = {0x85, 0xc9, 0x74, 0x0e, 0x8b, 0x41, 0x04,
                                             0x8b, 0x40, 0x08, 0x8b, 0x10, 0x51, 0x8b};
+    g_parse_pickup = (ParseMessageFn)find_sig(0x11e7c0, parse, sizeof parse);
+    g_parse_actor = (ParseActorMessageFn)find_sig(0x11e8c0, actorParse, sizeof actorParse);
+    g_send_pickup = (DispatchMessageFn)find_sig(0x11b6a0, send, sizeof send);
+    g_free_pickup = (ThisFn)find_sig(0x11fdf0, release, sizeof release);
+}
+
+static int guns_install(void) {
+    static const unsigned char clock[] = {0x8b, 0x4e, 0x22, 0x8b, 0x46, 0x5a, 0x8b, 0x11, 0x50, 0xff, 0x52, 0x78};
+    static const unsigned char choose[] = {0x51, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x32,
+                                           0xdb, 0xc7, 0x44, 0x24, 0x0c, 0,    0};
     static const unsigned char def[] = {0x8b, 0x44, 0x24, 0x04, 0x57, 0x8b, 0xf9, 0x50, 0x8d, 0x4c, 0x24, 0x0c};
     static const unsigned char owns[] = {0x83, 0xec, 0x08, 0x56, 0x57, 0x8b, 0xf9, 0x8d, 0x44, 0x24, 0x14};
     static const unsigned char give[] = {0x83, 0xec, 0x58, 0x8b, 0x15, 0x14, 0x73, 0x8b, 0x00, 0x55, 0x56};
@@ -2560,10 +2654,6 @@ static int guns_install(void) {
     g_give = (GiveFn)find_sig(0x348370, give, sizeof give);
     g_equip = (ThisFn)find_sig(0x28f480, equip, sizeof equip);
     g_expire = (ExpireFn)find_sig(0x3078b0, expire, sizeof expire);
-    g_parse_pickup = (ParseMessageFn)find_sig(0x11e7c0, parse, sizeof parse);
-    g_parse_actor = (ParseActorMessageFn)find_sig(0x11e8c0, actorParse, sizeof actorParse);
-    g_send_pickup = (DispatchMessageFn)find_sig(0x11b6a0, send, sizeof send);
-    g_free_pickup = (ThisFn)find_sig(0x11fdf0, release, sizeof release);
     return g_pocket && g_definition && g_owned && g_give && g_equip && g_expire && g_parse_pickup &&
            g_send_pickup && g_free_pickup &&
            install_hook(find_sig(0x365530, choose, sizeof choose), (void*)gun_choose, (void**)&g_weapon_choice) &&

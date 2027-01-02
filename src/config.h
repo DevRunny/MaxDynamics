@@ -18,6 +18,8 @@ void config_load(const wchar_t* path);
 float config_menu_get(int id);
 int config_menu_set(int id, float value);
 int config_switch_available(int id);
+/* Only MENU_WOUNDS_MASTER is public. Per-effect overrides last until config_load. */
+int config_wounds(int id);
 int config_menu_near(void);
 float config_menu_impulse(void);
 int config_menu_set_near(int enabled);

@@ -35,8 +35,8 @@ static const MenuPage pages[] = {
     { "Knockdowns", "Falls from body contact, direct grenade hits and explosions.",
       { MENU_KNOCK_MASTER, MENU_KNOCK, MENU_GRENADE_HIT, MENU_BLAST_ENEMIES,
         MENU_BLAST_PLAYER, MENU_OBJECT_ENEMIES, MENU_OBJECT_PLAYER }, NULL },
-    { "Bodies", "Weight, gravity and death animation length.",
-      { MENU_WEIGHT, MENU_GRAVITY, MENU_EXPLOSION_TIME, MENU_MOLOTOV_TIME }, NULL },
+    { "Bodies", "Weight, gravity, death animation length and wounds.",
+      { MENU_WEIGHT, MENU_GRAVITY, MENU_EXPLOSION_TIME, MENU_MOLOTOV_TIME, MENU_WOUNDS_MASTER }, NULL },
     { "Impulse", "Adjust hit force for all weapons or for each weapon separately.",
       { MENU_IMPULSE_ENABLED, MENU_IMPULSE_ID, MENU_LEAD_PIPE, MENU_BAT, MENU_BERETTA,
         MENU_DUAL_BERETTA, MENU_EAGLE, MENU_SAWED, MENU_PUMP, MENU_JACKHAMMER }, &more_weapons },
@@ -66,15 +66,17 @@ static int open_page(Page* page, const char* name, const char* tip) {
 static const char back_item[] =
     "[Back]\r\nName = GCID_BACK;\r\nToolTip = GCID_BACK_TIP;\r\nID = 0;\r\n}\r\n";
 
+static int add_control(Page* page, int id) {
+    const MenuSettingInfo* s = menu_setting(id);
+    if (!s || !append(page, "[%s]\r\nName = \"%s\";\r\nToolTip = \"%s Right-click to reset.\";\r\nID = %d;\r\n",
+                      s->ticks ? "Slider" : "Toggle", s->label, s->tip, id)) return 0;
+    return !s->ticks || append(page, "Ticks = %d;\r\n", s->ticks);
+}
+
 static int add_page(Page* page, const MenuPage* menu) {
     if (!open_page(page, menu->name, menu->tip)) return 0;
-    for (unsigned i = 0; i < sizeof menu->controls / sizeof *menu->controls && menu->controls[i]; ++i) {
-        int id = menu->controls[i];
-        const MenuSettingInfo* s = menu_setting(id);
-        if (!s || !append(page, "[%s]\r\nName = \"%s\";\r\nToolTip = \"%s\";\r\nID = %d;\r\n",
-                          s->ticks ? "Slider" : "Toggle", s->label, s->tip, id)) return 0;
-        if (s->ticks && !append(page, "Ticks = %d;\r\n", s->ticks)) return 0;
-    }
+    for (unsigned i = 0; i < sizeof menu->controls / sizeof *menu->controls && menu->controls[i]; ++i)
+        if (!add_control(page, menu->controls[i])) return 0;
     if (menu->next && !add_page(page, menu->next)) return 0;
     return append(page, back_item);
 }

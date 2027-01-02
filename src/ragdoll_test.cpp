@@ -20,6 +20,7 @@
 
 extern "C" {
 #include "bones.h"
+#include "wounds.h"
 #include "door.h"
 #include "cab_shape.h"
 #include "config.h"
@@ -393,6 +394,28 @@ int game_is_dead(const void* character) {
 }
 
 static const void* hiddenBehindDoor;
+static int dustHits;
+static DWORD dustThread;
+static void* dustOwner;
+static float dustAt[3], dustUp[3];
+void game_corpse_landed(void* character, const float at[3], const float normal[3]) {
+    ++dustHits;
+    dustThread = GetCurrentThreadId();
+    dustOwner = character;
+    memcpy(dustAt, at, sizeof dustAt);
+    memcpy(dustUp, normal, sizeof dustUp);
+}
+static float g_shadowRay[3]{}, g_shadowCenter[3]{};
+static void* g_shadowTop;
+static int g_shadowCalls;
+int game_shadow_ray(void* top, const float center[3], float ray[3]) {
+    g_shadowTop = top;
+    ++g_shadowCalls;
+    memcpy(g_shadowCenter, center, sizeof g_shadowCenter);
+    memcpy(ray, g_shadowRay, sizeof g_shadowRay);
+    return ray[0] != 0 || ray[1] != 0 || ray[2] != 0;
+}
+
 int game_placement(const void* top, float out[12]) {
     if (top == hiddenBehindDoor)
         return 0;
@@ -1016,6 +1039,7 @@ Flight kill(const char* title, int weapon, const char* bone, int bullets, bool w
         policy_on_bullet(&g_actor[0], game_player(), 0, 100.0f, 5.0f, 0, bone);
     policy_on_death(&g_actor[0]);
     check(ragdoll_has(&g_actor[0]) != 0, "the killed man gets a ragdoll");
+    check(!ragdoll_restore_corpse_pose(&g_actor[0]), "keep native pose until the first physical draw");
 
     Flight f = { 0, 0, 0, 0 };
     float sink = 0.0f, fastest = 0.0f, deepest = 1.0e6f;
@@ -1027,6 +1051,21 @@ Flight kill(const char* title, int weapon, const char* bone, int bullets, bool w
         ragdoll_advance(1.0f / g_fps);
         draw(0, home);
         ragdoll_state(&g_actor[0], &s);
+        if (frame == 2 && s.built) {
+            Actor& a = g_actor[0];
+            float shown[12], root[12];
+            memcpy(shown, a.node[1].local, sizeof shown);
+            memcpy(root, a.top, sizeof root);
+            a.node[1].local[10] += 2.f; // native fall wrote over the pelvis
+            check(ragdoll_restore_corpse_pose(&a) && !memcmp(shown, a.node[1].local, sizeof shown) &&
+                !memcmp(root, a.top, sizeof root), "restore the physical bones without moving the draw root");
+            a.alive_dead = false;
+            a.node[1].local[10] += 1.f;
+            check(!ragdoll_restore_corpse_pose(&a) && a.node[1].local[10] == shown[10]+1.f,
+                  "do not restore the dead pose on a revived actor");
+            a.alive_dead = true;
+            memcpy(a.node[1].local, shown, sizeof shown);
+        }
         f.gap = s.max_gap > f.gap ? s.max_gap : f.gap;
         sink = s.lowest < sink ? s.lowest : sink;
         fastest = s.max_speed > fastest ? s.max_speed : fastest;
@@ -1179,11 +1218,349 @@ float shot_dead(char (*projectile)[8], int weapon, int count) {
     return before[2] - pelvis[2];
 }
 
+constexpr int kShadowSlots = 2 * (RAGDOLL_PARTS + 1);
+void pool_surfaces() {
+    printf("blood pool contacts\n");
+    RagdollPoolContact contact = {};
+    RagdollShadowContact shadows[kShadowSlots]{};
+    auto shadowCount = [&]() { return ragdoll_shadow_contacts(shadows, kShadowSlots); };
+    Actor& actor = g_actor[0];
+    float home[12], point[3], normal[3];
+    placement_at(0, 0, kFloor, 0, home);
+    auto spawn = [&]() {
+        ragdoll_drop_all();
+        make_actor(actor);
+        memcpy(actor.top, home, sizeof home);
+        dustHits = 0;
+        check(ragdoll_spawn(&actor, 0) == 1, "spawn pool source");
+        check(!ragdoll_has_corpse_pose() && !shadowCount(), "leave the original shadow until the first physical draw");
+        draw(0, home);
+        check(!ragdoll_pool_contacts(&contact, 1), "no floor contact while the torso is airborne");
+        const float shove[] = {0, 0, -2};
+        ragdoll_hit(&actor, kTorso, shove, 7);
+        moved_in(6.f, home);
+    };
+    g_wall_z = -4;
+    g_edge_z = 1;
+    spawn();
+    check(dustHits == 1 && dustOwner == &actor && fabsf(dustAt[1] - kFloor) < .002f && dustUp[1] > .99f,
+          "a normal fatal shot produces one floor impact through the entire fall and settling");
+    g_wall_z = 0;
+    g_edge_z = 60;
+    RagdollState state = {};
+    ragdoll_state(&actor, &state);
+    check(!state.awake && ragdoll_pool_contacts(&contact, 1) == 1 && contact.character == &actor &&
+        contact.top == actor.top && contact.id && (contact.part == kTorso || contact.part == kPelvis) &&
+        fabsf(contact.center[1] - kFloor) < .001f &&
+        contact.normal[1] > .999f, "a sleeping corpse gives one real floor contact");
+    auto tracks = [&](const RagdollPoolContact& c) {
+        int n = shadowCount();
+        bool matches = false;
+        for (int i = 0; i < n; ++i) {
+            const auto& s = shadows[i];
+            check(s.character == &actor && s.radius > 0 && s.gapA >= 0 && s.gapB >= 0 &&
+                  (s.gapA < .7f || s.gapB < .7f) && dist(c.normal, s.normal) < .001f,
+                  "shadow follows this corpse on the actual support");
+            float mid[3];
+            for (int j = 0; j < 3; ++j) mid[j] = .5f * (s.a[j] + s.b[j]);
+            if (s.part == c.part && dist(mid, c.center) < .003f) matches = true;
+        }
+        return matches;
+    };
+    check(ragdoll_has_corpse_pose() && tracks(contact) && shadowCount() > 5,
+          "a resting body casts separate limb and torso shadows");
+    RagdollShadowContact cached[RAGDOLL_PARTS + 1]{};
+    int total = ragdoll_shadow_contacts(cached, RAGDOLL_PARTS + 1);
+    check(total == shadowCount() && !memcmp(cached, shadows, total * sizeof(*cached)) &&
+          !ragdoll_shadow_contacts(nullptr, 1) && !ragdoll_shadow_contacts(shadows, 0) &&
+          ragdoll_shadow_contacts(shadows, 1) == 1 &&
+          !memcmp(&cached[1], &shadows[1], sizeof(*cached)), "stationary shadow and bounded output");
+    void* models[2] = {};
+    check(ragdoll_shadow_models(nullptr, 0) && !ragdoll_shadow_models(nullptr, 1) &&
+          !ragdoll_shadow_models(models, 0) && ragdoll_shadow_models(models, 1) == 1 &&
+          models[0] == actor.top && !models[1], "the light collector sees the displayed corpse model");
+    auto projection = [&](float side) {
+        g_shadowRay[0] = side * .8f;
+        g_shadowRay[1] = -.6f;
+        const int before = g_shadowCalls;
+        int n = shadowCount();
+        check(g_shadowCalls == before + 1 && g_shadowTop == actor.top &&
+              g_shadowCenter[1] > kFloor && g_shadowCenter[1] < kFloor + .6f,
+              "one light sample per model at its displayed torso, even when asleep");
+        check(n == 2 * total, "side light adds one projection per contact on a flat floor");
+        for (int i = 0; i + 1 < n; i += 2) {
+            const auto& base = shadows[i];
+            const auto& cast = shadows[i+1];
+            check(base.cast == -1 && cast.cast == 1 && base.part == cast.part &&
+                  dist(base.a, cached[i/2].a) < .001f && dist(base.b, cached[i/2].b) < .001f,
+                  "directional shadow keeps a reduced contact directly under the same limb");
+            check((cast.a[0] - base.a[0]) * side > 0 && (cast.b[0] - base.b[0]) * side > 0 &&
+                  fabsf(cast.a[2] - base.a[2]) < .001f && fabsf(cast.b[2] - base.b[2]) < .001f &&
+                  fabsf(cast.a[1] - kFloor) < .001f && fabsf(cast.b[1] - kFloor) < .001f,
+                  "projection travels along the light ray and ends on the floor");
+            if (base.gapA > .001f)
+                check(fabsf((cast.a[0] - base.a[0]) * side - (base.radius + base.gapA) * 4.f/3) < .002f,
+                      "displacement is proportional to the height of the capsule axis");
+        }
+    };
+    projection(1);
+    projection(-1);
+    g_shadowRay[0] = 0;
+    for (float vertical : {-1.f, 1.f, 0.f}) {
+        g_shadowRay[1] = vertical;
+        check(shadowCount() == total && !memcmp(cached, shadows, total * sizeof(*cached)),
+              "overhead or absent light restores the unattenuated contact without stale casts");
+    }
+    float across[] = {0, kFloor + .1f, -4.1f}, off[] = {0, kFloor + .1f, 1.1f};
+    float shoe[] = {7.8f, kFloor + .17f, 0}, farShoe[] = {10, kFloor + .17f, 0};
+    g_level_on = false; // no triangles available from the active render list
+    check(ragdoll_step_floor(shoe, .34f, point, normal) == 1 && normal[1] > .999f &&
+          fabsf(point[1] - kFloor) < .001f && point[0] == shoe[0] && point[2] == shoe[2],
+          "living feet can query the static physics floor away from a sleeping body");
+    check(!ragdoll_step_floor(farShoe, .34f, point, normal) && !ragdoll_step_floor(off, .5f, point, normal) &&
+          !ragdoll_step_floor(shoe, .05f, point, normal) && !ragdoll_step_floor(nullptr, .34f, point, normal),
+          "footprints reject stale distant meshes, undersides and out-of-range floors");
+    g_level_on = true;
+    check(ragdoll_pool_floor(&actor, across, .5f, nullptr, point, normal) &&
+          !ragdoll_pool_floor(&actor, across, .5f, contact.center, point, normal),
+          "the same floor beyond a wall is unreachable");
+    check(!ragdoll_pool_floor(&actor, off, .5f, nullptr, point, normal),
+          "the underside beyond a ledge cannot receive blood");
+    check(!ragdoll_pool_contacts(&contact, 0) && !ragdoll_pool_contacts(nullptr, 1) &&
+          !ragdoll_pool_floor(&actor, across, 0, nullptr, point, normal) &&
+          !ragdoll_pool_floor(&actor, across, .05f, nullptr, point, normal),
+          "pool capacity and probe depth are bounded");
+    ragdoll_state(&actor, &state);
+    check(!state.awake, "looking for the floor leaves a sleeping body alone");
+    const float slide[] = {10, 0, 0};
+    ragdoll_hit(&actor, kTorso, slide, 7);
+    moved_in(1.5f, home);
+    RagdollPoolContact moved = {};
+    check(ragdoll_pool_contacts(&moved, 1) == 1 && moved.id == contact.id &&
+          moved.center[0] > contact.center[0] + .1f && fabsf(moved.center[1] - kFloor) < .001f,
+          "the source follows the displaced body on the same floor");
+    check(tracks(moved), "moving a sleeping body replaces its old shadow");
+    check(dustHits == 1, "a sideways slide does not replay the landing");
+    ragdoll_wave(moved.center, 0, 1, 2, 6, 2, 1, 1);
+    moved_in(.15f, home);
+    ragdoll_state(&actor, &state);
+    check(state.bounds_min[1] > kFloor + .1f && !ragdoll_pool_contacts(&moved, 1),
+          "the trail breaks when an explosion lifts the corpse off the ground");
+    actor.alive_dead = false;
+    check(!ragdoll_owns_landing(&actor), "a revived actor regains its own effects");
+    check(!ragdoll_pool_contacts(&contact, 1), "a reused living actor never feeds an old pool");
+    check(!shadowCount(), "a revived actor sheds the corpse shadow immediately");
+    unsigned previous = contact.id;
+    g_profile_triangles = [](void*, float* out, int) {
+        float l = kFloor - 1, h = kFloor + 1;
+        const float ramp[] = {-10,l,-10, -10,l,10, 10,h,10, -10,l,-10, 10,h,10, 10,h,-10};
+        memcpy(out, ramp, sizeof ramp);
+        return 2;
+    };
+    spawn();
+    g_profile_triangles = nullptr;
+    float uphill[] = {.5f, kFloor + .2f, 0};
+    check(ragdoll_pool_contacts(&contact, 1) == 1 && contact.id != previous &&
+          ragdoll_pool_floor(&actor, uphill, .4f, contact.center, point, normal) &&
+          fabsf(point[1] - kFloor - .05f) < .001f && normal[0] < -.09f && normal[1] > .99f &&
+          dist(contact.normal, normal) < .001f, "a new corpse on a ramp follows the surface slope");
+    check(ragdoll_step_floor(uphill,.4f,point,normal) == 1 && dist(contact.normal,normal) < .001f &&
+          fabsf(point[1] - kFloor - .05f) < .001f, "step and pool normals agree on the ramp");
+    check(tracks(contact), "shadows follow the ramp normal after actor reuse");
+    g_shadowRay[0] = .8f;
+    g_shadowRay[1] = -.6f;
+    bool onSlope = false;
+    for (int i = 0, n = shadowCount(); i < n; ++i)
+        onSlope |= shadows[i].cast > 0 && dist(contact.normal, shadows[i].normal) < .001f;
+    check(onSlope, "side light projects onto the sloped receiver");
+    for (int i = 0, n = shadowCount(); i < n; ++i)
+        for (const float* p : {shadows[i].a, shadows[i].b})
+            check(fabsf(p[1] - kFloor - .1f*p[0]) < .002f, "shadow endpoints lie on the ramp without bias");
+    g_level_on = false;
+    spawn();
+    check(!ragdoll_pool_contacts(&contact, 1) && !ragdoll_pool_floor(&actor, uphill, .4f, nullptr, point, normal),
+          "no pool on the safety slab without level triangles");
+    check(!ragdoll_step_floor(uphill,.4f,point,normal), "a private safety slab cannot receive a footprint");
+    check(!shadowCount(), "no shadow on a private catch slab");
+    check(!dustHits, "the private catch slab cannot emit dust");
+    memset(g_shadowRay, 0, sizeof g_shadowRay);
+    ragdoll_drop_all();
+    g_level_on = true;
+    make_actor(actor);
+    memcpy(actor.top, home, sizeof home);
+    actor.alive_dead = false;
+    float knock = config_menu_get(MENU_KNOCK);
+    check(config_menu_set(MENU_KNOCK, 1) && ragdoll_knock(&actor, slide, 7, 0), "knock a living actor down");
+    moved_in(1.f, home);
+    check(ragdoll_downed(&actor) && !ragdoll_pool_contacts(&contact, 1),
+          "a temporary knockdown leaves no pool");
+    check(!shadowCount(), "a living actor keeps the game's shadow");
+    check(!dustHits && !ragdoll_owns_landing(&actor), "a live knockdown keeps its native effects");
+    ragdoll_drop_all();
+    config_menu_set(MENU_KNOCK, knock);
+    kill("pool under a folded body against a wall", 7, "Pelvis", 5, true);
+    check(ragdoll_pool_contacts(&contact, 1) == 1 && contact.part == kTorso &&
+          fabsf(contact.center[1] - kFloor) < .001f, "a chest resting on the arms still feeds a floor pool");
+    ragdoll_drop_all();
+    check(!ragdoll_has_corpse_pose() && !shadowCount(), "dropping the level clears all shadows");
+}
+
+void dust_landings() {
+    Actor& actor = g_actor[0];
+    float home[12];
+    placement_at(0, 0, kFloor, 0, home);
+    for (float height : {1.65f, 2.5f}) {
+        ragdoll_drop_all();
+        make_actor(actor);
+        memcpy(actor.top, home, sizeof home);
+        // Start with every shape clear of the floor. The skeleton root is
+        // offset from the lowest collider, so time the actual contact.
+        const float pose[] = {1,0,0, 0,0,-1, 0,1,0, 0,height,0};
+        memcpy(actor.node[0].local, pose, sizeof pose);
+        const float lead = height > 2 ? .25f : 0;
+        dustHits = 0;
+        check(ragdoll_spawn(&actor, lead), "spawn a falling corpse");
+        draw(0, home);
+        check(!dustHits && bool(ragdoll_owns_landing(&actor)) == !lead,
+              "landing ownership starts only when ragdoll physics takes over");
+        int impactFrame = -1, dustFrame = -1;
+        bool airborne = false;
+        RagdollState state{};
+        for (int i=0; i<frames(2.5f); ++i) {
+            ragdoll_advance(1.f / g_fps);
+            draw(0, home);
+            if (impactFrame < 0 && ragdoll_state(&actor, &state) && state.built) {
+                const float gap = state.bounds_min[1] - kFloor;
+                if (gap > .2f && state.vertical_speed < -.3f) airborne = true;
+                if (airborne && gap <= .005f) impactFrame = i;
+            }
+            if (!dustHits || dustFrame >= 0) continue;
+            dustFrame = i;
+            ragdoll_state(&actor, &state);
+            check(dustThread == GetCurrentThreadId() && dustOwner == &actor &&
+                  ragdoll_owns_landing(&actor) && state.awake &&
+                  fabsf(dustAt[1] - kFloor) < .002f && dustUp[1] > .99f,
+                  "dispatch a live impact on the game thread before the body sleeps");
+        }
+        printf("landing dust: floor frame %d, cue frame %d, animation %.2f s, %d puff(s) at %.0f fps\n",
+               impactFrame, dustFrame, lead, dustHits, g_fps);
+        check(impactFrame >= 0 && dustHits == 1 && dustFrame == impactFrame,
+              "landing cue on the contact frame with no delayed duplicate");
+    }
+    ragdoll_drop_all();
+}
+
+void shadow_surfaces() {
+    printf("corpse shadows on a ledge and a moving lift\n");
+    Actor& actor = g_actor[0];
+    float home[12];
+    RagdollShadowContact shadows[kShadowSlots]{};
+    auto spawn = [&](float y) {
+        ragdoll_drop_all();
+        make_actor(actor);
+        placement_at(0, 0, y, 0, home);
+        memcpy(actor.top, home, sizeof home);
+        check(ragdoll_spawn(&actor, 0), "spawn a shadow caster");
+        draw(0, home);
+    };
+    // Both knees extend past the edge. The ceiling 20 cm below faces down.
+    g_edge_z = .025f;
+    g_shadowRay[2] = .8f;
+    g_shadowRay[1] = -.6f;
+    spawn(kFloor);
+    int count = ragdoll_shadow_contacts(shadows, kShadowSlots);
+    bool foot = false;
+    for (int i = 0; i < count; ++i) {
+        const auto& s = shadows[i];
+        foot |= s.part == kFootL;
+        check(s.part != kHead && s.part != kTorso && s.part != kPelvis,
+              "high body parts are outside the contact shadow range");
+        for (const float* p : {s.a, s.b})
+            check(p[2] <= g_edge_z + .001f && fabsf(p[1] - kFloor) < .001f,
+                  "no shadow spans the ledge or projects onto a ceiling");
+    }
+    check(foot, "a low foot casts a shadow even without torso contact");
+    g_edge_z = 60;
+
+    g_shadowRay[2] = -.8f;
+    g_wall_z = -.34f;
+    spawn(kFloor);
+    count = ragdoll_shadow_contacts(shadows, kShadowSlots);
+    bool blocked = false;
+    for (int i = 0; i < count; ++i) {
+        const auto& s = shadows[i];
+        blocked |= s.cast == 0;
+        for (const float* p : {s.a, s.b})
+            check(p[2] >= g_wall_z - .001f && fabsf(p[1] - kFloor) < .001f,
+                  "a side ray cannot cross a wall to reach the next floor");
+    }
+    check(blocked, "a wall blocks a cast but leaves its full contact");
+    g_wall_z = 0;
+
+    static PlatformMesh lift;
+    testDoor = {};
+    testDoor.key = &lift;
+    testDoor.platform = &lift;
+    testDoor.half[0] = testDoor.half[2] = 3.f;
+    testDoor.half[1] = .11f;
+    placement_at(0, 0, kFloor + 1.f - .11f, 0, testDoor.world);
+    spawn(kFloor + 1.f);
+    moved_in(1.f, home);
+    for (int step = 0; step < 2; ++step) {
+        int n = ragdoll_shadow_contacts(shadows, kShadowSlots);
+        check(n > 0, "a body on a lift casts a shadow without leaving a permanent stain");
+        bool onLift = false;
+        for (int i = 0; i < n; ++i) onLift |= shadows[i].cast > 0;
+        check(onLift, "the moving lift receives a cast from side light");
+        for (int i = 0; i < n; ++i)
+            check(fabsf(shadows[i].a[1] - home[10]) < .01f && fabsf(shadows[i].b[1] - home[10]) < .01f,
+                  "shadow follows the actual deck height");
+        if (!step) {
+            for (int frame = 0; frame < frames(.5f); ++frame) {
+                testDoor.world[10] += .5f / g_fps;
+                home[10] = testDoor.world[10] + .11f;
+                ragdoll_advance(1.f / g_fps);
+                draw(0, home);
+            }
+            moved_in(.15f, home);
+        }
+    }
+    testDoor = {};
+    memset(g_shadowRay, 0, sizeof g_shadowRay);
+    ragdoll_drop_all();
+}
+
 /* Bullets into a lying corpse: only their real path moves it. */
 void corpse() {
     printf("bullets into a corpse\n");
     kill("corpse to shoot", 3, "Torso", 1);
     Sleep(200);                 /* past the volley that killed him */
+    static int living, dead, site, fired, playerHits, areaHits;
+    static bool located, hasOrigin;
+    static float shotOrigin[3], bruiseAt[3], bruiseDir[3];
+    living = dead = playerHits = areaHits = 0;
+    policy_set_wound_handler([](void* actor, int part, const float* point, const float* dir,
+                                int weapon, float damage, int corpseHit, const float* origin) {
+        check(actor && part >= 0 && part < RAGDOLL_PARTS && dir,
+            "a wound identifies a target, a bone and a shot direction");
+        if (weapon == WOUNDS_FIRE || weapon == WOUNDS_BLAST) {
+            check(damage == 5 && dir && (dir[0] || dir[1] || dir[2]), "area damage keeps its strength and direction");
+            ++areaHits;
+        }
+        if (weapon == WOUNDS_PIPE || weapon == WOUNDS_BAT) {
+            check(damage > 0 && point && dir, "a bruise has positive damage and a contact");
+            memcpy(bruiseAt, point, sizeof bruiseAt);
+            memcpy(bruiseDir, dir, sizeof bruiseDir);
+        }
+        if (actor == game_player()) ++playerHits;
+        if (corpseHit) ++dead;
+        else ++living;
+        site = part;
+        fired = weapon;
+        located = point != nullptr;
+        hasOrigin = origin != nullptr;
+        if (origin) memcpy(shotOrigin, origin, sizeof shotOrigin);
+    });
     g_weapon = 5;
     static char bullet[8][8];
     float home[12];
@@ -1192,6 +1569,18 @@ void corpse() {
     ragdoll_state(&g_actor[0], &s);
     float x = s.pelvis[0], y = s.pelvis[1], z = s.pelvis[2];
     g_blood = g_sprays = g_boneOnly = 0;
+    RagdollAreaContact touched[2] = {};
+    float flame[3] = {x, kFloor + .02f, z}, distant[3] = {x, y + 3.f, z};
+    check(ragdoll_area_contacts(flame, .4f, touched, 2) == 1 &&
+          touched[0].character == &g_actor[0] && touched[0].top == g_actor[0].top &&
+          touched[0].distance <= .4f && dist(touched[0].point, flame) <= .4f,
+          "a small flame reaches a single part on the resting corpse");
+    check(!ragdoll_area_contacts(distant, .4f, touched, 2) && !ragdoll_area_contacts(flame, 0, touched, 2) &&
+          !ragdoll_area_contacts(flame, .4f, touched, 0), "out of range and empty area queries");
+    RagdollState after = {};
+    ragdoll_state(&g_actor[0], &after);
+    check(after.awake == s.awake && after.max_speed == s.max_speed && !dist(after.pelvis, s.pelvis),
+          "a visual contact does not wake or move a corpse");
 
     float over[3] = { x - 3.0f, y + 1.0f, z }, past[3] = { x + 3.0f, y + 1.0f, z };
     fly(&bullet[0], over, past);
@@ -1201,13 +1590,26 @@ void corpse() {
     fly(&bullet[1], muzzle, near_it);
     check(moved_in(0.3f, home) < 0.01f, "a bullet on its way does not move the body yet");
     check(!g_blood && !g_sprays, "a miss or a bullet still in flight makes no blood");
+    check(!living && !dead, "a miss does not enqueue a wound");
     fly(&bullet[1], near_it, beyond);
+    check(dead == 1 && located && fired == 5, "a capsule-only wound includes the entry point");
+    check(hasOrigin && dist(shotOrigin, muzzle) < .001f && dist(shotOrigin, g_bloodAt) > 2.f,
+        "a corpse hit retains the original launch point across flight segments");
     check(g_blood == 1 && g_bloodAt[0] > near_it[0] && g_bloodAt[0] < x &&
         fabsf(g_bloodAt[1] - y) < 0.001f && fabsf(g_bloodAt[2] - z) < 0.001f,
         "a physics hit emits blood at the entry side of the body");
     float first = moved_in(1.5f, home);
     printf("  corpse: moved %.2f\n", first);
     check(first > 0.2f, "a bullet moves the corpse when it gets there");
+    check(dist(g_actor[0].top + 9, home + 9) > .1f, "the corpse draw root has left the controller");
+    items(g_actor[0]); /* Impact queries must agree with the relocated, drawn bones. */
+    float skull[3], chest[3];
+    game_bone_point(&g_actor[0], "Head", skull);
+    game_bone_point(&g_actor[0], "Torso", chest);
+    float height = dist(skull, chest);
+    for (int i = 0; i < 3; ++i) skull[i] += .1f*(skull[i]-chest[i])/height;
+    check(ragdoll_area_contacts(skull, .11f, touched, 2) == 1 &&
+          touched[0].part == kHead, "a head contact follows the displaced body");
 
     /* The same bullet, still inside the body on the next frame. */
     ragdoll_state(&g_actor[0], &s);
@@ -1218,6 +1620,7 @@ void corpse() {
     moved_in(1.5f, home);
     fly(&bullet[2], b, c);
     check(g_blood == 2 && g_sprays == 2, "one spray and decal per shot even when crossing in two frames");
+    check(dead == 2, "two consecutive frames of the same crossing add one wound");
     check(moved_in(0.5f, home) < 0.03f, "one bullet pushes a body once");
     /* Reuse the projectile for a chest hit. A long ray across the hips can
        catch a thigh first, which should no longer move the whole body. */
@@ -1230,6 +1633,7 @@ void corpse() {
     e[0] += 1.0f;
     fly(&bullet[2], d, e);
     check(g_blood == 3 && g_sprays == 3 && !g_boneOnly, "a reused projectile can produce blood again");
+    check(hasOrigin && dist(shotOrigin, d) < .001f, "a reused projectile has a new launch position");
     float next = moved_in(1.0f, home);
     printf("  corpse: the next shot moved it %.2f\n", next);
     check(next > 0.05f, "the next shot from the same projectile counts");
@@ -1244,12 +1648,14 @@ void corpse() {
     g_weapon = 5;
     fly(&bullet[6], m, n);
     check(g_sprays == 3 && g_blood == 3, "a grenade has no bullet spray or decal");
+    check(dead == 3, "a reused bullet creates another wound, a grenade does not");
     check(moved_in(0.5f, home) < 0.03f, "a thrown grenade does not hit like a bullet");
 
     /* The game reports a hit the capsules miss. */
     float f[3] = { 50.0f, 50.0f, 50.0f }, g[3] = { 50.0f, 50.0f, 49.0f };
     fly(&bullet[3], f, g, &g_actor[0], "Torso");
     check(g_blood == 3 && g_sprays == 4 && g_boneOnly == 1, "an engine-only hit sprays from the reported bone");
+    check(dead == 4 && !located && site == kTorso, "a reported bone suffices without a capsule crossing");
     check(moved_in(1.0f, home) > 0.2f, "the game's own hit still counts");
 
     /* Two seconds of Ingram fire that follows the body. */
@@ -1269,23 +1675,177 @@ void corpse() {
     printf("  corpse under fire: dragged %.2f\n", dist(s.pelvis, start));
     check(dist(s.pelvis, start) > 0.3f && dist(s.pelvis, start) < 5.0f, "a burst drags the corpse, not across the room");
     int effects = g_blood, sprays = g_sprays;
+    int wounds = dead;
     float above[3] = { s.pelvis[0], s.pelvis[1] + 1.0f, s.pelvis[2] };
     fly(&bullet[5], above, s.pelvis, &g_actor[0], "Pelvis");
     check(g_blood == effects && g_sprays == sprays + 1 && g_boneOnly == 1,
         "a matching native report and capsule hit give one spray without a second decal");
+    check(dead == wounds + 1 && located, "native and capsule hits merge at the actual contact");
 
     /* The bullet that kills must not push the corpse it has just made; the other
        pellets of that shot must, as their paths reach it. */
     float lone = kill("killed by a flying bullet", 3, "Torso", 1).travel;
+    int aliveBefore = living;
     float single = shot_dead(&bullet[0], 3, 1);
     check(g_blood == effects && g_sprays == sprays + 1, "the native killing shot does not get a second effect");
+    check(living == aliveBefore + 1 && dead == wounds + 1,
+        "a lethal bullet leaves only the live entry before death");
     printf("  killed in flight: travel %.2f, by report alone %.2f\n", single, lone);
     check(std::fabs(single - lone) < 0.25f, "the killing bullet pushes once");
     float pellet = shot_dead(&bullet[0], 7, 1);
     float shot = shot_dead(&bullet[0], 7, 5);
     printf("  pellets in flight: one %.2f, five %.2f\n", pellet, shot);
     check(shot > pellet + 0.5f && shot > lone && shot < 5.0f, "every pellet of the killing shot counts");
+    check(living == aliveBefore + 3 && dead == wounds + 5 && fired == 7,
+        "different pellets of a killing shot retain independent wounds");
+    /* A bat or pipe may leave only a geometric corpse hit and no game
+       damage. The sweep and a later wave must still produce one mark. */
+    for (int kind : {WOUNDS_PIPE, WOUNDS_BAT}) {
+        float target[3];
+        check(game_bone_point(&g_actor[0], "Head", target), "find the fallen head");
+        check(game_bone_point(&g_actor[0], "Torso", chest), "find the fallen torso");
+        float high[3], down[3], length = dist(target, chest);
+        for (int i = 0; i < 3; ++i) {
+            down[i] = (chest[i] - target[i])/length;
+            high[i] = target[i] - .35f*down[i];
+        }
+        g_weapon = kind == WOUNDS_PIPE ? 1 : 2;
+        int before = dead;
+        policy_forget_swing(&bullet[6]);
+        policy_flight_begin(&bullet[6], high, 1, 0, down);
+        check(policy_flight_end_swing(high, target, kind) && dead == before + 1 &&
+              located && site == kHead && fired == kind && dist(bruiseDir,down) < .001f,
+              "a melee sweep on a physical head needs no damage event");
+        policy_swing_contact(&g_actor[0], &bullet[6], kind, kHandR, target, down);
+        check(dead == before + 1 && site == kHead, "a second area contact cannot repaint a stroke");
+    }
     ragdoll_drop_all();
+
+    Actor& enemy = g_actor[23];
+    make_actor(enemy);
+    memcpy(enemy.top, home, sizeof home);
+    enemy.alive_dead = false;
+    const float way[] = {0, 0, -1};
+    g_weapon = 3;
+    aliveBefore = living;
+    policy_flight_begin(&bullet[7], g_eye, 1, 0, way);
+    for (int i = 0; i < 2; ++i)
+        check(!policy_on_bullet(&enemy, game_player(), 0, 12, 5, 0, "JBack"),
+            "a wound does not opt a character in to physical reactions");
+    policy_flight_end(g_eye, nullptr);
+    check(living == aliveBefore + 1 && site == kTorso && fired == 3 && located,
+        "one bullet through a jacket adds one located wound with hit reactions off");
+    policy_on_bullet(&enemy, game_player(), 0, 12, 5, 0, "Gun");
+    policy_on_bullet(&enemy, game_player(), 0, 12, 5, 2, "Torso");
+    check(areaHits == 1 && fired == WOUNDS_FIRE && site == kTorso && !hasOrigin,
+        "a positive fire tick creates a burn even when a pistol is equipped");
+    policy_on_bullet(&enemy, game_player(), 0, 12, 0, 0, "Torso");
+    g_weapon = 1;
+    policy_on_bullet(&enemy, game_player(), 0, 12, 5, 0, "Torso");
+    check(living == aliveBefore + 2, "a held pipe alone does not identify a melee projectile");
+    for (int type : {2, 4}) {
+        for (float blocked : {0.f, -1.f, NAN, INFINITY})
+            policy_on_bullet(&enemy, nullptr, 0, 12, blocked, type, "");
+        policy_on_bullet(&enemy, nullptr, 1, 0, 0, type, "");
+    }
+    float center[3];
+    check(game_blast_center(&g_barrel, center), "fixture has a placed barrel");
+    int melee = policy_before_explosion(BLAST_MELEE, nullptr);
+    policy_on_bullet(&enemy, game_player(), 0, 12, 5, 4, "");
+    policy_after_explosion(BLAST_MELEE, melee, center, 1);
+    check(areaHits == 1 && living == aliveBefore + 2, "blocked damage and melee waves cause no area marks");
+    check(!policy_on_bullet(&enemy, &g_barrel, 0, 12, 5, 4, "") &&
+          areaHits == 2 && fired == WOUNDS_BLAST && site == kTorso && hasOrigin && dist(shotOrigin, center) < .001f,
+          "a scripted blast reports the prop origin without a projectile or a weapon");
+    check(!policy_on_bullet(&enemy, &g_barrel, 1, 0, 5, 2, "") && areaHits == 3 &&
+          fired == WOUNDS_FIRE && site == kPelvis && hasOrigin && dist(shotOrigin, center) < .001f,
+          "a placed fire can burn an unrigged corpse");
+    g_weapon = 3;
+    wounds = dead;
+    policy_flight_begin(&bullet[7], near_it, 1, 0, nullptr);
+    for (int i = 0; i < 2; ++i)
+        policy_on_bullet(&enemy, nullptr, 1, 0, 5, 0, "Head");
+    policy_flight_end(near_it, nullptr);
+    check(dead == wounds + 1 && site == kHead && !located,
+        "an unrigged corpse receives one bone-only wound even without a ray");
+    check(hasOrigin && dist(shotOrigin, near_it) < .001f, "a directionless hit retains its flight origin");
+    Actor& shooter = g_actor[21];
+    make_actor(shooter);
+    placement_at(.8f, 3.f, -3.985f, -5.f, shooter.top);
+    float gun[3];
+    check(game_bone_point(&shooter, "Gun", gun), "synchronous shot has a weapon mount");
+    policy_on_bullet(&enemy, &shooter, 1, 0, 5, 1, "Head");
+    check(hasOrigin && dist(shotOrigin, gun) < .001f, "a synchronous shot starts at the shooter's weapon");
+    policy_on_bullet(&enemy, nullptr, 1, 0, 5, 1, "Head");
+    check(!hasOrigin, "missing shooter and trajectory leave the range unknown");
+
+    Actor& player = g_actor[22];
+    make_actor(player);
+    memcpy(player.top, home, sizeof home);
+    player.alive_dead = false;
+    void* previousPlayer = g_test_player;
+    g_test_player = &player;
+    float head[3];
+    game_bone_point(&player, "Head", head);
+    float from[] = {head[0], head[1], head[2] + 1}, to[] = {head[0], head[1], head[2] - 1};
+    aliveBefore = living;
+    wounds = dead;
+    policy_flight_begin(&bullet[0], from, 0, 7, way);
+    check(!policy_on_bullet(&player, &enemy, 0, 5, 5, 1, "Head") && !ragdoll_reacting(&player),
+        "Max's headshot does not start enemy physics");
+    player.alive_dead = true;
+    policy_on_death(&player);
+    policy_flight_end(from, to);
+    check(playerHits == 1 && living == aliveBefore + 1 && dead == wounds && site == kHead && located,
+        "the lethal player headshot is reported once before health falls");
+    check(hasOrigin && dist(shotOrigin, from) < .001f, "the player's lethal wound carries the pellet origin");
+    draw(22, home);
+    policy_flight_begin(&bullet[1], from, 0, 7, way);
+    policy_on_bullet(&player, &enemy, 1, 0, 5, 1, "Head");
+    policy_flight_end(from, to);
+    check(playerHits == 2 && dead == wounds + 1 && site == kHead && fired == 7 && ragdoll_has(&player),
+        "another pellet on the player's physical body gives one additional wound");
+    check(!policy_on_bullet(&player, nullptr, 1, 0, 5, 4, "") && playerHits == 3 &&
+          areaHits == 4 && fired == WOUNDS_BLAST && !hasOrigin && dead == wounds + 2,
+          "a player corpse receives a blast mark with no recorded source");
+    /* A delayed melee wave uses the same projectile as direct contact,
+       even after the engine changes ownership. */
+    const void* swing = &bullet[2];
+    policy_forget_swing(swing);
+    for (float blocked : {0.f, -1.f, NAN, INFINITY})
+        policy_wound_swing(&player, &enemy, 1, blocked, 0, "Head", swing, WOUNDS_PIPE, head, way);
+    for (int type : {2, 3, 4})
+        policy_wound_swing(&player, &enemy, 1, 5, type, "Head", swing, WOUNDS_PIPE, head, way);
+    policy_wound_swing(&player, &enemy, 1, 5, 0, "Head", swing, 5, head, way);
+    check(playerHits == 3, "blocked damage, fire, falls, blasts and other weapons never count as a swing");
+    game_bone_point(&player, "Head", head);
+    policy_wound_swing(&player, &enemy, 1, 1, 0, "Head", swing, WOUNDS_PIPE, head, way);
+    check(playerHits == 4 && dead == wounds + 3 && site == kHead && fired == WOUNDS_PIPE &&
+          std::fabs(dist(head, bruiseAt) - .1f) < .001f && dist(bruiseDir, way) < .001f,
+          "direct pipe contact keeps the named bone, incoming direction and contact side");
+    aliveBefore = living;
+    melee = policy_before_explosion(BLAST_MELEE, swing);
+    policy_wound_swing(&player, &player, 1, 9, 0, "", swing, WOUNDS_PIPE, center, way);
+    policy_wound_swing(&enemy, &shooter, 0, 9, 0, "Hand-L", swing, WOUNDS_PIPE, nullptr, nullptr);
+    policy_after_explosion(BLAST_MELEE, melee, center, 1);
+    float hand[3];
+    game_bone_point(&shooter, "Hand-R", hand);
+    check(playerHits == 4 && living == aliveBefore + 1 && site == kHandL && fired == WOUNDS_PIPE &&
+          hasOrigin && dist(hand, shotOrigin) < .001f, "a second victim is distinct and a stationary swing uses the hand");
+    policy_forget_swing(swing);
+    policy_wound_swing(&enemy, &shooter, 0, 5, 0, "JBack", swing, WOUNDS_BAT, head, way);
+    policy_wound_swing(&enemy, &shooter, 0, 5, 0, "Head", swing, WOUNDS_BAT, head, way);
+    check(living == aliveBefore + 1, "a duplicate cannot move a jacket contact to the face");
+    policy_forget_swing(swing);
+    policy_wound_swing(&enemy, &shooter, 0, 5, 0, "Hand-L", swing, WOUNDS_BAT, nullptr, nullptr);
+    check(living == aliveBefore + 2 && site == kHandL && fired == WOUNDS_BAT,
+          "a reused projectile can hit the hand even on a skin that shares material with the face");
+    policy_clear_flights();
+    policy_wound_swing(&enemy, &shooter, 0, 5, 0, "Hand-R", swing, WOUNDS_BAT, nullptr, nullptr);
+    check(living == aliveBefore + 3 && site == kHandR, "a loaded game cannot inherit a previous swing");
+    ragdoll_drop_all();
+    g_test_player = previousPlayer;
+    policy_set_wound_handler(nullptr);
 }
 
 /* The angle between the spine now and the spine as it was, in degrees. */
@@ -1403,6 +1963,7 @@ float blown(float away, Beyond beyond = kOpen, float throw_speed = 2.0f) {
         ragdoll_advance(1.0f / g_fps);
         ragdoll_state(&g_actor[0], &s);
         if (!s.built) {
+            check(!ragdoll_restore_corpse_pose(&g_actor[0]), "blast animation keeps its native shadows before handover");
             home[11] += throw_speed / g_fps;   /* thrown by the animation */
             home[10] += 1.0f / g_fps;
         }
@@ -1799,6 +2360,15 @@ float burnt(const wchar_t* path, const char* text, Burn what, float& rose) {
     memcpy(g_actor[0].top, home, 48);
     game_bone_point(&g_actor[0], "Pelvis", start);
     float center[3] = { 0.0f, kFloor + 0.1f, -23.905f - 1.5f };
+    static int fatal;
+    fatal = 0;
+    policy_set_wound_handler([](void* actor,int part,const float*,const float*,int weapon,
+                                float damage,int dead,const float*) {
+        if (weapon != WOUNDS_FATAL_FIRE) return;
+        check(actor==&g_actor[0] && part==kHead && dead && damage==0,
+              "only the fire death requests a cosmetic head burn");
+        ++fatal;
+    });
     if (what == kBurnedOut || what == kShotInFire) {
         /* A tick of his own burning, then the death outside any blast. */
         policy_on_bullet(&g_actor[0], &g_actor[0], 0, 10.0f, 5.0f, 2, "");
@@ -1810,6 +2380,8 @@ float burnt(const wchar_t* path, const char* text, Burn what, float& rose) {
         policy_on_death(&g_actor[0]);
         policy_after_explosion(BLAST_FIRE, 12, center, 5.0f);
     }
+    policy_set_wound_handler(nullptr);
+    check(fatal==(what!=kShotInFire), "fire death marks the head, gunshot while burning does not");
     RagdollState s = {};
     ragdoll_state(&g_actor[0], &s);
     float when = s.built ? 0.0f : -1.0f;
@@ -2002,6 +2574,7 @@ float horizontal_impact(Actor& a, float speed, float slide, bool reaching, float
         dive_draw(a.top, a.top);
         simulated |= active::running();
         check(!ragdoll_has(&a), "active ragdoll leaves the living player out of corpse physics");
+        check(!ragdoll_restore_corpse_pose(&a), "living knockdowns keep their native shadows");
         world_of(a, 13, drawn);
         for (int k = 0; k < 12; ++k)
             grip = fmaxf(grip, std::abs(drawn[k] - left[k]));
@@ -3933,6 +4506,8 @@ void sheltered_corpse() {
     placement_at(0.0f, 0.0f, kFloor, -23.905f, home);
     game_bone_point(&g_actor[0], "Pelvis", pelvis);
     float center[3] = { pelvis[0], kFloor + 0.1f, g_shelter_z - 0.5f };
+    RagdollAreaContact contact;
+    check(!ragdoll_area_contacts(center, 5.f, &contact, 1), "a wall also shelters a corpse from fire");
     policy_before_explosion(BLAST_EXPLOSION, nullptr);
     policy_after_explosion(BLAST_EXPLOSION, 13, center, 5.0f);
     check(moved_in(2.0f, home) < 0.05f, "a wall shelters the lying body");
@@ -4684,6 +5259,16 @@ int main(int argc, char** argv) {
     bool serial = argc > 3 && !strcmp(argv[3], "serial");
     write_ini(base, serial ? "[PhysicsFixes]\r\nWorkerThreads=0\r\n" : "");
     config_load(base);
+    if (argc > 2 && !strcmp(argv[2], "wounds")) {
+        g_level_on = true;
+        corpse();
+        sheltered_corpse();
+        pool_surfaces();
+        shadow_surfaces();
+        dust_landings();
+        DeleteFileW(base);
+        return g_failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "corpse-contact")) {
         check_corpse_contacts();
         DeleteFileW(base);

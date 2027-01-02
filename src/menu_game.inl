@@ -81,7 +81,7 @@ static void __fastcall menu_read(void* file, void* edx, void* dest, const char* 
         g_menu.data = NULL;
         g_menu.length = 0;
         g_menu.served = 1;
-        game_log("menu: Options / MaxDynamics loaded (%d settings)", MENU_END - MENU_FIRST);
+        game_log("menu: Options / MaxDynamics loaded (%d settings)", MENU_VISIBLE_END - MENU_FIRST);
         return;
     }
 #ifndef MAXDYNAMICS_MENU_TEST
@@ -139,6 +139,16 @@ static float menu_position(int id, const MenuSettingInfo* s) {
 static float __fastcall menu_get_slider(void* self, void* edx, int id) {
     const MenuSettingInfo* s = menu_control(id, 1);
     return s ? menu_position(id, s) : g_get_slider(self, edx, id);
+}
+
+static void menu_reset_slider(int id) {
+    const MenuSettingInfo* s = menu_control(id, 1);
+    if (s) menu_change(id, s->usual, s);
+}
+
+static void menu_reset_toggle(int id) {
+    const MenuSettingInfo* s = menu_control(id, 0);
+    if (s && config_switch_available(id)) menu_change(id, s->usual, s);
 }
 
 static void __fastcall menu_set_slider(void* self, void* edx, int id, float position) {

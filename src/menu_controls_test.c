@@ -74,6 +74,16 @@ static int check_forwarding(void) {
         CHECK(forwarded_id == id && forwarded_slider == .75f);
         calls += 4;
     }
+    /* Internal effect IDs have no native controls. Neither dispatcher can change them. */
+    for (int id = MENU_VISIBLE_END; id < MENU_END; ++id) {
+        CHECK(!menu_setting(id) && config_wounds(id));
+        CHECK(!menu_get_toggle(NULL, NULL, id) && forwarded_id == id);
+        menu_set_toggle(NULL, NULL, id, 0);
+        CHECK(menu_get_slider(NULL, NULL, id) == .125f && forwarded_id == id);
+        menu_set_slider(NULL, NULL, id, 0);
+        CHECK(config_wounds(id));
+        calls += 4;
+    }
     menu_set_slider(NULL, NULL, MENU_FIRST - 1, -3);
     CHECK(forwarded_id == MENU_FIRST - 1 && forwarded_slider == -3);
     menu_set_toggle(NULL, NULL, MENU_END, 0x1234);
@@ -95,6 +105,28 @@ static float decimal(int units) {
     return (float)(units / 100.0);
 }
 
+static int check_slider_text(void) {
+    char text[24];
+    CHECK(!menu_slider_text(MENU_FIRST - 1, 0, text, sizeof text));
+    CHECK(!menu_slider_text(MENU_VISIBLE_END, 0, text, sizeof text));
+    CHECK(!menu_slider_text(MENU_JUMP, .2f, text, sizeof text));
+    CHECK(!menu_slider_text(MENU_WEIGHT, 5.1f, text, sizeof text));
+    CHECK(!menu_slider_text(MENU_WORKERS, -.5f, text, sizeof text));
+    CHECK(!menu_slider_text(MENU_WORKERS, strtof("nan", NULL), text, sizeof text));
+    CHECK(!menu_slider_text(MENU_IMPULSE_ID, strtof("inf", NULL), text, sizeof text));
+    CHECK(!menu_slider_text(MENU_WORKERS, -1, NULL, 7));
+    text[0] = 'x';
+    CHECK(!menu_slider_text(MENU_WORKERS, -1, text, 0) && text[0] == 'x');
+    text[6] = 'x';
+    CHECK(!menu_slider_text(MENU_WORKERS, -1, text, 6) && !text[0] && text[6] == 'x');
+    CHECK(menu_slider_text(MENU_WORKERS, -1, text, 7) && !strcmp(text, "(Auto)"));
+    CHECK(menu_slider_text(MENU_IMPULSE_ID, -0.f, text, 4) && !strcmp(text, "(0)"));
+    CHECK(menu_slider_text(MENU_JUMP, 1.234567f, text, sizeof text) && !strcmp(text, "(1.234567)"));
+    return 1;
+done:
+    return 0;
+}
+
 static int check_slider(int id, int low, int high, int step) {
     int ticks = (high - low) / step + 1;
     const MenuSettingInfo* s = menu_setting(id);
@@ -109,7 +141,9 @@ static int check_slider(int id, int low, int high, int step) {
     menu_set_slider(NULL, NULL, id, strtof("nan", NULL));
     CHECK(config_menu_get(id) == original && changes == before);
     for (int tick = 0; tick < ticks; ++tick) {
-        float target = decimal(low + tick * step);
+        char text[7], expected[16];
+        int units = low + tick * step;
+        float target = decimal(units);
         float normalized = (float)tick / (ticks - 1);
         int different = config_menu_get(id) != target;
         visits = seen;
@@ -117,6 +151,11 @@ static int check_slider(int id, int low, int high, int step) {
         if (config_menu_get(id) != target)
             fprintf(stderr, "tick %d: expected %.9g, got %.9g\n", tick, target, config_menu_get(id));
         CHECK(seen == visits + 1 && config_menu_get(id) == target);
+        if (units == -100) strcpy_s(expected, sizeof expected, "(Auto)");
+        else if (units % 10) sprintf_s(expected, sizeof expected, "(%d.%02d)", units / 100, units % 100);
+        else if (units % 100) sprintf_s(expected, sizeof expected, "(%d.%d)", units / 100, units / 10 % 10);
+        else sprintf_s(expected, sizeof expected, "(%d)", units / 100);
+        CHECK(menu_slider_text(id, config_menu_get(id), text, sizeof text) && !strcmp(text, expected));
         CHECK(changes == before + different);
         if (different) CHECK(changed_id == id && changed_value == target);
         CHECK(fabsf(menu_get_slider(NULL, NULL, id) - normalized) < .000001f);
@@ -132,13 +171,81 @@ done:
     return 0;
 }
 
+static int check_slider_resets(const wchar_t* path) {
+    float before[MENU_VISIBLE_END - MENU_FIRST];
+    unsigned calls = forwarded, saved = changes;
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id)
+        before[id - MENU_FIRST] = config_menu_get(id);
+    menu_reset_slider(1);
+    menu_reset_slider(MENU_WOUNDS_MASTER);
+    menu_reset_slider(MENU_VISIBLE_END);
+    CHECK(changes == saved && forwarded == calls);
+    int sliders = 0;
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id) {
+        const MenuSettingInfo* s = menu_setting(id);
+        if (!s->ticks) continue;
+        float usual = id == MENU_WORKERS ? -1.f : id == MENU_DODGE_HEIGHT ? 2.f :
+            id == MENU_EXPLOSION_TIME ? .2f :
+            (id == MENU_MOLOTOV_TIME || id == MENU_IMPULSE_ID) ? 2.5f : 1.f;
+        CHECK(config_menu_set(id, usual == s->low ? s->high : s->low));
+        menu_reset_slider(id);
+        CHECK(changes == ++saved && changed_id == id && changed_value == usual);
+        menu_reset_slider(id);
+        CHECK(changes == saved);
+        before[id - MENU_FIRST] = usual;
+        config_load(path);
+        for (int other = MENU_FIRST; other < MENU_VISIBLE_END; ++other)
+            CHECK(config_menu_get(other) == before[other - MENU_FIRST]);
+        ++sliders;
+    }
+    CHECK(sliders == 23 && forwarded == calls);
+    puts("Right-click defaults: 23 sliders, unchanged neighbours, repeat and INI reload OK");
+    return 1;
+done:
+    return 0;
+}
+
+static int check_toggle_resets(const wchar_t* path) {
+    float before[MENU_VISIBLE_END - MENU_FIRST];
+    unsigned calls = forwarded, saved = changes;
+    int on = 0, off = 0;
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id)
+        before[id - MENU_FIRST] = config_menu_get(id);
+    menu_reset_toggle(1);
+    menu_reset_toggle(MENU_IMPULSE_ID);
+    menu_reset_toggle(MENU_VISIBLE_END);
+    CHECK(changes == saved && forwarded == calls);
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id) {
+        const MenuSettingInfo* s = menu_setting(id);
+        if (s->ticks) continue;
+        CHECK(config_switch_available(id) && config_menu_set(id, 1.f - s->usual));
+        menu_reset_toggle(id);
+        CHECK(changes == ++saved && changed_id == id && changed_value == s->usual);
+        CHECK(menu_get_toggle(NULL, NULL, id) == s->usual);
+        menu_reset_toggle(id);
+        CHECK(changes == saved);
+        config_load(path);
+        for (int other = MENU_FIRST; other < MENU_VISIBLE_END; ++other)
+            CHECK(config_menu_get(other) == (other == id ? s->usual : before[other - MENU_FIRST]));
+        /* Restore parent switches so later children remain available. */
+        CHECK(config_menu_set(id, before[id - MENU_FIRST]));
+        if (s->usual) ++on;
+        else ++off;
+    }
+    CHECK(on == 12 && off == 20 && forwarded == calls);
+    puts("Right-click defaults: 32 switches, 12 On, 20 Off, locked, repeat and INI reload OK");
+    return 1;
+done:
+    return 0;
+}
+
 static int check_controls(void) {
     unsigned calls = forwarded;
     int toggles = 0, sliders = 0;
     /* Exercise every switch with all its prerequisites available. */
     CHECK(config_menu_set(MENU_DODGE, 1) && config_menu_set(MENU_WEAPONS, 1) &&
           config_menu_set(MENU_KNOCK, 1) && config_menu_set(MENU_BLAST_ENEMIES, 1));
-    for (int id = MENU_FIRST; id < MENU_END; ++id) {
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id) {
         if (id >= MENU_IMPULSE_ID && id <= MENU_SNIPER)
             CHECK(check_slider(id, 0, 500, 10));
         else if (id == MENU_WORKERS)
@@ -154,9 +261,11 @@ static int check_controls(void) {
         else if (id == MENU_MOLOTOV_TIME)
             CHECK(check_slider(id, 0, 600, 10));
         else {
+            char text[24];
             unsigned before = changes, visits = seen;
             unsigned initial = (unsigned)config_menu_get(id);
             CHECK(!menu_setting(id)->ticks && menu_get_toggle(NULL, NULL, id) == initial);
+            CHECK(!menu_slider_text(id, config_menu_get(id), text, sizeof text));
             menu_set_toggle(NULL, NULL, id, 0x7700 | initial);
             CHECK(changes == before && seen == visits + 2);
             menu_set_toggle(NULL, NULL, id, 0x7700 | !initial);
@@ -169,7 +278,25 @@ static int check_controls(void) {
         }
         ++sliders;
     }
-    CHECK(calls == forwarded && sliders == 23 && toggles == 31);
+    CHECK(calls == forwarded && sliders == 23 && toggles == 32);
+    return 1;
+done:
+    return 0;
+}
+
+static int check_wound_control(const wchar_t* path) {
+    unsigned before = changes;
+    for (unsigned enabled = 0; enabled <= 1; ++enabled) {
+        menu_set_toggle(NULL, NULL, MENU_WOUNDS_MASTER, enabled);
+        CHECK(changes == before + 1 + enabled && changed_id == MENU_WOUNDS_MASTER);
+        CHECK(menu_get_toggle(NULL, NULL, MENU_WOUNDS_MASTER) == enabled);
+        for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+            CHECK(config_wounds(id) == (int)enabled);
+        config_load(path);
+        CHECK(menu_get_toggle(NULL, NULL, MENU_WOUNDS_MASTER) == enabled);
+        for (int id = MENU_WOUNDS_MASTER; id < MENU_END; ++id)
+            CHECK(config_wounds(id) == (int)enabled);
+    }
     return 1;
 done:
     return 0;
@@ -185,6 +312,7 @@ static int check_disarm_controls(const wchar_t* path) {
     for (int id = MENU_DISARM_BERETTA; id <= MENU_DISARM_SNIPER; ++id) {
         CHECK(!menu_get_toggle(NULL, NULL, id));
         menu_set_toggle(NULL, NULL, id, !config_menu_get(id));
+        menu_reset_toggle(id);
     }
     CHECK(changes == before && !config_disarm_weapon(4) && !config_disarm_weapon(7));
     config_load(path);
@@ -222,10 +350,16 @@ int main(void) {
     CHECK(menu_size(NULL, NULL, name) == n && reads == 1);
     menu_read(NULL, NULL, dst, name, sizeof(stock) - 1);
     CHECK(!g_menu.served && reads == 2 && !strcmp(dst, stock));
+    menu_reset_toggle(MENU_ENEMIES);
+    CHECK(config_enemy_reactions() && !changes && !seen);
     CHECK(!menu_get_toggle(NULL, NULL, MENU_NEAR_ID) && forwarded == 1);
     menu_read(NULL, NULL, dst, "\\DATA\\MENU\\MENU.TXT", n);
     CHECK(g_menu.served && strlen(dst) == n && strstr(dst, "MaxDynamics"));
+    const char* wounds = strstr(dst, "Name = \"Wounds\";");
+    CHECK(wounds && !strstr(wounds + 1, "Name = \"Wounds\";"));
+    CHECK(strstr(dst, "[Toggle]\r\nName = \"Wounds\";") && !strstr(dst, "Wound details") && !strstr(dst, "Blood flow"));
     CHECK(check_forwarding());
+    CHECK(check_slider_text());
     unsigned stock_calls = forwarded;
     CHECK(menu_get_toggle(NULL, NULL, MENU_NEAR_ID) && config_near_miss_reactions());
     CHECK(menu_get_slider(NULL, NULL, MENU_IMPULSE_ID) == .5f);
@@ -244,18 +378,31 @@ int main(void) {
     CHECK(config_menu_set_impulse(2.7135f) && config_menu_set(MENU_JUMP, .923f));
     config_load(path);
     CHECK(config_menu_impulse() == 2.7135f && config_jump_height(0) == .923f);
+    char text[24];
+    CHECK(menu_slider_text(MENU_IMPULSE_ID, config_menu_impulse(), text, sizeof text) && !strcmp(text, "(2.7135)"));
+    CHECK(menu_slider_text(MENU_JUMP, config_jump_height(0), text, sizeof text) && !strcmp(text, "(0.923)"));
     menu_set_slider(NULL, NULL, MENU_IMPULSE_ID, menu_get_slider(NULL, NULL, MENU_IMPULSE_ID));
     menu_set_slider(NULL, NULL, MENU_JUMP, menu_get_slider(NULL, NULL, MENU_JUMP));
+    config_load(path);
     CHECK(changes == 3 && config_menu_impulse() == 2.7135f && config_jump_height(0) == .923f);
     lock = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(lock != INVALID_HANDLE_VALUE);
     menu_set_toggle(NULL, NULL, MENU_NEAR_ID, 0);
     menu_set_slider(NULL, NULL, MENU_IMPULSE_ID, 1);
+    menu_reset_slider(MENU_IMPULSE_ID);
+    menu_reset_toggle(MENU_ENEMIES);
+    CHECK(config_enemy_reactions());
     CHECK(changes == 3 && config_near_miss_reactions() && config_menu_impulse() == 2.7135f);
+    CHECK(menu_slider_text(MENU_IMPULSE_ID, config_menu_impulse(), text, sizeof text) && !strcmp(text, "(2.7135)"));
     CloseHandle(lock);
     lock = INVALID_HANDLE_VALUE;
+    config_load(path);
+    CHECK(config_enemy_reactions());
     CHECK(check_controls());
+    CHECK(check_slider_resets(path));
+    CHECK(check_wound_control(path));
     CHECK(check_disarm_controls(path));
+    CHECK(check_toggle_resets(path));
     unsigned last_seen = seen, last_changed = changes;
     /* A replacement menu of the same size as the expanded script must
        neither receive the old script nor route its IDs to our controls. */
@@ -264,7 +411,7 @@ int main(void) {
     menu_read(NULL, NULL, dst, name, n);
     CHECK(reads == 4 && !g_menu.served && !menu_get_toggle(NULL, NULL, MENU_NEAR_ID));
     CHECK(seen == last_seen && changes == last_changed && forwarded == stock_calls + 1);
-    printf("Native menu dispatch tests ok: %d controls, %u saved changes\n", MENU_END - MENU_FIRST, changes);
+    printf("Native menu dispatch tests ok: %d controls, %u saved changes\n", MENU_VISIBLE_END - MENU_FIRST, changes);
     result = 0;
 done:
     if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);

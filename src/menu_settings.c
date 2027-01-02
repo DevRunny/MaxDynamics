@@ -1,4 +1,8 @@
 #include "menu_settings.h"
+#include <float.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define SWITCH(section, key, initial, label, tip) { L##section, L##key, 0, 1, initial, 0, label, tip }
 #define FORCE(key, label) { L"Impulse", L##key, 0, 5, 1, 51, label, "Multiplies All weapons (0 to 5). Default 1. Requires Impulse." }
@@ -60,11 +64,36 @@ static const MenuSettingInfo settings[] = {
     DISARM("DualIngram", 0, "Dual Ingrams"),
     DISARM("ColtCommando", 0, "Colt Commando"),
     DISARM("Jackhammer", 0, "Jackhammer"),
-    DISARM("Sniper", 1, "Sniper rifle")
+    DISARM("Sniper", 1, "Sniper rifle"),
+    SWITCH("Wounds", "Enabled", 1, "Wounds",
+           "Show wounds and blood pools. Turning this off clears all marks.")
 };
 
-typedef char CheckMenuCount[sizeof settings / sizeof *settings == MENU_END - MENU_FIRST ? 1 : -1];
+typedef char CheckMenuCount[sizeof settings / sizeof *settings == MENU_VISIBLE_END - MENU_FIRST ? 1 : -1];
 
 const MenuSettingInfo* menu_setting(int id) {
-    return id >= MENU_FIRST && id < MENU_END ? &settings[id - MENU_FIRST] : NULL;
+    return id >= MENU_FIRST && id < MENU_VISIBLE_END ? &settings[id - MENU_FIRST] : NULL;
+}
+
+int menu_slider_text(int id, float value, char* text, size_t capacity) {
+    const MenuSettingInfo* s = menu_setting(id);
+    char number[24] = "Auto";
+    if (!text || !capacity) return 0;
+    text[0] = 0;
+    if (!s || !s->ticks || !_finite(value) || value < s->low || value > s->high)
+        return 0;
+    if (id == MENU_WORKERS && value != (int)value) return 0;
+    if (id != MENU_WORKERS || value != -1) {
+        /* Six significant digits cover every tick. Preserve extra precision
+           from hand-edited INI values without displaying float noise. */
+        for (int digits = 6; digits <= 9; ++digits) {
+            if (sprintf_s(number, sizeof number, "%.*g", digits, value == 0 ? 0.0 : (double)value) < 0)
+                return 0;
+            if (strtof(number, NULL) == value) break;
+        }
+        char* comma = strchr(number, ',');
+        if (comma) *comma = '.';
+    }
+    if (strlen(number) + 3 > capacity) return 0;
+    return sprintf_s(text, capacity, "(%s)", number) > 0;
 }

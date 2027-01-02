@@ -35,7 +35,7 @@ static int consume(const char** cursor, const char* end, const char* expected) {
     return 1;
 }
 
-/* Check the native order and the Back buttons for both nested weapon lists. */
+/* Check the native order and the Back buttons for every nested list. */
 static void check_pages(const char* text, unsigned bytes) {
     static const char* const names[] = {
         "MaxDynamics", "Enemies", "Disarm weapons", "Bosses", "Shoot dodge", "Knockdowns", "Bodies",
@@ -51,7 +51,7 @@ static void check_pages(const char* text, unsigned bytes) {
         { MENU_DODGE, MENU_ACTIVE, MENU_DODGE_HEIGHT, MENU_PRONE },
         { MENU_KNOCK_MASTER, MENU_KNOCK, MENU_GRENADE_HIT, MENU_BLAST_ENEMIES, MENU_BLAST_PLAYER,
           MENU_OBJECT_ENEMIES, MENU_OBJECT_PLAYER },
-        { MENU_WEIGHT, MENU_GRAVITY, MENU_EXPLOSION_TIME, MENU_MOLOTOV_TIME },
+        { MENU_WEIGHT, MENU_GRAVITY, MENU_EXPLOSION_TIME, MENU_MOLOTOV_TIME, MENU_WOUNDS_MASTER },
         { MENU_IMPULSE_ENABLED, MENU_IMPULSE_ID, MENU_LEAD_PIPE, MENU_BAT, MENU_BERETTA,
           MENU_DUAL_BERETTA, MENU_EAGLE, MENU_SAWED, MENU_PUMP, MENU_JACKHAMMER },
         { MENU_INGRAM, MENU_DUAL_INGRAM, MENU_COLT, MENU_SNIPER, MENU_GRENADE, MENU_M79, MENU_MOLOTOV },
@@ -59,7 +59,7 @@ static void check_pages(const char* text, unsigned bytes) {
     };
     static const char back[] = "[Back]\r\nName = GCID_BACK;\r\nToolTip = GCID_BACK_TIP;\r\nID = 0;\r\n}\r\n";
     const char* end = text + bytes;
-    int seen[MENU_END - MENU_FIRST] = {0};
+    int seen[MENU_VISIBLE_END - MENU_FIRST] = {0};
     char expected[512];
     for (unsigned page = 0; page < sizeof(names) / sizeof(*names); ++page) {
         sprintf_s(expected, sizeof expected,
@@ -74,33 +74,37 @@ static void check_pages(const char* text, unsigned bytes) {
         _strupr_s(title, sizeof title);
         sprintf_s(expected, sizeof expected, "\";\r\nHeadline = \"%s\";\r\n", title);
         if (!consume(&text, end, expected)) return;
-        if (!page) continue;
         for (int i = 0; controls[page][i]; ++i) {
             int id = controls[page][i];
             const MenuSettingInfo* s = menu_setting(id);
             CHECK(s && s->label && s->tip);
             if (!s || !s->label || !s->tip) return;
             CHECK(*s->label && *s->tip && !strchr(s->label, '"') && !strchr(s->tip, '"'));
+            if (id == MENU_WOUNDS_MASTER) {
+                CHECK(!strcmp(names[page], "Bodies") && !controls[page][i + 1]);
+                CHECK(!s->ticks && !strcmp(s->label, "Wounds"));
+                CHECK(strstr(s->tip, "Show wounds") && strstr(s->tip, "clears all marks"));
+            }
             if (!strcmp(names[page], "Disarm weapons")) {
                 int impulse = id == MENU_DISARM_SNIPER ? MENU_SNIPER : MENU_BERETTA + (id - MENU_DISARM_BERETTA);
                 CHECK(!s->ticks && !strcmp(s->label, menu_setting(impulse)->label));
             }
             ++seen[id - MENU_FIRST];
             int n = sprintf_s(expected, sizeof expected,
-                "[%s]\r\nName = \"%s\";\r\nToolTip = \"%s\";\r\nID = %d;\r\n",
+                "[%s]\r\nName = \"%s\";\r\nToolTip = \"%s Right-click to reset.\";\r\nID = %d;\r\n",
                 s->ticks ? "Slider" : "Toggle", s->label, s->tip, id);
             if (s->ticks)
                 sprintf_s(expected + n, sizeof expected - n, "Ticks = %d;\r\n", s->ticks);
             if (!consume(&text, end, expected)) return;
         }
-        if (!strcmp(names[page], "Enemies") || !strcmp(names[page], "Impulse")) continue;
-        if (!consume(&text, end, back)) return;
-        if ((!strcmp(names[page], "Disarm weapons") || !strcmp(names[page], "More weapons")) &&
-            !consume(&text, end, back)) return;
+        if (!page || !strcmp(names[page], "Enemies") || !strcmp(names[page], "Impulse")) continue;
+        int backs = (!strcmp(names[page], "Disarm weapons") || !strcmp(names[page], "More weapons")) ? 2 : 1;
+        for (int i = 0; i < backs; ++i)
+            if (!consume(&text, end, back)) return;
     }
     CHECK(consume(&text, end, back) && text == end);
-    CHECK(MENU_END - MENU_FIRST == 54);
-    for (int id = MENU_FIRST; id < MENU_END; ++id)
+    CHECK(MENU_VISIBLE_END - MENU_FIRST == 55 && MENU_VISIBLE_END == MENU_WOUNDS_MASTER + 1);
+    for (int id = MENU_FIRST; id < MENU_VISIBLE_END; ++id)
         CHECK(seen[id - MENU_FIRST] == 1);
 }
 
@@ -113,6 +117,7 @@ static void check_insert(void) {
     n = menu_script_insert(source, sizeof(source), NULL, 0);
     CHECK(n > sizeof(source) && n < sizeof(output));
     if (n <= sizeof(source) || n >= sizeof(output)) return;
+    printf("Menu pages use %u of %u bytes\n", n - (unsigned)sizeof(source), (unsigned)MENU_SCRIPT_ROOM);
     memset(output, 'x', sizeof(output));
     CHECK(!menu_script_insert(source, sizeof(source), output, n - 1));
     memset(inplace, 'x', sizeof(inplace));

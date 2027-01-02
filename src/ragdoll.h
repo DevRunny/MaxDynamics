@@ -12,6 +12,15 @@ void ragdoll_drop_all(void);
    A level that has not needed physics yet keeps its lazy initialization. */
 void ragdoll_apply_settings(void);
 int ragdoll_has(void* character);
+/* Only a physical corpse can take over its death animation's landing cue. */
+int ragdoll_owns_landing(void* character);
+/* Reapply the last rendered corpse bones after the native animation tick.
+   Returns zero until the first physical corpse draw, and on revival. */
+int ragdoll_restore_corpse_pose(void* character);
+/* Cheap render-pass hint. The contact query still validates ownership. */
+int ragdoll_has_corpse_pose(void);
+/* Match visible skinned meshes to physical corpses during scene rendering. */
+int ragdoll_shadow_models(void** out, int capacity);
 /* Bullet reactions use the level frame. A successful call consumes the
    impulse, including when the game reports death during this same shot. */
 void ragdoll_observe(void* character);
@@ -94,6 +103,42 @@ void ragdoll_corpse_hit(void* character, int part, const float velocity[3], floa
    part? Gives the first such part and how far down the path it is, 0..1. */
 int ragdoll_segment(void* character, const float from[3], const float to[3], float margin,
     int* part, float* along);
+/* Endpoints on the actual support in level space, before any render bias.
+   Gaps are measured from the capsule surface, in metres along the normal.
+   The shoulder capsule is a second torso contact when present. */
+struct RagdollShadowContact {
+    void* character;
+    float a[3], b[3], normal[3];
+    float radius, gapA, gapB;
+    int part;
+    float cast; /* 0 contact only, -1 contact under a cast shadow, 1 cast */
+};
+int ragdoll_shadow_contacts(struct RagdollShadowContact* out, int capacity);
+/* One static floor contact per grounded corpse in the displayed pose.
+   id changes when the same character slot receives a new ragdoll.
+   Query between steps, on the game thread, including for sleeping bodies. */
+struct RagdollPoolContact {
+    void *character, *top;
+    float center[3], normal[3];
+    unsigned id;
+    int part; /* Do not join alternating torso and pelvis contacts. */
+};
+int ragdoll_pool_contacts(struct RagdollPoolContact* out, int capacity);
+/* Cast down up to depth metres (0 < depth <= 3). If center is supplied,
+   also reject points separated from that floor position by a wall. */
+int ragdoll_pool_floor(void* character, const float from[3], float depth, const float center[3],
+    float point[3], float normal[3]);
+/* Vertical probe for a living actor over any nearby static level mesh.
+   1 = floor, 0 = no cached hit, -1 = moving support, do not stamp. */
+int ragdoll_step_floor(const float from[3], float depth, float point[3], float normal[3]);
+/* Read-only area query on the displayed corpse pose. One contact per
+   exposed body, in level space, including sleeping bodies. */
+struct RagdollAreaContact {
+    void *character, *top;
+    int part;
+    float point[3], distance;
+};
+int ragdoll_area_contacts(const float center[3], float radius, struct RagdollAreaContact* out, int capacity);
 /* The pressure wave of an explosion: a corpse whose pelvis is within `inner`
    metres is thrown away from the centre at `peak` m/s, one further out slower,
    down to `rim` at `outer`; nearer than `from` and beyond `outer` nothing. Bodies

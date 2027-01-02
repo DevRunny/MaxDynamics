@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include "game.h"
+#include "wounds.h"
 #include "policy.h"
 #include "portal.h"
 #include "rooms.h"
@@ -60,6 +61,9 @@ static void melee_play(void* anims, void** lower, void** upper, unsigned char* c
 static struct GunOwner* melee_source(void* shot, int swing);
 static int melee_reaches(const struct GunOwner* owner);
 static struct GunOwner* g_swing;
+static void corpse_swing_sound(void* actor, int part, int kind);
+static void wound_swing(void* projectile, void* victim, void* attacker, int dead,
+                        float damage, int type, const char* bone);
 
 enum {
     kDieRva = 0x002963F0,         /* X_Character: dies, whatever the reason */
@@ -68,12 +72,14 @@ enum {
     kExplosionRva = 0x00308040,   /* X_Projectile explosion handler */
     kTimeVtableRva = 0x003D142C,  /* X_TimeUpdate */
     kModelVtableRva = 0x003D1074, /* KF2::KF_VertexAnimationLODs */
+    kCrosshairVtableRva = 0x003D7404, /* X_Crosshair */
     kBulletRva = 0x00295EB0,      /* X_Character: a bullet hit a named bone */
     kDamageRva = 0x00295B10,      /* X_Character: subtract damage, including falls */
     kMaxHealthRva = 0x00291BD0,
     kFlightRva = 0x00307070,      /* X_Projectile: one frame of flight */
     kCreateProjectileRva = 0x0025AE10, /* X_ProjectileImplementation, slot +2C */
     kCreateMessageVtableRva = 0x003D8C50, /* X_ProjectileMessage_CreateProjectile */
+    kBoneMessageVtableRva = 0x003D9698, /* X_ProjectileMessage_CreateProjectileToBone */
     kParticleCacheRva = 0x002740B0, /* X_ParticleSystemImplementation, slot +10 */
     kPlayEffectRva = 0x00268AF0,    /* play a named particle animation on its receiver */
     kParticleBoneReturn = 0x00294347, /* particle receiver asking for an attachment */
@@ -81,6 +87,9 @@ enum {
     kSetPlaceRva = 0x00242ED0,    /* placed object: room, position, rotation */
     kRefreshRva = 0x002461C0,     /* placed object: list it in the rooms it touches */
     kSettleRva = 0x002972A0,      /* X_Character: a corpse at rest (1) or alive (0) */
+    kShadowUpdateRva = 0x0028BA90, /* X_Character: update the two projected shadows */
+    kShadowSettingRva = 0x0025A410,
+    kCharacterShadowsRva = 0x0048F7E0, /* Advanced Settings / Character Shadows */
     kTakenAwayRva = 0x00287FE3,   /* where it returns to after a script has moved a character */
     kPlayRva = 0x00344E60,        /* a character's animations: start the chosen ones */
     kCharacterTickRva = 0x00287F20, /* X_Character simulation, one call per actor */
@@ -123,6 +132,13 @@ static const unsigned char kSetPlaceSig[] = {
 };
 static const unsigned char kViewSig[] = {
     0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x33, 0x69, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kShadowSettingSig[] = { 0xA1, 0xE0, 0xF7, 0x88, 0x00, 0xC3 };
+static const unsigned char kShadowUpdateSig[] = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xE3, 0x74, 0x7B, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kShadowSettledSig[] = {
+    0x8A, 0x86, 0x24, 0x02, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0x09, 0x09, 0x00, 0x00
 };
 static const unsigned char kSettleSig[] = {
     0x8A, 0x44, 0x24, 0x04, 0x53, 0x56, 0x8B, 0xF1, 0x33, 0xDB, 0x3A, 0xC3, 0x88, 0x86, 0x24, 0x02, 0x00, 0x00
@@ -181,6 +197,7 @@ static const unsigned char kRefreshSig[] = {
 enum {
     kHealthOff = 0x2B3,
     kWeaponOff = 0x2A9,   /* both live in the properties block at +0x22E */
+    kSettledOff = 0x224,  /* native shadow update detaches both projections when set */
     kDeadOff = 0x235,     /* the byte the game sets when he dies */
     kDeathMode = 0x2E5,   /* C_Kill(1) selects custom death 1 at properties +0xB7 */
     kCustomDeath1 = 7,
@@ -198,10 +215,12 @@ enum {
     kParticlesHead = 0x04, /* its most recently attached particle system */
     kParticleManager = 0x16,
     kParticleBone = 0x377, /* mount name copied into a playing effect */
+    kCharacterProjectiles = 0x180, /* X_Character projectile receiver's system */
     kAccessoriesOff = 0x39C, /* backpack, pouches and other skin items */
     kAccessoriesOwner = 0x1C, /* character queried by the accessories for each mount */
     kAnimsOff = 0x3A0,    /* what plays his animations */
     kSkinOff = 0x718,     /* X_Character's database skin */
+    kSkinCastsShadow = 0x76,
     kSkinName = 0x04,     /* text in the skin's first engine string */
     kSkinRadius = 0x4C,   /* CapsuleRadius */
     kAutoAimTarget = 0x71,
@@ -222,6 +241,7 @@ enum {
     kCharacterHitEnd = 0x295,
     kCreateName = 0x30,   /* inline projectile name, 28 bytes */
     kCreateCount = 0x4C,
+    kCreateBone = 0x51,
     kShotOwnerOff = 0x1FD,
     kShotTypeOff = 0x1F1, /* projectile: the database entry it was made from */
     kTypeName = 0x04,     /* projectile type's first engine string, without .txt */
@@ -229,6 +249,8 @@ enum {
     kTypeHarmsOff = 0x74, /* and in that entry: DamagesCharacter */
     kShotWayOff = 0x20E,  /* projectile: velocity, in its room */
     kSkelOff = 0x53C,
+    kCrosshair = 0x540, /* embedded X_Crosshair in X_Character */
+    kCrosshairMesh = 0x166, /* current weapon's KF2 root in X_Crosshair */
     kListOff = 0x111,
     kChild = 0x08,
     kName = 0x1C,
@@ -245,7 +267,11 @@ enum {
     kPathOnPlayer = 0x14C,
     kCameraMatrix = 0x30,
     kViewRoom = 0x60,     /* the renderer is a placed camera: its room */
-    kViewScene = 0x5B4    /* and the list it draws */
+    kViewScene = 0x5B4,   /* and the list it draws */
+    kViewPassBegin = 0x5DC,
+    kViewPassEnd = 0x5E0,
+    kViewPassIndex = 0x5F8,
+    kViewPassBytes = 0x74
 };
 
 /* Room: level +0x4, exits +0x10..+0x14, bounds +0x38 and +0x44. Level: rooms
@@ -290,6 +316,7 @@ typedef void (__fastcall *DieFn)(void* character, void* edx);
 static DieFn g_die;
 static AddToFn g_add_to;
 static ThisFn g_remove;
+static ThisFn g_shadow_update;
 static int g_dive_enabled;
 static int g_near_enabled; /* All required hooks were installed at startup. */
 static int g_near_active;
@@ -317,8 +344,9 @@ static AccessoriesTickFn g_accessories_tick;
 static int g_knock_enabled;
 /* Which facilities exist is fixed at boot. Which ones are used is not. */
 static struct {
-    int weapons, prone, jump, knock, dive;
+    int weapons, prone, jump, knock, dive, wounds, pools, shadows;
 } g_ready;
+static void clear_wounds(void);
 static int g_finishing_knock;
 /* Log the input to the dive detector even when no dive is recognized. */
 static struct {
@@ -339,8 +367,15 @@ static SettleFn g_settle;
 typedef void (__fastcall *PlayFn)(void* anims, void* edx, void* lower, void* upper, int keep, int turn);
 static PlayFn g_play;
 typedef void* (__fastcall *ViewFn)(void* view, void* edx);
+typedef void (__fastcall *RenderSceneFn)(void* scene, void* edx, void* camera);
+typedef unsigned char (__fastcall *DoesRenderFn)(void* scene, void* edx);
 static ViewFn g_view_begin;
+static RenderSceneFn g_render_scene;
+static DoesRenderFn g_does_render;
 static void* g_view;
+static void* g_view_scene;
+static const void* g_floor_crosshair;
+static int g_view_reticle;
 /* From the coordinates the frame is drawn in into the common ones. */
 static float g_draw[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
 static HANDLE g_log = INVALID_HANDLE_VALUE;
@@ -380,6 +415,7 @@ static int g_next_body;
 static const float kStands = 0.97f;     /* a character's own place is this far above his feet */
 static const float kEyeTime = 0.2f;     /* seconds a camera is behind the body it watches */
 static float g_world_dt;                /* the last frame, in the time of the world */
+static const void* g_landing_time;      /* borrowed only during the camera's physics step */
 
 /* A paused enemy can still have a hit queued when he gets up. Track the
    original animation owner separately from the weapon, which can change
@@ -398,6 +434,8 @@ static struct Model {
     unsigned char* pelvis;
     unsigned char* head;
     unsigned char* knee[2];
+    unsigned char *foot[2], *toe[2];
+    int feet_checked;
     DWORD tick;
 } g_model[kModels];
 
@@ -563,7 +601,7 @@ void game_invalidate(void* node) {
     }
 }
 
-int game_engine_world(void* node, float m[12]) {
+int game_model_world(void* node, float m[12]) {
     if (!node || !g_calc_world)
         return 0;
     __try {
@@ -571,7 +609,14 @@ int game_engine_world(void* node, float m[12]) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
-    return game_cached_world(node, m);
+    return rd((const unsigned char*)node + kWorld, m, 48) && matrix_ok(m);
+}
+
+int game_engine_world(void* node, float m[12]) {
+    if (!game_model_world(node, m))
+        return 0;
+    rooms_compose(g_draw, m, m);
+    return 1;
 }
 
 int game_cached_world(void* node, float m[12]) {
@@ -827,6 +872,8 @@ static void geometry_pass(void) {
 
 static void geometry_reset(void* scene) {
     g_scene = scene;
+    if (!scene)
+        g_view_scene = NULL;
     geometry_pass();
 }
 
@@ -1280,6 +1327,7 @@ static int rooms_sync(const void* room) {
         prone_reset();
         reset_jumps();
         guns_clear();
+        clear_wounds();
         ragdoll_drop_all();
         memset(g_physical_hit, 0, sizeof g_physical_hit);
         memset(g_place, 0, sizeof g_place);
@@ -1697,13 +1745,16 @@ static void check_fall_view(void* view);
 static void* __fastcall view_detour(void* view, void* edx) {
     unsigned char* room;
     stats_enter(STAT_HOOKS);
+    g_view_reticle = 0;
+    wounds_shadow_view();
     geometry_pass();
     room = rd_ptr(view, kViewRoom);
     if (rooms_sync(room) && room_frame(room, g_draw)) {
         g_view = view;
+        g_view_scene = rd_ptr(view, kViewScene);
         /* Don't combine the previous view's scene with the new room frame
            when a platform releases a body before the first model is drawn. */
-        if (g_scene && g_scene != rd_ptr(view, kViewScene))
+        if (g_scene && g_scene != g_view_scene)
             g_scene = NULL;
         check_fall_view(view);
     } else {
@@ -1743,6 +1794,393 @@ static int node_place(unsigned char* node, const void* top, const float place[12
     return 0;
 }
 
+/* The lifetime of a wound follows the actor. A Jolt body can be released at
+   the end of a reaction, and a model can leave the draw list every frame. */
+static struct WoundOwner {
+    void *actor, *top, *root, *skin;
+    void* bone[RAGDOLL_PARTS];
+    unsigned number;
+    int dead, registered, player;
+} g_woundOwner[kBodies];
+static int g_woundEnd, g_wounds_enabled;
+static struct WoundFlight {
+    void *projectile, *type;
+    int ignore, shooterWeapon;
+    int swing;
+    struct RagdollAreaContact tip;
+    float tipDir[3];
+} g_woundFlight;
+/* Valid only during the synchronous damage callbacks of P_Explosion. */
+static const float* g_woundCenter;
+static void* g_woundMelee;
+static struct WoundFlames {
+    struct RagdollAreaContact* contacts;
+    int count;
+} g_woundFlames;
+static int wound_weapon(int launch);
+static struct {
+    void* top;
+    float level[12];
+} g_woundDraw;
+
+int game_wounds_ready(void) {
+    return g_ready.wounds || g_ready.shadows;
+}
+
+static int character_shadows(void) {
+    int mode;
+    return g_ready.shadows && g_base && rd(g_base + kCharacterShadowsRva, &mode, sizeof mode) &&
+           (mode == 1 || mode == 2);
+}
+
+int game_casts_shadow(const void* actor) {
+    const unsigned char* skin = rd_ptr(actor, kSkinOff);
+    unsigned char casts;
+    return skin && rd(skin + kSkinCastsShadow, &casts, sizeof casts) && casts != 0;
+}
+
+int game_wounds_bone(void* actor, int part, float out[12]) {
+    if (!actor || part < 0 || part >= RAGDOLL_PARTS || !out)
+        return 0;
+    for (int i = 0; i < g_woundEnd; ++i) {
+        const struct WoundOwner* o = &g_woundOwner[i];
+        float frame[12];
+        if (o->actor != actor)
+            continue;
+        /* During rendering use the engine's final bone, just like the mesh
+           palette. game_engine_world already includes the camera room.
+           At impact a physical body may have advanced since the last draw. */
+        if (o->top == g_woundDraw.top)
+            return game_engine_world(o->bone[part], out) ||
+                   node_place(o->bone[part], o->top, g_woundDraw.level, out);
+        if (ragdoll_bone(actor, kBoneName[part], NULL, out))
+            return 1;
+        return (game_placement(o->top, frame) || game_door_placement(actor, frame)) &&
+               node_place(o->bone[part], o->top, frame, out);
+    }
+    return 0;
+}
+
+static void draw_wounds(void* object) {
+    /* A corpse's draw root follows the simulated pelvis. ragdoll_place
+       writes this in room space and rewrites the locals relative to it.
+       Keep the controller placement cached separately for gameplay queries. */
+    const struct WoundOwner* owner = NULL;
+    float root[12];
+    for (int i = 0; i < g_woundEnd; ++i) {
+        const struct WoundOwner* o = &g_woundOwner[i];
+        if (o->actor && o->top == object) {
+            owner = o;
+            break;
+        }
+    }
+    if (!owner || !rd((const unsigned char*)object + kLocal, root, sizeof root) || !matrix_ok(root))
+        return;
+    rooms_compose(g_draw, root, g_woundDraw.level);
+    g_woundDraw.top = object;
+    /* The fatal hit arrived before the damage was applied. A death camera
+       can now be following something other than the player. */
+    wounds_place(object, g_draw, g_woundDraw.level, owner->player, game_is_dead(owner->actor));
+    g_woundDraw.top = NULL;
+}
+
+static void clear_wounds(void) {
+    g_view_scene = NULL;
+    g_floor_crosshair = NULL;
+    g_view_reticle = 0;
+    g_woundEnd = 0;
+    policy_clear_flights();
+    memset(&g_woundFlight, 0, sizeof g_woundFlight);
+    if (g_ready.wounds)
+        wounds_clear();
+}
+
+/* X_View reuses the same scene, camera and back buffer for a sequence
+   of room groups. It advances the index before returning each scene.
+   The next group can paint over the entire floor from the previous one.
+   An unrecognised layout must not disable floor rendering. */
+static int final_floor_pass(const unsigned char* view, unsigned* count) {
+    ULONG_PTR begin = (ULONG_PTR)rd_ptr(view, kViewPassBegin);
+    ULONG_PTR end = (ULONG_PTR)rd_ptr(view, kViewPassEnd);
+    unsigned index;
+    *count = 0;
+    if (!begin || end <= begin || (end - begin) % kViewPassBytes ||
+        !rd(view + kViewPassIndex, &index, sizeof index) || !index ||
+        index > (end - begin) / kViewPassBytes)
+        return 1;
+    *count = (unsigned)((end - begin) / kViewPassBytes);
+    return index == *count;
+}
+
+/* The sorted reticle primitive can arrive before opaque geometry.
+   Record its presence here and leave the device alone until scene end. */
+void game_wounds_before_output(const void* object) {
+    int depth;
+    if (!g_floor_crosshair) return;
+    for (depth = 0; object && object != g_view_scene && depth < 32; ++depth) {
+        if (object == g_floor_crosshair) {
+            g_view_reticle = 1;
+            g_floor_crosshair = NULL;
+            return;
+        }
+        object = rd_ptr(object, kParent);
+    }
+}
+
+static void __fastcall render_scene_detour(void* scene, void* edx, void* camera) {
+    const void* previous = g_floor_crosshair;
+    unsigned passCount = 0;
+    int last = 0;
+    /* Query visible static triangles while the room still owns its draw list.
+       The camera tick can run before the room has attached any meshes. */
+    int shadows = character_shadows() && ragdoll_has_corpse_pose();
+    int mainView = (g_wounds_enabled || shadows) && g_ready.pools && camera && scene && scene == g_view_scene &&
+                   g_does_render(scene, NULL);
+    g_floor_crosshair = NULL;
+    if (mainView) {
+        if (g_scene != scene) geometry_reset(scene);
+        if (g_wounds_enabled) wounds_pool_scene();
+        last = final_floor_pass(g_view, &passCount);
+        if (!g_view_reticle && (shadows || wounds_steps_active()) &&
+            g_base && rd_ptr(g_player, kCrosshair) == g_base + kCrosshairVtableRva)
+            g_floor_crosshair = rd_ptr(g_player, kCrosshair + kCrosshairMesh);
+    }
+    if (mainView && shadows) wounds_shadow_pass(g_draw);
+    g_render_scene(scene, edx, camera);
+    if (mainView && shadows) wounds_shadow_pass(NULL);
+    g_floor_crosshair = previous;
+    /* P_Scene has now finished the floor and its depth buffer. Use the
+       camera room bound at scene end, as in the original floor pass. */
+    if (last && scene == g_view_scene && (g_wounds_enabled || shadows)) {
+        static unsigned reported;
+        unsigned bit = 1u << (g_view_reticle + (passCount > 1 ? 2 : 0));
+        if (wounds_floor_draw(g_draw, g_view_reticle, g_wounds_enabled, shadows) && !(reported & bit)) {
+            reported |= bit;
+            game_log("Wounds: scene-end floor, reticle %d, view passes %u", g_view_reticle, passCount);
+        }
+        g_view_reticle = 0;
+    }
+}
+
+static void forget_wounds(struct WoundOwner* o) {
+    wounds_forget(o->actor);
+    o->actor = NULL;
+}
+
+static void trim_wound_owners(void) {
+    while (g_woundEnd && !g_woundOwner[g_woundEnd-1].actor)
+        --g_woundEnd;
+}
+
+/* Actors can be removed while their last model and health remain readable.
+   The same table as scripted_driver identifies released and reused slots.
+   Only use it for an actor whose slot we could first positively identify. */
+static int wound_slot_live(void* actor, unsigned number) {
+    unsigned capacity;
+    unsigned char *table, *slot, occupied;
+    if (!g_base || number > 0xffff || !rd(g_base + kCharacterCapacity, &capacity, 4) ||
+        !(table = rd_ptr(g_base, kCharacterTable)))
+        return -1;
+    if (number >= capacity)
+        return 0;
+    slot = table + number * kCharacterStride;
+    if (!rd(slot + kCharacterOccupied, &occupied, 1))
+        return -1;
+    return occupied == 1 && rd_ptr(slot, 0) == actor;
+}
+
+static void follow_wounds(float dt) {
+    for (int i = 0; i < g_woundEnd; ++i) {
+        struct WoundOwner* o = &g_woundOwner[i];
+        unsigned id;
+        if (!o->actor)
+            continue;
+        if ((o->registered && !wound_slot_live(o->actor, o->number)) ||
+            !rd((unsigned char*)o->actor + kIdOff, &id, 4) || id != o->number ||
+            rd_ptr(o->actor, kSkinOff) != o->skin || skeleton_of(o->actor) != o->root ||
+            model_of(o->root) != o->top ||
+            (o->dead && !game_is_dead(o->actor))) {
+            forget_wounds(o);
+            continue;
+        }
+        o->dead = game_is_dead(o->actor);
+    }
+    trim_wound_owners();
+    wounds_frame(dt);
+}
+
+/* For a fire, include the exposed head in the nearest-site search.
+   Keep the original estimate for explosive pressure waves. */
+static int area_site(const struct WoundOwner* owner, const float source[3], float point[3], int fire) {
+    static const int parts[] = { kTorso, kPelvis, kUpLegR, kUpLegL, kLoLegR, kLoLegL,
+                                 kUpArmR, kUpArmL, kLoArmR, kLoArmL,
+                                 kHead, kHandL, kHandR, kFootL, kFootR };
+    int site = -1;
+    float best = 0;
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; ++i) {
+        int p = parts[i];
+        if (!fire && p == kHead) break;
+        float m[12];
+        if ((p == kHead && !config_wounds(MENU_WOUNDS_HEAD)) ||
+            !owner->bone[p] || !game_wounds_bone(owner->actor, p, m))
+            continue;
+        float x = m[9] - source[0], y = m[10] - source[1], z = m[11] - source[2];
+        float d2 = x*x + y*y + z*z;
+        if (isfinite(d2) && (site < 0 || d2 < best)) {
+            memcpy(point, m + 9, 3 * sizeof(float));
+            site = p;
+            best = d2;
+        }
+    }
+    return site;
+}
+
+static void body_hit(void* actor, int part, const float point[3], const float dir[3],
+                     int weapon, float damage, int dead, const float origin[3]) {
+    struct GameSkeleton skel;
+    unsigned char* skin;
+    unsigned char target;
+    unsigned number;
+    float center[12], incident[3];
+    int fatalFire = weapon == WOUNDS_FATAL_FIRE;
+    int area = weapon == WOUNDS_FIRE || weapon == WOUNDS_BLAST || fatalFire;
+    int bruise = weapon == WOUNDS_PIPE || weapon == WOUNDS_BAT;
+    int player = actor == g_player;
+    if (!actor || (!area && !bruise && g_woundFlight.ignore) || part < 0 || part >= RAGDOLL_PARTS)
+        return;
+    /* A native tick may name no part even on a corpse. Consume the same
+       physical contact that would otherwise be used after the callback. */
+    if (dead && weapon == WOUNDS_FIRE && !point) {
+        for (int i = 0; i < g_woundFlames.count; ++i) {
+            struct RagdollAreaContact* hit = &g_woundFlames.contacts[i];
+            if (hit->character != actor) continue;
+            hit->character = NULL;
+            if (hit->top != model_of(skeleton_of(actor))) return;
+            point = hit->point;
+            part = hit->part;
+            origin = g_woundCenter;
+            break;
+        }
+    }
+    /* A pellet can have the physics fallback ID (Ingram). Filter by
+       the actual round before walking the rig or allocating an owner. */
+    if (!area && !bruise)
+        weapon = wound_weapon(weapon);
+    if (!config_wounds(wounds_hit_option(weapon)) ||
+        (dead && weapon == WOUNDS_FIRE && !config_wounds(MENU_WOUNDS_CORPSE_BURNS)) ||
+        (weapon == WOUNDS_PIPE && !config_wounds(MENU_WOUNDS_PIPE)) ||
+        (weapon == WOUNDS_BAT && !config_wounds(MENU_WOUNDS_BAT)) ||
+        (part == kHead && !config_wounds(MENU_WOUNDS_HEAD)) ||
+        (dead && !config_wounds(MENU_WOUNDS_CORPSES)) ||
+        (player && !config_wounds(MENU_WOUNDS_PLAYER)) ||
+        !rd((unsigned char*)actor + kIdOff, &number, 4))
+        return;
+    if (dead && (bruise || weapon == WOUNDS_FIRE) && !wound_slot_live(actor, number))
+        return;
+    if (weapon == WOUNDS_FIRE && wounds_fire_cooling(actor, number, model_of(skeleton_of(actor))))
+        return;
+    if (!game_skeleton(actor, &skel))
+        return;
+    skin = rd_ptr(actor, kSkinOff);
+    if (area && !fatalFire && skel.part[part] < 0)
+        part = skel.part[kTorso] >= 0 ? kTorso : kPelvis;
+    /* Never turn a headshot into a torso mark, including on custom skins. */
+    if (!bruise && part != kHead && skel.part[part] < 0)
+        part = kBoneParent[part];
+    if (part < 0 || skel.part[part] < 0)
+        return;
+    struct WoundOwner* slot = NULL;
+    for (int i = 0; i < g_woundEnd; ++i) {
+        struct WoundOwner* o = &g_woundOwner[i];
+        if (o->actor && (o->actor == actor || o->top == skel.top || o->number == number)) {
+            if (o->actor != actor || o->number != number || o->top != skel.top ||
+                o->root != skel.node[0] || o->skin != skin || (o->dead && !dead))
+                forget_wounds(o);
+            else {
+                slot = o;
+                player |= o->player;
+                break;
+            }
+        }
+        if (!o->actor)
+            slot = o;
+    }
+    /* A death camera can change g_player. Check the stored owner before
+       excluding enemies. AutoAimTarget describes NPC targets only. */
+    if (!player && (!config_wounds(MENU_WOUNDS_ENEMIES) || !skin ||
+                    !rd(skin + kAutoAimTarget, &target, 1) || target != 1 || michelle_skin(skin)))
+        return;
+    if (!slot) {
+        if (g_woundEnd == kBodies)
+            return;
+        slot = &g_woundOwner[g_woundEnd++];
+    }
+    slot->actor = actor;
+    slot->top = skel.top;
+    slot->root = skel.node[0];
+    for (int p = 0; p < RAGDOLL_PARTS; ++p)
+        slot->bone[p] = skel.part[p] < 0 ? NULL : skel.node[skel.part[p]];
+    slot->skin = skin;
+    slot->number = number;
+    slot->dead = dead;
+    slot->player = player;
+    slot->registered = wound_slot_live(actor, number) == 1;
+    if (fatalFire) {
+        // The death callback can precede both the dead flag and the
+        // final pose. Resolve the head on the first actual corpse draw.
+        wounds_hit(actor, number, skel.top, kHead, NULL, NULL, WOUNDS_FATAL_FIRE, 0, 1, player, -1.f);
+        game_log("Wounds: actor %u fire death, head requested", number);
+        return;
+    }
+    if (area && !point) {
+        /* A capsule contact already supplies the exact site. Only a
+           damage report without a point needs a nearest-bone estimate. */
+        if (g_woundCenter)
+            origin = g_woundCenter;
+        int nearest = origin && !(weapon == WOUNDS_FIRE && part == kHead)
+                    ? area_site(slot, origin, center + 9, weapon == WOUNDS_FIRE) : -1;
+        if (nearest >= 0) {
+            part = nearest;
+            point = center + 9;
+        }
+    }
+    if (!point) {
+        if (!game_wounds_bone(actor, part, center))
+            return;
+        point = center + 9;
+    }
+    float rangeMeters = -1.f;
+    if (area && g_woundCenter) origin = g_woundCenter;
+    if (origin) {
+        float x = point[0] - origin[0], y = point[1] - origin[1], z = point[2] - origin[2];
+        float d2 = x*x + y*y + z*z;
+        if (isfinite(d2))
+            rangeMeters = sqrtf(d2);
+        if (area && rangeMeters > .0001f) {
+            incident[0] = x / rangeMeters;
+            incident[1] = y / rangeMeters;
+            incident[2] = z / rangeMeters;
+            dir = incident;
+        }
+    }
+    if (area && rangeMeters <= .0001f) {
+        /* An unplaced fire tick rises from below in front of the actor. */
+        float frame[12];
+        if (game_placement(skel.top, frame)) {
+            rooms_direction(frame, dir, incident);
+            dir = incident;
+        }
+    }
+    wounds_hit(actor, number, skel.top, part, point, dir, weapon, damage, dead, player, rangeMeters);
+}
+
+/* Device hooks remain available even if Wounds starts disabled. */
+static void apply_wound_master(void) {
+    g_wounds_enabled = g_ready.wounds && config_wounds(MENU_WOUNDS_MASTER);
+    policy_set_wound_handler(g_wounds_enabled ? body_hit : NULL);
+    policy_set_swing_sound(g_wounds_enabled ? corpse_swing_sound : NULL);
+}
+
 /* The first node at or under `from` called `name`, or with `name` somewhere in
    what it is called. */
 static unsigned char* find_node(unsigned char* from, const char* name, int whole) {
@@ -1762,7 +2200,7 @@ static unsigned char* find_node(unsigned char* from, const char* name, int whole
     return NULL;
 }
 
-static struct Model* model_bones(const void* top) {
+static struct Model* model_bones(const void* top, unsigned char* skeleton) {
     size_t slot = ((size_t)top >> 4) % kModels;
     struct Model* a = &g_model[slot];
     DWORD now = GetTickCount();
@@ -1781,7 +2219,7 @@ static struct Model* model_bones(const void* top) {
     if (a->top == top) {
         if (a->skel) {
             node_name(a->pelvis, name, sizeof name);
-            if (!_stricmp(name, "Pelvis"))
+            if ((!skeleton || skeleton == a->skel) && !_stricmp(name, "Pelvis"))
                 return a;
         } else if (now - a->tick < 2000) {
             return NULL;
@@ -1790,7 +2228,7 @@ static struct Model* model_bones(const void* top) {
     memset(a, 0, sizeof *a);
     a->top = top;
     a->tick = now;
-    a->skel = find_node((unsigned char*)top, "skeleton", 0);
+    a->skel = skeleton ? skeleton : find_node((unsigned char*)top, "skeleton", 0);
     if (a->skel) {
         a->pelvis = find_node(a->skel, "Pelvis", 1);
         a->head = find_node(a->skel, "Head", 1);
@@ -1810,7 +2248,7 @@ static void man_drawn(const void* top, const float place[12]) {
     int moving, k;
     if (!ragdoll_count(&moving))
         return;
-    a = model_bones(top);
+    a = model_bones(top, NULL);
     if (!a || (g_player && a->skel == skeleton_of(g_player)))
         return;
     if (!node_place(a->pelvis, top, place, pelvis) || !node_place(a->head, top, place, head)
@@ -1861,6 +2299,8 @@ static void model_added(void* object, void* container) {
     man_drawn(object, m);
     if (g_near_active)
         ragdoll_near_draw(object);
+    if (g_wounds_enabled && g_woundEnd)
+        draw_wounds(object);
 }
 
 static void __fastcall remove_detour(void* object, void* edx) {
@@ -2543,6 +2983,13 @@ static void interrupted_dodge_tick(void* actor, void* edx, void* time, int airbo
 
 /* Suspend only the affected character's actions. Damage, death, the camera
    clock and equipment remain live. No persistent input flag to clear. */
+/* Native footstep projectiles can be created during the character tick.
+   Keep their hints local to this actor and this one animation update. */
+static struct StepTick {
+    unsigned owner, hints;
+} *g_step_tick;
+static void sample_steps(void* actor, const struct StepTick* steps);
+
 static void __fastcall character_tick_detour(void* actor, void* edx, void* time) {
     float radius, at[3];
     struct GunOwner *runner = NULL, *aiming = NULL;
@@ -2604,6 +3051,10 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     int player = actor == g_player && (g_jump_enabled || g_jump.actor || g_prone_enabled) && !game_is_dead(actor);
     int gravity = actor == g_player ? player && (g_jump_enabled || g_jump.actor == actor) : g_jump_enabled;
     struct JumpFrame frame = { actor, time }, *outer = g_jump_frame;
+    struct StepTick steps = {0}, *previousSteps = g_step_tick;
+    int sample = g_ready.pools && g_wounds_enabled && wounds_steps_active() && actor &&
+        rd((unsigned char*)actor + kIdOff, &steps.owner, sizeof steps.owner);
+    g_step_tick = sample ? &steps : NULL;
     g_jump_frame = gravity ? &frame : NULL;
     if (player && g_prone_enabled)
         prone_tick(actor, edx, time);
@@ -2612,6 +3063,9 @@ static void __fastcall character_tick_detour(void* actor, void* edx, void* time)
     else
         g_character_tick(actor, edx, time);
     g_jump_frame = outer;
+    g_step_tick = previousSteps;
+    if (sample)
+        sample_steps(actor, &steps);
     if (player && actor == g_jump.actor)
         jump_after_move(&g_jump, actor);
     else if (actor && actor == g_vinnie_jump.actor)
@@ -2681,6 +3135,7 @@ static void game_menu_seen(void) {
 
 static void game_menu_loaded_save(void) {
     g_paused_menu.player = NULL;
+    clear_wounds();
     reset_jumps();
 }
 
@@ -2728,6 +3183,8 @@ static void after_camera(const void* time) {
     if (g_near_active)
         ragdoll_near_restore(NULL);
     release_revived();
+    if (g_wounds_enabled)
+        follow_wounds(dt);
     if (config_log() && config_shoot_dodge())
         trace_dive_frame(dt, slow);
     if (g_dive_enabled) {
@@ -2742,7 +3199,11 @@ static void after_camera(const void* time) {
     policy_frame(dt);
     if (g_hit_pending && dt > 0)
         age_physical_hits(dt);
+    g_landing_time = time;
     ragdoll_advance(dt);
+    g_landing_time = NULL;
+    if (g_wounds_enabled && g_ready.pools)
+        wounds_pool_frame(dt);
     if (guns_running() && dt > 0) guns_frame(dt);
     follow_fall();
     if (g_finishing_knock && !g_fall_cam.actor && !ragdoll_has_falls()) {
@@ -2774,6 +3235,27 @@ static void __fastcall settle_detour(void* character, void* edx, int still) {
         }
     }
     g_settle(character, edx, still);
+}
+
+/* The shadow update samples the native fall before the scene places the
+   ragdoll. Let the engine remove both projected shadows in its own update.
+   Never settle the actor, stop the death event or change the next tick. */
+static void __fastcall shadow_update_detour(void* actor, void* edx) {
+    unsigned char *flag, previous, hidden = 1;
+    if (!actor || !ragdoll_restore_corpse_pose(actor)) {
+        g_shadow_update(actor, edx);
+        return;
+    }
+    flag = (unsigned char*)actor + kSettledOff;
+    if (!rd(flag, &previous, 1) || previous || !wr(flag, &hidden, 1)) {
+        g_shadow_update(actor, edx);
+        return;
+    }
+    __try {
+        g_shadow_update(actor, edx);
+    } __finally {
+        wr(flag, &previous, 1);
+    }
 }
 
 static int starts(const void* choice, int* number) {
@@ -2909,6 +3391,11 @@ static void __fastcall play_detour(void* anims, void* edx, void* lower, void* up
 /* Every death goes through here: shot, blown up, fallen, killed by a script. */
 static void __fastcall die_detour(void* character, void* edx) {
     stats_enter(STAT_HOOKS);
+    if (g_wounds_enabled) {
+        for (int i = 0; i < g_woundEnd; ++i)
+            if (g_woundOwner[i].actor == character)
+                g_woundOwner[i].dead = 1;
+    }
     if (character == g_vinnie_jump.actor)
         g_vinnie_jump.actor = NULL;
     if (character == g_player) {
@@ -2962,6 +3449,53 @@ __declspec(naked) static void camera_detour(void) {
     }
 }
 
+static int wound_melee_type(const void* projectile);
+static int shot_way(const void* projectile, float out[3]);
+
+static int current_contact(const struct RagdollAreaContact* hit) {
+    return hit->character && game_is_dead(hit->character) &&
+           model_of(skeleton_of(hit->character)) == hit->top;
+}
+
+/* CharacterHit often omits dead actors. Only the visual layer receives
+   this estimate of fire intensity, never health or the physics policy. */
+static float fire_strength(const float profile[4], float distance) {
+    float inner = profile[0], outer = profile[1], center = profile[2], edge = profile[3];
+    if (!(inner >= 0 && inner <= outer && center >= 0 && center < 1.e5f &&
+          edge >= 0 && edge < 1.e5f))
+        return 1.f;
+    float t = distance > inner && outer > inner ? (distance - inner) / (outer - inner) : 0;
+    float strength = center + (edge - center) * t;
+    return strength > 1.f ? strength : 1.f;
+}
+
+static void wound_tip(const struct RagdollAreaContact* hit, void* projectile,
+                      int kind, const float at[3], const float way[3]) {
+    float dir[3];
+    memcpy(dir, way, sizeof dir);
+    if (!dir[0] && !dir[1] && !dir[2]) {
+        float len2 = 0;
+        for (int j = 0; j < 3; ++j) {
+            dir[j] = hit->point[j] - at[j];
+            len2 += dir[j]*dir[j];
+        }
+        if (len2 < 1.e-8f) {
+            dir[0] = dir[2] = 0;
+            dir[1] = -1;
+        } else {
+            float scale = 1.f / sqrtf(len2);
+            for (int j = 0; j < 3; ++j) dir[j] *= scale;
+        }
+    }
+    if (g_woundFlight.projectile == projectile) {
+        /* Wait for the swept tip. It can reach a different part
+           before the projectile stops on the floor. */
+        g_woundFlight.tip = *hit;
+        memcpy(g_woundFlight.tipDir, dir, sizeof dir);
+    } else
+        policy_swing_contact(hit->character, projectile, kind, hit->part, hit->point, dir);
+}
+
 /* Grenades, launcher shells, Molotov fire and melee swings all come through
    here. The projectile keeps its place at +0x91; the message is the database's
    P_Explosion(inner, outer, damage, edge damage, fire, explosion, melee,
@@ -2969,9 +3503,15 @@ __declspec(naked) static void camera_detour(void) {
    its object at +0x9D is skipped by the game as well. */
 static void __fastcall explosion_detour(void* projectile, void* edx, void* message) {
     struct GunOwner* previous = g_swing;
+    const float* previousCenter = g_woundCenter;
+    void* previousMelee = g_woundMelee;
+    struct WoundFlames previousFlames = g_woundFlames;
     float at[3], outer = 0.0f;
     unsigned char flag[4] = { 0, 0, 0, 0 };
-    int kind = BLAST_OTHER, weapon = 0;
+    int kind = BLAST_OTHER, weapon = 0, placed = 0;
+    struct RagdollAreaContact contacts[kBodies];
+    int count = 0, swingKind = 0;
+    float profile[4] = {0}, swingDir[3] = {0};
     int ok;
     stats_enter(STAT_HOOKS);
     ok = rd_ptr(projectile, kShotRoomOff) != NULL
@@ -2982,7 +3522,8 @@ static void __fastcall explosion_detour(void* projectile, void* edx, void* messa
         && at[2] > -1.0e5f && at[2] < 1.0e5f && outer > 0.0f && outer < 100.0f;
     if (ok) {
         float frame[12];
-        if (!room_frame(rd_ptr(projectile, kShotRoomOff), frame))
+        placed = room_frame(rd_ptr(projectile, kShotRoomOff), frame);
+        if (!placed)
             game_log("blast in a room of no known level");
         rooms_point(frame, at, at);
         if (flag[2])
@@ -3004,11 +3545,51 @@ static void __fastcall explosion_detour(void* projectile, void* edx, void* messa
         game_log("blast %d flags %d%d%d%d radius %.2f at %.2f %.2f %.2f", kind,
             flag[0], flag[1], flag[2], flag[3], outer, at[0], at[1], at[2]);
         weapon = policy_before_explosion(kind, projectile);
+        /* Query before native damage so a newly killed character cannot
+           receive both a lethal mark and a synthetic corpse mark. */
+        if (placed && g_wounds_enabled && (kind == BLAST_FIRE || kind == BLAST_MELEE) &&
+            (config_wounds(MENU_WOUNDS_ENEMIES) || config_wounds(MENU_WOUNDS_PLAYER) ||
+             (kind == BLAST_MELEE && config_wounds(MENU_WOUNDS_MELEE_SOUND)))) {
+            if (kind == BLAST_FIRE && config_wounds(MENU_WOUNDS_CORPSE_BURNS)) {
+                count = ragdoll_area_contacts(at, outer, contacts, kBodies);
+                if (count)
+                    rd((const unsigned char*)message + 0x30, profile, sizeof profile);
+            } else if (kind == BLAST_MELEE && config_wounds(MENU_WOUNDS_CORPSES) &&
+                       (swingKind = wound_melee_type(projectile)) != 0) {
+                /* The game's 0.8/1.2 m wave also pushes bystanders. A
+                   bruise needs the tip itself to be next to the skin. */
+                count = ragdoll_area_contacts(at, outer < .16f ? outer : .16f, contacts, kBodies);
+                if (count)
+                    shot_way(projectile, swingDir);
+            }
+        }
     }
     stats_leave();
+    g_woundCenter = placed ? at : NULL;
+    g_woundMelee = kind == BLAST_MELEE ? projectile : NULL;
+    g_woundFlames.contacts = contacts;
+    g_woundFlames.count = kind == BLAST_FIRE ? count : 0;
     g_explode(projectile, edx, message);
+    g_woundFlames = previousFlames;
+    g_woundMelee = previousMelee;
+    g_woundCenter = previousCenter;
     g_swing = previous;
     stats_enter(STAT_HOOKS);
+    const struct RagdollAreaContact* nearestTip = NULL;
+    for (int i = 0; i < count; ++i) {
+        const struct RagdollAreaContact* hit = &contacts[i];
+        if (!current_contact(hit))
+            continue;
+        if (kind == BLAST_FIRE) {
+            /* Unreported corpse. The same per-actor cooldown applies. */
+            const float fallback[3] = {0, .6f, -.8f};
+            body_hit(hit->character, hit->part, hit->point, fallback, WOUNDS_FIRE,
+                     fire_strength(profile, hit->distance), 1, at);
+        } else if (!nearestTip || hit->distance < nearestTip->distance)
+            nearestTip = hit;
+    }
+    if (nearestTip)
+        wound_tip(nearestTip, projectile, swingKind, at, swingDir);
     if (ok)
         policy_after_explosion(kind, weapon, at, outer);
     stats_leave();
@@ -3064,7 +3645,14 @@ static int __fastcall bullet_detour(void* character, void* edx, float damage, in
             stats_leave();
             return 0;
         }
-        if (policy_on_bullet(character, shooter, game_is_dead(character), hp, damage, type, name)) {
+        if (g_woundFlight.type)
+            g_woundFlight.shooterWeapon = game_weapon_id(shooter);
+        int dead = game_is_dead(character);
+        if (g_wounds_enabled && (damage > 0 || (dead && damage == 0)) &&
+            (g_woundMelee || g_woundFlight.ignore))
+            wound_swing(g_woundMelee ? g_woundMelee : g_woundFlight.projectile,
+                        character, shooter, dead, damage, type, name);
+        if (policy_on_bullet(character, shooter, dead, hp, damage, type, name)) {
             remember_physical_hit(character);
             if (g_weapon_enabled)
                 held = game_weapon_id(character);
@@ -3274,6 +3862,150 @@ static int shot_way(const void* projectile, float out[3]) {
 #include "weapon_game.inl"
 #include "prone_game.inl"
 
+/* Sample the current animation at the controller's floor origin. The
+   renderer may not have submitted this actor for several frames. */
+static void sample_steps(void* actor, const struct StepTick* steps) {
+    unsigned number;
+    unsigned char air, *skel, *top, *lower;
+    struct Model* model;
+    float root[12];
+    int clip;
+    if (!gun_number(actor, &number) || number != steps->owner || game_is_dead(actor) ||
+        !rd((unsigned char*)actor + kActorProperties + kAirborne, &air, 1) || air ||
+        !game_door_placement(actor, root) || !wounds_steps_near(actor, number, root + 9) ||
+        ragdoll_downed(actor) || ragdoll_riding(actor) || scripted_driver(actor) ||
+        (actor == g_player && (dive_active() || g_prone.player == actor)))
+        return;
+    /* Native lower track, as in prone_tick. Each 70-clip bank has rolls,
+       shoot dodges, get-ups, jumps and the fall at indices 18 through 42. */
+    lower = rd_ptr(rd_ptr(rd_ptr(actor, kAnimsOff), 0x25), 0);
+    if (lower && rd(lower + 0x5a, &clip, 4) && clip >= 0 && clip < 280 &&
+        clip % 70 >= 18 && clip % 70 <= 42)
+        return;
+    if (!(skel = skeleton_of(actor)) || !(top = model_of(skel)) || !(model = model_bones(top, skel)))
+        return;
+    if (!model->feet_checked) {
+        for (int left = 0; left < 2; ++left) {
+            model->foot[left] = find_node(model->knee[left], kBoneName[left ? kFootL : kFootR], 1);
+            if (model->foot[left])
+                model->toe[left] = find_node(model->foot[left], left ? "Toe-L" : "Toe-R", 1);
+        }
+        model->feet_checked = 1;
+    }
+    for (int left = 0; left < 2; ++left) {
+        float foot[12], toe[12], sole[3], facing[3] = {root[6], 0, root[8]};
+        float length, height;
+        if (!node_place(model->foot[left], top, root, foot) || !matrix_ok(foot))
+            continue;
+        /* Estimate the sole from the standing rig (ankle 9.5 cm, toe 4 cm).
+           A missing toe still gives us an ankle and the actor's heading. */
+        int hasToe = node_place(model->toe[left], top, root, toe) && matrix_ok(toe);
+        if (hasToe) {
+            float dx = toe[9] - foot[9], dy = toe[10] - foot[10], dz = toe[11] - foot[11];
+            float span = dx * dx + dy * dy + dz * dz;
+            hasToe = span > .03f*.03f && span < .35f*.35f;
+            if (hasToe && dx * dx + dz * dz > .03f*.03f) {
+                facing[0] = dx;
+                facing[2] = dz;
+            }
+        }
+        length = sqrtf(facing[0]*facing[0] + facing[2]*facing[2]);
+        if (!(length > .001f))
+            continue;
+        facing[0] /= length;
+        facing[2] /= length;
+        for (int i = 0; i < 3; ++i)
+            sole[i] = hasToe ? .5f * (foot[i+9] + toe[i+9]) : foot[i+9] + .07f * facing[i];
+        sole[1] -= hasToe ? .0675f : .095f;
+        height = sole[1] - root[10];
+        int nativeStep = (steps->hints & (1u << left)) && fabsf(height) < .15f;
+        wounds_foot_pose(actor, number, top, left, sole, facing, height, nativeStep);
+    }
+}
+
+/* The projectile's own material cue can be the floor beneath a corpse.
+   In the shared sounds database the subway category exposes the three
+   character_hit variants as a 3D default, independent of surface type.
+   Send only the sound at the contacted bone, no decal or blood projectile. */
+static void corpse_swing_sound(void* actor, int part, int kind) {
+    static int failed;
+    unsigned number, sender[2];
+    char text[112];
+    const char* cue = "bullethit_character";
+    if (failed || !config_wounds(MENU_WOUNDS_MELEE_SOUND) ||
+        !rd((unsigned char*)actor + kIdOff, &number, sizeof number) || wound_slot_live(actor, number) != 1)
+        return;
+    sprintf_s(text, sizeof text, "this->A_Play3DSound( subway, %s, \"%s\" );", cue, kBoneName[part]);
+    __try {
+        void* message = actor_message(actor, number, text, sender);
+        if (!message) {
+            game_log("Wounds corpse sound unavailable %p subway/%s", actor, cue);
+            return;
+        }
+        __try {
+            g_send_pickup(message, sender, NULL, NULL);
+            game_log("Wounds corpse sound %p subway/%s %s %s", actor, cue,
+                     kind == WOUNDS_PIPE ? "pipe" : "bat", kBoneName[part]);
+        } __finally {
+            g_free_pickup(message, NULL);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        failed = 1;
+        game_log("Wounds corpse sound dispatch failed subway/%s, disabling it", cue);
+    }
+}
+
+/* Trust the actual contact projectile, even when Max switched weapons
+   or the direct hit already changed its owner to the victim. */
+static int wound_melee_type(const void* projectile) {
+    char name[32];
+    read_text((const char*)rd_ptr(rd_ptr(projectile, kShotTypeOff), kTypeName), name, sizeof name);
+    int id = melee_type(name);
+    if (id == kPipe && (config_wounds(MENU_WOUNDS_PIPE) || config_wounds(MENU_WOUNDS_MELEE_SOUND))) return WOUNDS_PIPE;
+    if (id == kBat && (config_wounds(MENU_WOUNDS_BAT) || config_wounds(MENU_WOUNDS_MELEE_SOUND))) return WOUNDS_BAT;
+    return 0;
+}
+
+static void wound_swing(void* projectile, void* victim, void* attacker, int dead,
+                        float damage, int type, const char* bone) {
+    float at[3], way[3];
+    int kind = wound_melee_type(projectile);
+    if (!kind)
+        return;
+    const float* point = g_woundMelee ? g_woundCenter : (shot_place(projectile, at) ? at : NULL);
+    policy_wound_swing(victim, attacker, dead, damage, type, bone, projectile, kind,
+        point, shot_way(projectile, way) ? way : NULL);
+}
+
+static int wound_shotgun(int weapon) {
+    return weapon == 6 || weapon == 7 || weapon == 11;
+}
+
+/* An unseen shooter defaults to Ingram for impulses. Use the projectile's
+   own database entry for the artwork, even after a weapon switch. */
+static int wound_weapon(int launch) {
+    if (!g_woundFlight.type)
+        return launch;
+    int id = gun_round_weapon(g_woundFlight.type);
+    if (id >= 0)
+        return id; /* 0 is an unknown bullet, not necessarily an Ingram. */
+    /* Only the Ingrams and the shotguns share projectile names. Prefer
+       the weapon captured when the engine created this round. */
+    const struct GunRound* r = gun_round_slot(g_woundFlight.projectile);
+    int tracked = r && r->shot == g_woundFlight.projectile && r->type == g_woundFlight.type ? r->weapon : 0;
+    if (id == kIngramRound) {
+        if (tracked == 8 || tracked == 9)
+            return tracked;
+        return launch == 9 ? 9 : 8;
+    }
+    if (wound_shotgun(tracked))
+        return tracked;
+    if (wound_shotgun(launch))
+        return launch;
+    /* The three guns share their central pellet and its wound size. */
+    return wound_shotgun(g_woundFlight.shooterWeapon) ? g_woundFlight.shooterWeapon : 7;
+}
+
 /* Projectile ownership and weapon selection can change inside the flight
    callback. Classify the projectile itself while its type is still valid. */
 static int near_round(void* shot) {
@@ -3290,6 +4022,7 @@ static int near_round(void* shot) {
 
 static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
     struct GunOwner* previous = g_swing;
+    struct WoundFlight previousWound = g_woundFlight;
     float from[3], to[3], way[3] = { 0, 0, 0 };
     unsigned owner = 0, player = 0;
     int known, by_player, result, aimed, nearShot, hasOwner;
@@ -3309,7 +4042,16 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
        number so as not to hit him again. */
     hasOwner = known && rd((const unsigned char*)projectile + kShotOwnerOff, &owner, 4);
     by_player = hasOwner && g_player && rd((const unsigned char*)g_player + kIdOff, &player, 4) && owner == player;
-    nearShot = hasOwner && aimed && near_misses_active() && near_round(projectile);
+    nearShot = hasOwner && aimed && near_misses_active();
+    int bulletRound = (nearShot || g_wounds_enabled) && near_round(projectile);
+    nearShot = nearShot && bulletRound;
+    g_woundFlight.ignore = g_wounds_enabled && !bulletRound;
+    g_woundFlight.projectile = projectile;
+    g_woundFlight.type = g_wounds_enabled && bulletRound ? rd_ptr(projectile, kShotTypeOff) : NULL;
+    g_woundFlight.shooterWeapon = 0;
+    g_woundFlight.swing = g_woundFlight.ignore && config_wounds(MENU_WOUNDS_CORPSES) ?
+                          wound_melee_type(projectile) : 0;
+    g_woundFlight.tip.character = NULL;
     policy_flight_begin(projectile, known ? from : NULL, by_player, by_player ? 0 : shooter_weapon(projectile),
         aimed ? way : NULL);
     g_swing = guns_running() ? melee_source(projectile, 0) : NULL;
@@ -3335,7 +4077,11 @@ static int __fastcall flight_detour(void* projectile, void* edx, void* time) {
                 to[0], to[1], to[2], way[0], way[1], way[2]);
         }
     }
-    policy_flight_end(known ? from : NULL, known ? to : NULL);
+    int crossed = policy_flight_end_swing(known ? from : NULL, known ? to : NULL, g_woundFlight.swing);
+    if (!crossed && g_woundFlight.swing && current_contact(&g_woundFlight.tip))
+        policy_swing_contact(g_woundFlight.tip.character, projectile, g_woundFlight.swing,
+                             g_woundFlight.tip.part, g_woundFlight.tip.point, g_woundFlight.tipDir);
+    g_woundFlight = previousWound;
     stats_leave();
     return result;
 }
@@ -3350,6 +4096,30 @@ static int wants_knock(void) {
 /* The native Options callbacks run on the game thread while simulation
    is paused. Never reinstall hooks, recreate the world or reset a level. */
 static void game_menu_changed(int id) {
+    if (id >= MENU_WOUNDS_MASTER && id <= MENU_WOUNDS_MELEE_SOUND) {
+        if (id == MENU_WOUNDS_MASTER) {
+            apply_wound_master();
+            if (g_ready.wounds && !g_wounds_enabled) {
+                /* Loading a save also resets shared projectile tracking.
+                   Switching off a visual effect must leave it intact. */
+                g_woundEnd = 0;
+                wounds_clear();
+            }
+        } else if (g_wounds_enabled && !config_menu_get(id)) {
+            if (id == MENU_WOUNDS_PLAYER || id == MENU_WOUNDS_ENEMIES) {
+                int player = id == MENU_WOUNDS_PLAYER;
+                for (int i = 0; i < g_woundEnd; ++i)
+                    if (g_woundOwner[i].actor && g_woundOwner[i].player == player)
+                        forget_wounds(&g_woundOwner[i]);
+                trim_wound_owners();
+            } else if ((id >= MENU_WOUNDS_BULLETS && id <= MENU_WOUNDS_MELEE_BLOOD) ||
+                       id == MENU_WOUNDS_HEAD || (id >= MENU_WOUNDS_PIPE && id <= MENU_WOUNDS_CORPSE_FLOW) ||
+                       id == MENU_WOUNDS_SOAK)
+                wounds_disable(id);
+            /* The remaining switches are sampled at impact or draw time. */
+        }
+        return;
+    }
     // Partial forearm hits must not add up across two different disarm rules.
     if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER && !config_menu_get(id))
         for (int i = 0; i < kMen; ++i)
@@ -3412,6 +4182,7 @@ static void game_menu_changed(int id) {
 
 #include "load_probe.inl"
 #include "menu_game.inl"
+#include "menu_values.inl"
 #include "character_guard.inl"
 
 static void install_hooks(int pinned) {
@@ -3427,7 +4198,10 @@ static void install_hooks(int pinned) {
     if (!g_base || !e2 || MH_Initialize() != MH_OK)
         return;
     g_hooks = 1;
-    game_log("menu: native controls %s", menu_install() ? "ready" : "unavailable");
+    int menuReady = menu_install();
+    game_log("menu: native controls %s", menuReady ? "ready" : "unavailable");
+    if (menuReady)
+        game_log("menu: slider values %s", menu_values_install(e2) ? "ready" : "unavailable");
     game_log("door geometry capture %s", install_door_capture() ? "ready" : "unavailable");
     game_log("door player activations %s", install_door_commands() ? "ready" : "unavailable");
     game_log("door counter contact %s", install_door_contact() ? "ready" : "unavailable");
@@ -3468,6 +4242,13 @@ static void install_hooks(int pinned) {
         die, camera, explosion, bullet, flight, bone, g_set_place && g_refresh);
     played = install_hook(find_sig(kPlayRva, kPlaySig, sizeof kPlaySig), (void*)play_detour, (void**)&g_play);
     game_log("hooks settle %d play %d", settled, played);
+    if (camera && die && view && add) {
+        g_ready.shadows = find_sig(kShadowUpdateRva + 0x126, kShadowSettledSig, sizeof kShadowSettledSig) &&
+            find_sig(kShadowSettingRva, kShadowSettingSig, sizeof kShadowSettingSig) &&
+            install_hook(find_sig(kShadowUpdateRva, kShadowUpdateSig, sizeof kShadowUpdateSig),
+                         (void*)shadow_update_detour, (void**)&g_shadow_update);
+        game_log("character: corpse shadow guard %d", g_ready.shadows);
+    }
     /* Install capabilities once. Saving a setting later only changes the
        admission of new events, never the addresses of active callbacks. */
     if (camera && die)
@@ -3490,6 +4271,15 @@ static void install_hooks(int pinned) {
     int poolReady = install_pool_clear();
     int removeReady = install_hook((void*)GetProcAddress(e2, "?remove@P_BaseObject@@UAEXXZ"),
         (void*)remove_detour, (void**)&g_remove);
+    resolve_game_messages();
+    g_ready.wounds = camera && die && view && add && bullet && poolReady;
+    g_does_render = (DoesRenderFn)GetProcAddress(e2, "?doesRendering@P_Scene@@QAE_NXZ");
+    g_ready.pools = (g_ready.wounds || g_ready.shadows) && g_does_render &&
+        install_hook((void*)GetProcAddress(e2, "?render@P_Scene@@QAEXPAVP_Camera@@@Z"),
+                     (void*)render_scene_detour, (void**)&g_render_scene);
+    apply_wound_master();
+    game_log("character: contact shadows %d", g_ready.pools && character_shadows());
+    game_log("Wounds hits %d pools %d", g_ready.wounds, g_ready.pools);
     g_ready.weapons = poolReady && tick && bullet && flight && view && add && g_set_place && g_refresh &&
         g_mesh && g_mesh_count && g_create_projectile && guns_install();
     g_weapon_enabled = g_ready.weapons && config_weapon_physics();

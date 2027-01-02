@@ -2,6 +2,37 @@ MaxDynamics {version}
 Advanced Physics & Combat Overhaul for Max Payne (2001)
 Requires the Steam version of Max Payne 1.05.
 
+MaxDynamics adds bullet wounds to enemies and the player. Marks on the
+player's face appear only after death. The Beretta and Ingram leave small
+punctures. The Colt Commando, Desert Eagle and sniper rifle leave
+progressively larger wounds. Each weapon has three patterns.
+Shotgun marks range from broad tears up close to small punctures
+at a distance. Fire leaves dry burns. Explosions leave soot and
+fragment cuts, with a separate mark on the outer surface of the
+torso facing the blast. Stronger hits can mark several body parts.
+The lead pipe leaves a narrow red mark and the bat leaves a wider one.
+One thin trickle can run from each scrape. These marks stay on exposed
+skin on the head and hands and stop at clothing seams.
+Gameplay damage is unchanged.
+Trails vary in length and width and follow the surface
+as the character moves or falls.
+Stains follow the lighting of the skin or clothing underneath.
+MaxDynamics preserves the game's animations and existing physical reactions.
+Loading a save clears these marks.
+
+With Character Shadows enabled, the head, torso and limbs cast shadows
+away from the main light on the model. Each shadow shifts and fades as
+that part rises. A soft contact shadow stays under the body in ambient
+light. This works even with Wounds off. Living characters and scripted
+death animations keep their native shadows.
+
+The first body impact triggers the game's landing effect at the contact
+point. Sliding on the floor and late cues from the death animation do
+not raise more dust. Footsteps, jumps and rolls keep their usual effects.
+
+The renderer generates wound brushes in memory. Unidentified rounds use
+the Beretta patterns and retain their own damage and distance scaling.
+
 Turn on Enemies > Hit reactions to let wounded enemies stagger, cover a wound
 and return fire. An enemy who loses his balance can fall and get back up.
 He can brace against a wall or counter, take a shorter step near a ledge
@@ -59,9 +90,15 @@ MaxDynamics.ini and any graphics wrapper backups in place.
 
 SETTINGS
 
-Pause the game and open Options > MaxDynamics. All 54 settings are part
+Pause the game and open Options > MaxDynamics. All 55 settings are part
 of the game's own menu. Changes take effect without a restart and save
-automatically to MaxDynamics.ini. The menu is in English.
+automatically to MaxDynamics.ini.
+Each MaxDynamics slider shows its current value in parentheses to the
+right of the track. Drag the marker or use the arrow keys to update it.
+Workers shows (Auto) when the worker count is selected automatically.
+Right-click a slider's marker or track, or a toggle's icon or name,
+to restore its default. The change saves immediately. Locked options
+keep their saved values.
 
 Under Enemies, turn on Hit reactions for Near misses and Fatal hits.
 Death grip requires both Hit reactions and Weapon physics.
@@ -79,8 +116,8 @@ for Max and enemies.
 When a required option is off, dependent switches show Off and stay
 locked. Turn it back on to restore their saved values.
 
-Bodies controls weight, gravity and death animation timing. General
-includes regular jump height, the high FPS fix, workers and logging.
+Bodies controls weight, gravity, death animation timing and wounds.
+General includes regular jump height, the high FPS fix, workers and logging.
 
 Impulse has an on/off switch, All weapons and individual settings for
 melee weapons, pistols and shotguns. Open More weapons for SMGs, rifles
@@ -91,6 +128,50 @@ deal damage but cannot knock characters down.
 Manual edits take effect on the next launch. If MaxDynamics.ini is missing,
 the mod creates it next to maxpayne.exe with the default settings.
 Rename the file to get a fresh copy.
+
+WOUNDS
+
+Use Options > MaxDynamics > Bodies > Wounds. One switch controls wounds,
+blood pools, bloody footprints and the extra wet impact sound of a pipe or
+bat hitting a dead body.
+
+[Wounds]
+Enabled=1
+
+The switch defaults to On. Only the [Wounds] Enabled key controls these effects.
+Turning the switch off clears the marks. Turning it back on applies to
+new hits. The option has no effect on damage or physical reactions.
+
+Max and enemies can track blood after stepping in a pool or smear.
+The sole can pick up blood during a low stride or a sliding step.
+Each shoe picks up blood separately. The prints get lighter with each step.
+Stepping in a pool again replenishes the blood. Switching Wounds off clears
+all prints and cleans both shoes. The original snow effects are unchanged.
+
+On a stationary floor, blood pools under dead bodies over about nine seconds
+of game time. The edge spreads unevenly, covering the drops where they
+landed. A sliding body draws the pool into bands that split and
+merge, with fine streaks and droplets along the edges. A smaller pool
+can spread back over the last streaks after the body stops. Pools, smears
+and footprints use the colour of the blood around wounds.
+The mod draws floor blood after the scene is complete. A small mask
+preserves the visible crosshair dot on supported graphics drivers.
+When you turn Wounds back on, blood can pool again under existing bodies.
+Moving platforms are excluded.
+
+Blood spreads through clothing for six seconds. Red scrapes gradually
+turn into dark bruises over eight seconds. Both use game time.
+Pipe and bat marks on exposed skin are twice as wide and tall as in
+test12. Each mark still produces one thin trickle.
+Fire can scorch any part of the body or head. Front-facing burns cover
+the cheeks and chin. A fire death always leaves a head burn, even when
+the flames reached only a limb. Max's face stays clear while he is alive.
+
+Long bursts can leave new marks even after the replay buffer fills.
+Old trails make room first, then old fabric stains. If wounds alone
+fill the buffer, the oldest complete wounds are retired first.
+
+PHYSICS
 
 Physics settings default to the following values.
 

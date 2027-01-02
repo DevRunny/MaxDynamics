@@ -26,6 +26,15 @@ struct GameSkeleton {
 void game_boot(void);
 void game_graphics(const char* backend);
 void game_log(const char* fmt, ...);
+int game_wounds_ready(void);
+int game_casts_shadow(const void* actor);
+/* Unit direction of light travel at the displayed torso, in level space. */
+int game_shadow_ray(void* top, const float center[3], float ray[3]);
+/* First body impact on the real floor. Called between simulation updates. */
+void game_corpse_landed(void* character, const float at[3], const float normal[3]);
+void game_wounds_before_output(const void* object);
+/* Level-space transform at impact or during the current model draw. */
+int game_wounds_bone(void* actor, int part, float out[12]);
 
 int game_skeleton(void* character, struct GameSkeleton* out);
 int game_is_dead(const void* character);
@@ -47,6 +56,8 @@ void game_write_top(void* node, const float m[12]);
 void game_invalidate(void* node);
 /* The world matrix as the engine computes it. Used to check our own math. */
 int game_engine_world(void* node, float m[12]);
+/* Draw-space transform before the camera room is mapped to the level. */
+int game_model_world(void* node, float m[12]);
 /* Last world matrix actually cached by the renderer. Do not recalculate it. */
 int game_cached_world(void* node, float m[12]);
 /* Static triangles near a point, nine floats each, in level coordinates.

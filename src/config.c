@@ -122,7 +122,11 @@ static const char kDefaults[] =
     "[Molotov]\r\n"
     "; Seconds the game's burning animation plays before the ragdoll takes over.\r\n"
     "; 0 switches to the ragdoll at once, 6.0 is the maximum. A bullet or a grenade ends it sooner.\r\n"
-    "AnimationTime=2.5\r\n";
+    "AnimationTime=2.5\r\n"
+    "\r\n"
+    "[Wounds]\r\n"
+    "; Show wounds and blood pools. Turning this off clears all marks.\r\n"
+    "Enabled=1\r\n";
 
 static wchar_t g_ini_path[MAX_PATH];
 static float g_values[MENU_END - MENU_FIRST];
@@ -232,7 +236,8 @@ static wchar_t* read_utf8(const wchar_t* path) {
 }
 
 /* A number from the file, usual when there is none. Accept a decimal comma. */
-static float number(const struct IniReader* ini, const wchar_t* section, const wchar_t* key, float usual) {
+static float number(const struct IniReader* ini, const wchar_t* section, const wchar_t* key,
+                    float usual) {
     wchar_t text[64];
     wchar_t *end, *start = text;
     wchar_t* comma;
@@ -240,13 +245,13 @@ static float number(const struct IniReader* ini, const wchar_t* section, const w
     if (ini->utf8) {
         wchar_t* insert;
         wchar_t* first = find_setting(ini->utf8 + 3, section, key, &insert, &end);
-        if (!first)
+        if (!first || first == end)
             return usual;
         size_t count = end - first < 63 ? (size_t)(end - first) : 63;
         wmemcpy(text, first, count);
         text[count] = 0;
-    } else
-        GetPrivateProfileStringW(section, key, L"", text, 64, ini->path);
+    } else if (!GetPrivateProfileStringW(section, key, L"", text, 64, ini->path))
+        return usual;
     comma = wcschr(text, L',');
     if (comma)
         *comma = L'.';
@@ -271,11 +276,14 @@ void config_load(const wchar_t* path) {
         CloseHandle(file);
     } else
         ini.utf8 = read_utf8(path);
-    for (i = MENU_FIRST; i < MENU_END; ++i) {
+    for (i = MENU_FIRST; i < MENU_VISIBLE_END; ++i) {
         const MenuSettingInfo* setting = menu_setting(i);
         float value = number(&ini, setting->section, setting->key, setting->usual);
         g_values[i - MENU_FIRST] = setting_value(i, setting, value);
     }
+    /* Individual effects are internal. Only [Wounds] Enabled persists. */
+    for (; i < MENU_END; ++i)
+        g_values[i - MENU_FIRST] = 1.f;
     g_loaded = 1;
     free(ini.utf8);
 }
@@ -356,13 +364,21 @@ done:
 float config_menu_get(int id) {
     if (id < MENU_FIRST || id >= MENU_END)
         return 0;
-    return g_loaded ? g_values[id - MENU_FIRST] : menu_setting(id)->usual;
+    if (!g_loaded)
+        return id < MENU_VISIBLE_END ? menu_setting(id)->usual : 1.f;
+    return g_values[id - MENU_FIRST];
 }
 
 int config_menu_set(int id, float value) {
     const MenuSettingInfo* setting = menu_setting(id);
     wchar_t text[32];
-    if (!setting || !g_loaded || !_finite(value))
+    if (!g_loaded || !_finite(value))
+        return 0;
+    if (id >= MENU_VISIBLE_END && id < MENU_END) {
+        g_values[id - MENU_FIRST] = value == 1.f ? 1.f : 0.f;
+        return 1;
+    }
+    if (!setting)
         return 0;
     value = setting_value(id, setting, value);
     if (value == g_values[id - MENU_FIRST])
@@ -393,9 +409,27 @@ float config_jump_height(int shoot_dodge) {
 }
 
 int config_switch_available(int id) {
+    if (id > MENU_WOUNDS_MASTER && id <= MENU_WOUNDS_MELEE_SOUND && !config_menu_get(MENU_WOUNDS_MASTER))
+        return 0;
     if (id >= MENU_DISARM_BERETTA && id <= MENU_DISARM_SNIPER)
         return config_weapon_physics();
     switch (id) {
+    case MENU_WOUNDS_BULLET_RANGE:
+    case MENU_WOUNDS_CALIBER: return config_menu_get(MENU_WOUNDS_BULLETS) == 1;
+    case MENU_WOUNDS_RANGE: return config_menu_get(MENU_WOUNDS_PELLETS) == 1;
+    case MENU_WOUNDS_SOAK: return config_menu_get(MENU_WOUNDS_BULLETS) || config_menu_get(MENU_WOUNDS_PELLETS);
+    case MENU_WOUNDS_STRONG_BURNS: return config_menu_get(MENU_WOUNDS_BURNS) == 1;
+    case MENU_WOUNDS_CORPSE_BURNS: return config_menu_get(MENU_WOUNDS_BURNS) && config_menu_get(MENU_WOUNDS_CORPSES);
+    case MENU_WOUNDS_MELEE_SOUND: return config_menu_get(MENU_WOUNDS_CORPSES) == 1;
+    case MENU_WOUNDS_FRESH_BRUISES:
+    case MENU_WOUNDS_PIPE:
+    case MENU_WOUNDS_BAT: return config_menu_get(MENU_WOUNDS_BRUISES) == 1;
+    case MENU_WOUNDS_BULLET_BLOOD: return config_menu_get(MENU_WOUNDS_TRAILS) && config_menu_get(MENU_WOUNDS_BULLETS);
+    case MENU_WOUNDS_PELLET_BLOOD: return config_menu_get(MENU_WOUNDS_TRAILS) && config_menu_get(MENU_WOUNDS_PELLETS);
+    case MENU_WOUNDS_BLAST_BLOOD: return config_menu_get(MENU_WOUNDS_TRAILS) && config_menu_get(MENU_WOUNDS_BLASTS);
+    case MENU_WOUNDS_MELEE_BLOOD: return config_menu_get(MENU_WOUNDS_TRAILS) && config_menu_get(MENU_WOUNDS_BRUISES);
+    case MENU_WOUNDS_HEAVY_BLEED:
+    case MENU_WOUNDS_CORPSE_FLOW: return config_menu_get(MENU_WOUNDS_TRAILS) == 1;
     case MENU_ACTIVE:
         return config_shoot_dodge();
     case MENU_NEAR_ID:
@@ -423,6 +457,10 @@ int config_switch_available(int id) {
 
 static int switch_on(int id) {
     return config_menu_get(id) == 1 && config_switch_available(id);
+}
+
+int config_wounds(int id) {
+    return id >= MENU_WOUNDS_MASTER && id <= MENU_WOUNDS_MELEE_SOUND && switch_on(id);
 }
 
 int config_shoot_dodge(void) { return (int)config_menu_get(MENU_DODGE); }

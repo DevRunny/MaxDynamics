@@ -10,6 +10,7 @@
 #include <math.h>
 #include <string.h>
 #include "bones.h"
+#include "wounds.h"
 #include "policy.h"
 #include "game.h"
 #include "knockdown.h"
@@ -24,6 +25,7 @@ enum {
     kBurning = 16,       /* living characters remembered as on fire */
     kBurnMs = 1500,      /* a death this soon after fire damage is by burning */
     kFireDamage = 2,     /* the game's damage type of flames */
+    kBlastDamage = 4,    /* the game's damage type of a pressure wave */
     kPassed = 4          /* characters one bullet can go through */
 };
 
@@ -133,11 +135,15 @@ static int g_next_dead;
 static struct flight {
     void* projectile;
     DWORD tick;
+    float origin[3];        /* first position in level space, across all rooms */
     float end[3];           /* where it was left; a new shot starts elsewhere */
     int weapon;             /* what fired it, noted when it first moved */
     float way[3];           /* where it is going now, zero when unknown */
     void* done[kPassed];    /* characters this bullet has already dealt with */
     int next_done;
+    /* A wound on an unrigged corpse need not consume a physical impact. */
+    void* wounded[kPassed];
+    int next_wound;
 } g_flight[kFlights];
 /* The projectile the game is moving right now, and the corpse hit it reports
    while doing so. */
@@ -145,6 +151,87 @@ static struct flight* g_moving;
 static void* g_reported;
 static int g_reported_part;
 static float g_reported_dir[3]; /* zero when the shooter's line is unknown */
+static float g_reported_damage;
+static int g_reported_wound;
+static int g_reported_site;
+static PolicyWoundFn g_wound;
+static PolicySwingSoundFn g_swingSound;
+
+/* Direct contact and the small melee wave share a projectile. They can
+   arrive on separate updates and need not have the same shooter ID. */
+enum { kSwingMark = 1, kSwingSound = 2 };
+static struct {
+    const void* projectile;
+    void* victim;
+    int effects;
+} g_swingHits[kHits];
+static int g_swingHitsUsed;
+
+void policy_forget_swing(const void* projectile) {
+    for (int i = g_swingHitsUsed - 1; i >= 0; --i)
+        if (g_swingHits[i].projectile == projectile)
+            g_swingHits[i] = g_swingHits[--g_swingHitsUsed];
+}
+
+void policy_projectile_init(const void* projectile) {
+    if (!projectile)
+        return;
+    policy_forget_swing(projectile);
+    /* A pooled round can start exactly where its predecessor stopped.
+       Keep the other rounds' origins and contact lists untouched. */
+    for (int i = 0; i < kFlights; ++i) {
+        if (g_flight[i].projectile != projectile)
+            continue;
+        if (g_moving == &g_flight[i]) {
+            g_moving = NULL;
+            g_reported = NULL;
+        }
+        memset(&g_flight[i], 0, sizeof g_flight[i]);
+        break;
+    }
+}
+
+void policy_set_wound_handler(PolicyWoundFn callback) {
+    g_wound = callback;
+}
+
+void policy_set_swing_sound(PolicySwingSoundFn callback) {
+    g_swingSound = callback;
+}
+
+void policy_clear_flights(void) {
+    g_moving = NULL;
+    g_reported = NULL;
+    g_swingHitsUsed = 0;
+    memset(g_flight, 0, sizeof g_flight);
+}
+
+static int bullet_wound(int weapon) {
+    return g_wound && g_inside == BLAST_NONE &&
+           weapon != 1 && weapon != 2 && weapon_of(weapon).speed > 0;
+}
+
+static void report_wound(struct flight* f, void* actor, int part, const float point[3],
+                         const float dir[3], int weapon, float damage, int dead, void* shooter) {
+    float muzzle[3];
+    const float* origin = NULL;
+    if (f) {
+        for (int i = 0; i < kPassed; ++i)
+            if (f->wounded[i] == actor)
+                return;
+        f->wounded[f->next_wound] = actor;
+        f->next_wound = (f->next_wound + 1) % kPassed;
+        origin = f->origin;
+    } else if (shooter && shooter != actor &&
+               (game_bone_point(shooter, "Gun", muzzle) ||
+                game_bone_point(shooter, "Hand-R", muzzle) ||
+                game_bone_point(shooter, "Torso", muzzle))) {
+        /* Synchronous hits have no flight. The third-person camera can
+           be several metres behind the actual weapon. */
+        origin = muzzle;
+    }
+    g_wound(actor, part < 0 ? kTorso : part, point, dir, weapon, damage, dead, origin);
+}
 
 /* The living who have just taken fire damage. */
 static struct burning {
@@ -318,35 +405,42 @@ static int hit_direction(void* victim, void* shooter, float dir[3]) {
 /* The origin of the upper jacket is by the collar, often closer to
    Head than Torso. Map the stock clothing panels to the part underneath
    before estimating the actual point of entry from the projectile. */
-static int reaction_part(const char* bone, int part) {
-    if (!_stricmp(bone, "JBack") || !_stricmp(bone, "shoulders") ||
-        !_stricmp(bone, "JfUL") || !_stricmp(bone, "JfUR"))
+static int garment_part(const char* bone) {
+    if (!_stricmp(bone, "JBack") || !_stricmp(bone, "JfUL") || !_stricmp(bone, "JfUR"))
         return kTorso;
     if (!_stricmp(bone, "Belt") || !_stricmp(bone, "JFLR") || !_stricmp(bone, "JFLL") ||
         !_stricmp(bone, "JBLL") || !_stricmp(bone, "JBRL"))
         return kPelvis;
-    return part;
+    return -1;
 }
+
+static int reaction_part(const char* bone, int part) {
+    int garment = garment_part(bone);
+    if (garment >= 0)
+        return garment;
+    return !_stricmp(bone, "shoulders") ? kTorso : part;
+}
+
+static const int kWoundNext[RAGDOLL_PARTS] = {
+    kTorso, kHead, -1, kLoArmR, kHandR, -1, kLoArmL, kHandL, -1,
+    kLoLegR, kFootR, -1, kLoLegL, kFootL, -1
+};
+static const float kWoundRadius[RAGDOLL_PARTS] = {
+    .13f, .16f, .10f, .06f, .05f, .04f, .06f, .05f, .04f,
+    .08f, .06f, .05f, .08f, .06f, .05f
+};
 
 /* CharacterHit names the bone but not the point on its skin. Project the
    reported segment onto the plane normal to the shot and find the nearest
    point there. A small sphere at that point estimates the entry side. A
    mismatched aim ray (e.g. another target) must not pull the hand away. */
 static int wound_point(void* character, int part, const float eye[3], const float dir[3], float point[3]) {
-    static const int next[RAGDOLL_PARTS] = {
-        kTorso, kHead, -1, kLoArmR, kHandR, -1, kLoArmL, kHandL, -1,
-        kLoLegR, kFootR, -1, kLoLegL, kFootL, -1
-    };
-    static const float radius[RAGDOLL_PARTS] = {
-        .13f, .16f, .10f, .06f, .05f, .04f, .06f, .05f, .04f,
-        .08f, .06f, .05f, .08f, .06f, .05f
-    };
     float a[3], b[3], lateral[3], axis[3];
     float t = 0, slope = 0, span = 0, offset = 0, gap = 0, u, r, depth;
     int i;
     if (!game_bone_point(character, kBoneName[part], a))
         return 0;
-    if (next[part] < 0 || !game_bone_point(character, kBoneName[next[part]], b))
+    if (kWoundNext[part] < 0 || !game_bone_point(character, kBoneName[kWoundNext[part]], b))
         memcpy(b, a, sizeof a);
     for (i = 0; i < 3; ++i) {
         t += (a[i] - eye[i]) * dir[i];
@@ -363,7 +457,7 @@ static int wound_point(void* character, int part, const float eye[3], const floa
         lateral[i] -= axis[i] * u;
         gap += lateral[i] * lateral[i];
     }
-    r = radius[part];
+    r = kWoundRadius[part];
     if (!(t + u * slope >= -r && gap <= (r + kSkin) * (r + kSkin)))
         return 0;
     /* A coat can extend a little beyond this estimate. Keep the point on
@@ -377,6 +471,133 @@ static int wound_point(void* character, int part, const float eye[3], const floa
     for (i = 0; i < 3; ++i)
         point[i] = a[i] + u * (b[i] - a[i]) + lateral[i] - depth * dir[i];
     return 1;
+}
+
+/* A melee wave often supplies only its centre. Find the closest body
+   segment, including covered ones, before looking at surface materials. */
+static int swing_site(void* victim, const float at[3], float joint[3]) {
+    float p[RAGDOLL_PARTS][3], best = 0;
+    int ok[RAGDOLL_PARTS], site = -1;
+    for (int i = 0; i < RAGDOLL_PARTS; ++i)
+        ok[i] = game_bone_point(victim, kBoneName[i], p[i]);
+    for (int i = 0; i < RAGDOLL_PARTS; ++i) {
+        if (!ok[i])
+            continue;
+        int next = kWoundNext[i];
+        const float *a = p[i], *b = next >= 0 && ok[next] ? p[next] : a;
+        float length = 0, along = 0, d2 = 0, closest[3];
+        for (int j = 0; j < 3; ++j) {
+            float axis = b[j] - a[j];
+            length += axis * axis;
+            along += (at[j] - a[j]) * axis;
+        }
+        float t = length > 1.e-6f ? fminf(1, fmaxf(0, along / length)) : 0;
+        /* Past the joint the child owns the contact, e.g. a head
+           above the collar or a hand beyond the end of a sleeve. */
+        if (t >= 1)
+            continue;
+        for (int j = 0; j < 3; ++j) {
+            closest[j] = a[j] + t * (b[j] - a[j]);
+            d2 += (at[j] - closest[j]) * (at[j] - closest[j]);
+        }
+        float gap = sqrtf(d2) - kWoundRadius[i];
+        if (isfinite(gap) && (site < 0 || gap < best)) {
+            best = gap;
+            site = i;
+            memcpy(joint, closest, sizeof closest);
+        }
+    }
+    return site;
+}
+
+static int first_swing_contact(void* victim, const void* projectile, int effects) {
+    for (int i = 0; i < g_swingHitsUsed; ++i)
+        if (g_swingHits[i].projectile == projectile && g_swingHits[i].victim == victim) {
+            int fresh = effects & ~g_swingHits[i].effects;
+            g_swingHits[i].effects |= effects;
+            return fresh;
+        }
+    if (g_swingHitsUsed == kHits) {
+        memmove(g_swingHits, g_swingHits + 1, (kHits - 1) * sizeof g_swingHits[0]);
+        --g_swingHitsUsed;
+    }
+    g_swingHits[g_swingHitsUsed].projectile = projectile;
+    g_swingHits[g_swingHitsUsed].victim = victim;
+    g_swingHits[g_swingHitsUsed++].effects = effects;
+    return effects;
+}
+
+void policy_swing_contact(void* victim, const void* projectile, int kind, int part,
+                          const float point[3], const float way[3]) {
+    if ((!g_wound && !g_swingSound) || !victim || !projectile || !point || !way ||
+        part < 0 || part >= RAGDOLL_PARTS || (kind != WOUNDS_PIPE && kind != WOUNDS_BAT) || !game_is_dead(victim))
+        return;
+    int fresh = first_swing_contact(victim, projectile, kSwingMark | kSwingSound);
+    if ((fresh & kSwingSound) && g_swingSound)
+        g_swingSound(victim, part, kind);
+    /* A direct pipe/bat hit has visual strength 1. No gameplay damage,
+       knockback, extra blood or flinch is generated here. */
+    if ((fresh & kSwingMark) && g_wound)
+        g_wound(victim, part, point, way, kind, 1.f, 1, NULL);
+}
+
+void policy_wound_swing(void* victim, void* attacker, int dead, float damage, int type,
+    const char* bone, const void* projectile, int kind, const float at[3], const float way[3]) {
+    if ((!g_wound && !g_swingSound) || !victim || !projectile || !(damage >= 0) || !isfinite(damage) ||
+        (kind != WOUNDS_PIPE && kind != WOUNDS_BAT) || (g_inside != BLAST_NONE && g_inside != BLAST_MELEE) ||
+        (type != 0 && type != 1 && !(g_inside == BLAST_MELEE && type == kBlastDamage)))
+        return;
+    /* A direct CharacterHit and a swept tip can both describe the same
+       strike. Claim the flesh sound even for a living victim so a fatal
+       blow won't sound a second time after death. A pressure wave alone
+       can also reach bystanders and does not qualify as contact. */
+    int effects = g_inside == BLAST_NONE ? kSwingSound : 0;
+    if (g_wound && damage > 0 && (bone[0] || at))
+        effects |= kSwingMark;
+    int fresh = effects ? first_swing_contact(victim, projectile, effects) : 0;
+    if (!fresh || !_stricmp(bone, "Gun"))
+        return;
+
+    /* Clothing still sounds at the part underneath. Never move a bruise
+       to nearby exposed skin or replay the gameplay hit. */
+    float joint[3], point[3], dir[3], hand[3], eye[3];
+    int covered = garment_part(bone), part = covered;
+    if (!bone[0])
+        part = at ? swing_site(victim, at, joint) : -1;
+    else if (covered < 0)
+        part = reaction_part(bone, part_of(victim, bone));
+    if ((fresh & kSwingSound) && dead && g_swingSound && game_is_dead(victim))
+        g_swingSound(victim, part < 0 ? kTorso : part, kind);
+    if (!(fresh & kSwingMark) || covered >= 0 || part < 0 ||
+        (bone[0] && !game_bone_point(victim, kBoneName[part], joint)))
+        return;
+    /* The camera can be far from the swing. Prefer the moving tip,
+       then the attacker's actual hand and finally a placed wave. */
+    if (!way && g_moving && g_moving->projectile == projectile &&
+        (g_moving->way[0] || g_moving->way[1] || g_moving->way[2]))
+        way = g_moving->way;
+    const float* source = at;
+    if (!way && attacker && attacker != victim &&
+        (game_bone_point(attacker, "Hand-R", hand) || game_bone_point(attacker, "Torso", hand)))
+        source = hand;
+    if (!way && !source)
+        return;
+    float d2 = 0;
+    for (int i = 0; i < 3; ++i) {
+        dir[i] = way ? way[i] : joint[i] - source[i];
+        d2 += dir[i] * dir[i];
+    }
+    if (!(d2 > 1.e-6f) || !isfinite(d2))
+        return;
+    float inv = 1.f / sqrtf(d2);
+    for (int i = 0; i < 3; ++i) {
+        dir[i] *= inv;
+        eye[i] = (at ? at[i] : joint[i]) - .3f * dir[i];
+    }
+    if (!wound_point(victim, part, eye, dir, point))
+        for (int i = 0; i < 3; ++i)
+            point[i] = joint[i] - kWoundRadius[part] * dir[i];
+    g_wound(victim, part, point, dir, kind, damage, dead, source);
 }
 
 /* One bullet into a corpse. */
@@ -417,6 +638,7 @@ void policy_flight_begin(void* projectile, const float from[3], int by_player, i
             f = oldest;
         memset(f, 0, sizeof *f);
         f->projectile = projectile;
+        memcpy(f->origin, from, sizeof f->origin);
         /* Later the player may hold something else, and a bullet that passes
            through a body is no longer his in the game's eyes. */
         f->weapon = by_player ? game_weapon_id(game_player()) : other ? other : kOthersWeapon;
@@ -466,7 +688,7 @@ static void* first_on_path(const struct flight* f, const float from[3], const fl
     return character;
 }
 
-void policy_flight_end(const float from[3], const float to[3]) {
+int policy_flight_end_swing(const float from[3], const float to[3], int kind) {
     struct flight* f = g_moving;
     void* reported = g_reported;
     void* character = NULL;
@@ -477,7 +699,7 @@ void policy_flight_end(const float from[3], const float to[3]) {
     g_moving = NULL;
     g_reported = NULL;
     if (!f)
-        return;
+        return 0;
     if (from && to) {
         memcpy(f->end, to, sizeof f->end);
         character = first_on_path(f, from, to, &part, dir, hit);
@@ -488,19 +710,36 @@ void policy_flight_end(const float from[3], const float to[3]) {
         /* The game says it hit a corpse the path missed: a coat, a skirt, or a
            bullet it did not move in the frame it struck. */
         if (!reported || passed(f, reported))
-            return;
+            return 0;
         character = reported;
         part = g_reported_part;
         memcpy(dir, g_reported_dir, sizeof dir);
-        if (dir[0] == 0.0f && dir[1] == 0.0f && dir[2] == 0.0f)
-            return;
     }
+    /* A native report and a capsule crossing can describe the same wound.
+       Keep one entry, using the physical contact when available. */
+    if (kind && contact)
+        policy_swing_contact(character, f->projectile, kind, part, contact, dir);
+    else if (!kind && bullet_wound(f->weapon) && (character != reported || g_reported_wound)) {
+        /* The torso capsule can overlap the jaw. Keep Max's native head
+           report for the visual layer without changing the physical hit. */
+        int head = character == reported && g_reported_site == kHead && character == game_player();
+        int site = contact && !head ? part : g_reported_site;
+        report_wound(f, character, site, head && part != kHead ? NULL : contact, dir, f->weapon,
+                     character == reported ? g_reported_damage : 0, 1, NULL);
+    }
+    if (!contact && dir[0] == 0.0f && dir[1] == 0.0f && dir[2] == 0.0f)
+        return 0;
     mark(f, character);
     /* Native CharacterHit already leaves a decal, but does not spray.
        Visuals are independent of the configured impulse strength. */
     if (weapon_of(f->weapon).speed > 0.0f)
         game_corpse_blood(f->projectile, character, part, contact, dir, character != reported);
     hit_corpse(character, part, f->weapon, dir);
+    return contact != NULL;
+}
+
+void policy_flight_end(const float from[3], const float to[3]) {
+    policy_flight_end_swing(from, to, 0);
 }
 
 int policy_on_bullet(void* character, void* shooter, int dead, float health, float damage, int type,
@@ -516,13 +755,36 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
         shooter, shooter == game_player() ? " (player)" : "", weapon, damage, type, bone, health,
         g_moving != NULL, g_moving ? g_moving->weapon : 0);
 
+    /* A pressure wave alone leaves no mark. Scripted props can supply
+       the same source position for a visual mark and a physical fall. */
+    int area = g_wound && (type == kFireDamage || type == kBlastDamage) && g_inside != BLAST_MELEE &&
+               damage > 0 && isfinite(damage);
+    int scripted = !dead && g_inside == BLAST_NONE && type == kBlastDamage;
+    int push = scripted && damage > 0 && config_object_blast(character == game_player());
+    float at[3];
+    int placed = (area || push) && g_inside == BLAST_NONE && shooter && shooter != character &&
+                 game_blast_center(shooter, at);
+    if (area) {
+        int fire = type == kFireDamage, site = reaction_part(bone, part);
+        const float fallback[3] = {0, .6f, -.8f};
+        if (site < 0)
+            site = fire ? kPelvis : kTorso;
+        // Preserve the actual named contact on living actors. A wave
+        // without a site still uses the closest part in the current pose.
+        float contact[3];
+        int named = fire && !dead && bone[0] && part >= 0 &&
+                    game_bone_point(character, kBoneName[site], contact);
+        g_wound(character, site, named ? contact : NULL, fallback, fire ? WOUNDS_FIRE : WOUNDS_BLAST,
+                damage, dead, placed ? at : NULL);
+    }
+
     if (!dead)
         set_on_fire(character, type == kFireDamage);
     /* Flames push nothing, whatever the one who lit them holds by now. */
     if (type == kFireDamage)
         return 0;
 
-    if (!dead && g_inside == BLAST_EXPLOSION && type == 4) {
+    if (!dead && g_inside == BLAST_EXPLOSION && type == kBlastDamage) {
         int player = character == game_player();
         int enabled = g_weapon_blast ? config_grenade_blast(player) : config_object_blast(player);
         if (damage > 0 && enabled &&
@@ -533,12 +795,12 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
 
     /* Level scripts can apply explosion damage without a projectile
        pass. Do not treat the gun that ignited a barrel as the blast. */
-    if (!dead && g_inside == BLAST_NONE && type == 4) {
-        float at[3], victim[3], radius;
+    if (scripted) {
+        float victim[3], radius;
         int known;
-        if (!(damage > 0) || !config_object_blast(character == game_player()))
+        if (!push)
             return 0;
-        known = shooter != character && game_blast_center(shooter, at) && game_knock_target(character, victim, &radius);
+        known = placed && game_knock_target(character, victim, &radius);
         if (known) {
             float x = at[0] - victim[0], y = at[1] - victim[1], z = at[2] - victim[2];
             known = x*x + y*y + z*z < 10.8f * 10.8f;
@@ -562,45 +824,71 @@ int policy_on_bullet(void* character, void* shooter, int dead, float health, flo
         return 0;
     }
 
+    shot = g_moving ? g_moving->weapon : weapon;
+    int repeated = g_moving && passed(g_moving, character);
+    int report = !repeated && (type == 0 || type == 1) && bullet_wound(shot) &&
+                 _stricmp(bone, "Gun");
     if (dead) {
-        if (!ragdoll_has(character))
-            return 0;
-        if (g_moving) {
+        int physical = ragdoll_has(character);
+        if (physical && g_moving) {
             /* Where the bullet flies decides, once it has moved. */
             g_reported = character;
             g_reported_part = part;
+            g_reported_site = reaction_part(bone, part);
+            g_reported_damage = damage;
+            g_reported_wound = report;
             if (!hit_direction(character, shooter, g_reported_dir))
                 memset(g_reported_dir, 0, sizeof g_reported_dir);
-        } else if (hit_direction(character, shooter, dir)) {
-            hit_corpse(character, part, weapon, dir);
+        } else if (physical || report) {
+            /* Synchronous shot, or a body no longer occupying a Jolt slot. */
+            ray = hit_ray(character, shooter, eye, dir);
+            if (report) {
+                int struck = reaction_part(bone, part);
+                float point[3];
+                if (struck < 0)
+                    struck = ray == kShotRay ? struck_part(character, eye, dir) : kTorso;
+                int known = ray == kShotRay && wound_point(character, struck, eye, dir, point);
+                if (ray == kNoDirection)
+                    memset(dir, 0, sizeof dir);
+                report_wound(g_moving, character, struck, known ? point : NULL, dir, shot, damage, 1, shooter);
+            }
+            if (physical && ray != kNoDirection)
+                hit_corpse(character, part, weapon, dir);
         }
         return 0;
     }
     /* A projectile can outlive a weapon switch. Only actual bullets should
        start a reaction, not an explosion, melee hit or fire damage. */
-    shot = g_moving ? g_moving->weapon : weapon;
     react = config_enemy_reactions() && character != game_player() && g_inside == BLAST_NONE &&
         health > 0 && damage > 0 && (type == 0 || type == 1) &&
         shot != 1 && shot != 2 && weapon_of(shot).speed > 0;
-    if (react && g_moving && passed(g_moving, character))
+    if (react && repeated)
         return 0;
     /* This bullet has had its say: it must not push the corpse it makes. */
     mark(g_moving, character);
     ray = hit_ray(character, shooter, eye, dir);
-    if (ray == kNoDirection)
-        return react;
-    if (react) {
+    report = report && health > 0 && damage > 0;
+    if ((react && ray != kNoDirection) || report) {
         float point[3];
         int struck = reaction_part(bone, part);
         if (struck < 0)
             struck = ray == kShotRay ? struck_part(character, eye, dir) : kTorso;
         int known = ray == kShotRay && wound_point(character, struck, eye, dir, point);
+        if (report) {
+            if (ray == kNoDirection)
+                memset(dir, 0, sizeof dir);
+            report_wound(g_moving, character, struck, known ? point : NULL, dir, shot, damage, 0, shooter);
+        }
         /* The live rig carries its own momentum into death, including a
            fatal hit delivered here just before the engine takes health. */
-        if (ragdoll_react(character, struck, known ? point : NULL, dir, push_speed(shot), damage, shot))
-            return 1;
-        part = struck;
+        if (react && ray != kNoDirection) {
+            if (ragdoll_react(character, struck, known ? point : NULL, dir, push_speed(shot), damage, shot))
+                return 1;
+            part = struck;
+        }
     }
+    if (ray == kNoDirection)
+        return react;
     {
         struct hit* h = &g_hit[g_next_hit];
         g_next_hit = (g_next_hit + 1) % kHits;
@@ -683,6 +971,10 @@ void policy_on_death(void* character) {
     /* Killed by the flames or while in them: he burns before he drops. */
     burning = g_inside == BLAST_FIRE || (g_inside == BLAST_NONE && on_fire(character));
     set_on_fire(character, 0);
+    // Match the native fire death decision even if the last tick hit a
+    // limb, is on cooldown, or there is no free physics slot for the body.
+    if (burning && g_wound)
+        g_wound(character, kHead, NULL, NULL, WOUNDS_FATAL_FIRE, 0.f, 1, NULL);
     was_down = player && ragdoll_downed(character);
     if (!ragdoll_spawn(character, g_inside == BLAST_EXPLOSION ? config_blast_time()
                                   : burning ? config_burn_time() : 0.0f))
