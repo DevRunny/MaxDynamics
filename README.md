@@ -13,15 +13,20 @@ animation data when you switch levels. These changes apply automatically.
 
 ## Install
 
-1. If you use D3D8to9, dgVoodoo or DXVK, rename its `d3d8.dll` to
-   `d3d8.MaxDynamics-backup.dll`. Keep any existing backup safe.
-2. Extract `MaxDynamics-*.zip` into the folder that contains `maxpayne.exe`.
-   Install MaxDynamics after other fixes.
+Close the game. For a clean install, extract `MaxDynamics-*.zip` into the
+folder with `maxpayne.exe`. The archive includes `scripts\MaxDynamics.asi`
+and Ultimate ASI Loader v10.1.5 for Win32 (`dinput.dll`).
 
-Keep the wrapper's other files in place. MaxDynamics loads one graphics
-wrapper. Other mods that use `d3d8.dll` are incompatible. To update MaxDynamics,
-replace only its `d3d8.dll`. To uninstall it, delete that file and restore
-your graphics wrapper's original filename.
+- If you already have a **compatible ASI loader**
+  (for example, with a FixPack), copy only `scripts\MaxDynamics.asi`.
+  Use one loader. Never overwrite an unfamiliar `dinput.dll`.
+- If you're **switching from the old DLL**, first move the old MaxDynamics
+  `d3d8.dll` out of the game folder. If you backed up your graphics wrapper as
+  `d3d8.MaxDynamics-backup.dll`, rename it back to `d3d8.dll`. Leave any other
+  mod's `d3d8.dll` and your `MaxDynamics.ini` in place.
+
+To update, replace only `scripts\MaxDynamics.asi`. To uninstall, delete that
+file. Keep the loader if other mods use it.
 
 ## In-game settings
 
@@ -81,7 +86,7 @@ jumps and rolls keep their usual effects.
 
 ## Wounds
 
-In **1.12.0-test28**, use **Options > MaxDynamics > Bodies > Wounds** to show or
+Use **Options > MaxDynamics > Bodies > Wounds** to show or
 hide wounds on enemies and Max. The switch is on by default. Turning the switch
 off clears current marks and stops the extra impact sound. Turning it
 back on enables effects for new hits and lets pools form under grounded bodies.
@@ -145,12 +150,15 @@ The first build downloads libjpeg-turbo and NASM and checks their SHA-256 hashes
 
 | Command | Result |
 | --- | --- |
-| `build.cmd` | Builds `d3d8.dll` and runs the tests. |
+| `build.cmd` | Builds `MaxDynamics.asi` and runs the tests. |
 | `build.cmd all` | Rebuilds Jolt first. |
 | `.\package.ps1` | Builds, tests and writes the ZIP and checksum to `dist\`. |
 
-`Install.cmd` installs your build and backs up the graphics wrapper.
-`Delete.cmd` removes the mod and restores the wrapper.
+`Install.cmd` uses an existing Ultimate ASI Loader if it finds one.
+`Delete.cmd` removes the plugin and keeps the loader and your settings.
+On the first install or package build that needs the bundled loader,
+`fetch-asi.ps1` downloads it from GitHub and verifies the archive and DLL
+against the pinned SHA-256 hashes.
 
 ## Licence
 
@@ -158,6 +166,8 @@ MaxDynamics uses the [MIT licence](LICENSE). It includes
 [Jolt Physics](https://github.com/jrouwe/JoltPhysics),
 [MinHook](https://github.com/TsudaKageyu/minhook) and
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo).
+The ZIP includes [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
+and all licence texts in `MaxDynamics-licenses.txt`.
 See [third-party notices](THIRD_PARTY_NOTICES.txt).
 
 This unofficial project has no affiliation with Remedy Entertainment or Rockstar Games.

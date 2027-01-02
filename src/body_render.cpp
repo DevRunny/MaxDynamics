@@ -1,5 +1,5 @@
 // Render the wound layer with Direct3D 8 fixed-function texture stages.
-// As in d3d8_proxy.c, keep the old DirectX SDK out of the build.
+// As in asi.c, keep the old DirectX SDK out of the build.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cmath>

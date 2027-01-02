@@ -27,7 +27,7 @@ function Show-Note([string]$Text, [string]$Icon) {
 
 function Test-OurDll([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $product = (Get-Item -LiteralPath $Path -Force).VersionInfo.ProductName
+    $product = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductName
     if ($product) { return $product -in @('MaxDynamics', 'MaxRagdolls') }
     # Builds from before the file said what it is carry this mark instead.
     $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Path))
@@ -106,26 +106,139 @@ function Select-GameFolder([string]$Initial, [string]$Title) {
     }
 }
 
-# Earlier builds let maxpayne.exe use more than 2 GB and left a mark to say so.
-# The installer no longer does it: the Steam executable, as shipped, answers a
-# changed header with "Steam Error".
-function Clear-LargeAddress([string]$GameDir) {
-    $marks = @('MaxDynamics.laa', 'MaxRagdolls.laa', 'ragdolls.laa') | ForEach-Object { Join-Path $GameDir $_ } |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
-    $exe = Join-Path $GameDir 'maxpayne.exe'
-    if (-not $marks) { return }
-    if (-not (Test-GameExe $exe)) { return }
-    $bytes = [System.IO.File]::ReadAllBytes($exe)
-    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { return }
-    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-    if ($pe -lt 64 -or $pe -gt $bytes.Length - 24 -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { return }
-    $chars = [BitConverter]::ToUInt16($bytes, $pe + 22)
-    if ($chars -band 0x20) {
-        $bytes[$pe + 22] = [byte]($chars -band 0xDF)
-        [System.IO.File]::WriteAllBytes($exe, $bytes)
-        Write-Host 'The large-address flag has been removed from maxpayne.exe.'
+# Inspect the PE file on disk. Loading a DLL to check its exports would run
+# the mod's initialization code in the installer.
+function Test-X86Dll([string]$Path, [string]$Export) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { return $false }
+    $pe = [BitConverter]::ToInt32($bytes, 60)
+    if ($pe -lt 64 -or $pe -gt $bytes.Length - 26 -or
+        [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x14C -or
+        -not ([BitConverter]::ToUInt16($bytes, $pe + 22) -band 0x2000) -or
+        [BitConverter]::ToUInt16($bytes, $pe + 24) -ne 0x10B) { return $false }
+    if (-not $Export) { return $true }
+
+    $count = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    $optional = [BitConverter]::ToUInt16($bytes, $pe + 20)
+    $table = $pe + 24 + $optional
+    if ($optional -lt 104 -or $count -gt 96 -or $table + 40 * $count -gt $bytes.Length) { return $false }
+    function Get-RawOffset([long]$Rva, [int]$Length) {
+        for ($i = 0; $i -lt $count; $i++) {
+            $section = $table + $i * 40
+            $delta = $Rva - [BitConverter]::ToUInt32($bytes, $section + 12)
+            if ($delta -lt 0 -or $delta + $Length -gt [BitConverter]::ToUInt32($bytes, $section + 16)) { continue }
+            $offset = $delta + [BitConverter]::ToUInt32($bytes, $section + 20)
+            if ($offset + $Length -le $bytes.Length) { return $offset }
+        }
+        return -1
     }
-    $marks | ForEach-Object { Remove-Item -LiteralPath $_ -Force }
+
+    if (-not [BitConverter]::ToUInt32($bytes, $pe + 116) -or [BitConverter]::ToUInt32($bytes, $pe + 124) -lt 40) { return $false }
+    $directory = Get-RawOffset ([BitConverter]::ToUInt32($bytes, $pe + 120)) 40
+    if ($directory -lt 0) { return $false }
+    $functions = [BitConverter]::ToUInt32($bytes, $directory + 20)
+    $names = [BitConverter]::ToUInt32($bytes, $directory + 24)
+    if (-not $names -or $names -gt 65535 -or -not $functions -or $functions -gt 65536) { return $false }
+    $addresses = Get-RawOffset ([BitConverter]::ToUInt32($bytes, $directory + 28)) ($functions * 4)
+    $list = Get-RawOffset ([BitConverter]::ToUInt32($bytes, $directory + 32)) ($names * 4)
+    $ordinals = Get-RawOffset ([BitConverter]::ToUInt32($bytes, $directory + 36)) ($names * 2)
+    if ($addresses -lt 0 -or $list -lt 0 -or $ordinals -lt 0) { return $false }
+    for ($index = 0; $index -lt $names; $index++) {
+        $name = Get-RawOffset ([BitConverter]::ToUInt32($bytes, $list + 4 * $index)) ($Export.Length + 1)
+        if ($name -ge 0 -and $bytes[$name + $Export.Length] -eq 0 -and
+            [Text.Encoding]::ASCII.GetString($bytes, $name, $Export.Length) -ceq $Export) {
+            $ordinal = [BitConverter]::ToUInt16($bytes, $ordinals + 2 * $index)
+            if ($ordinal -ge $functions) { return $false }
+            return (Get-RawOffset ([BitConverter]::ToUInt32($bytes, $addresses + 4 * $ordinal)) 1) -ge 0
+        }
+    }
+    return $false
+}
+
+function Test-LoaderName($Info) {
+    return $Info.ProductName -match '^Ultimate[- ]ASI[- ]Loader(?:-x86)?$' -or
+        $Info.FileDescription -eq 'Ultimate ASI Loader'
+}
+
+function Test-UltimateLoader([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    return (Test-LoaderName ([Diagnostics.FileVersionInfo]::GetVersionInfo($Path))) -and (Test-X86Dll $Path)
+}
+
+function Test-GraphicsWrapper([string]$Path) {
+    # Match the previous proxy's allowlist. Other ReShade files use the same
+    # product name as crosire's D3D8to9.
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $known = $info.ProductName -match 'dgVoodoo|DXVK' -or $info.FileDescription -match 'dgVoodoo|DXVK' -or
+        ($info.ProductName -eq 'ReShade' -and $info.FileDescription -eq 'd3d8to9' -and
+         $info.CompanyName -eq 'crosire' -and $info.OriginalFilename -eq 'd3d8.dll') -or (Test-LoaderName $info)
+    return $known -and (Test-X86Dll $Path 'Direct3DCreate8')
+}
+
+function Assert-RegularPath([string]$Path, [bool]$Directory = $false) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "Cannot update a link or unexpected file type at $Path."
+    }
+}
+
+function Find-Loader([string]$Dir, [string]$RestoredProxy) {
+    # Only the loader's supported proxy names count. A saved copy may have
+    # the same product name (e.g. dinput-old.dll or d3d8.*-backup.dll).
+    $names = @(
+        'dinput', 'dinput8', 'dsound', 'winmm', 'version', 'ddraw', 'msacm32', 'msvfw32',
+        'd3d8', 'd3d9', 'd3d10', 'd3d11', 'd3d12', 'dxgi', 'wininet', 'winhttp', 'xlive',
+        'binkw32', 'bink2w32', 'vorbisFile', 'xinput1_1', 'xinput1_2', 'xinput1_3',
+        'xinput1_4', 'xinput9_1_0', 'xinputuap'
+    )
+    foreach ($dll in Get-ChildItem -LiteralPath $Dir -File -Filter '*.dll' -Force) {
+        if ($dll.BaseName -notin $names) { continue }
+        if (Test-UltimateLoader $dll.FullName) { return $dll.Name }
+    }
+    if ($RestoredProxy -and (Test-UltimateLoader $RestoredProxy)) { return 'd3d8.dll' }
+}
+
+function Find-GraphicsBackup([string]$Dir) {
+    foreach ($name in 'd3d8.MaxDynamics-backup.dll', 'd3d8.MaxRagdolls-backup.dll', 'd3d8.ragdolls-backup.dll') {
+        $file = Join-Path $Dir $name
+        Assert-RegularPath $file
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        if (Test-GraphicsWrapper $file) {
+            if ((Test-UltimateLoader $file) -and (Find-Loader $Dir)) {
+                Write-Host "Keeping $name as a backup because an ASI loader is already installed."
+                continue
+            }
+            return $file
+        }
+        Show-Note "Left $name in place. It could not be verified as a supported 32-bit D3D8 wrapper." 'Warning'
+    }
+}
+
+# Stage next to the game. Replacing a directory entry preserves hard-linked
+# files. Keep the previous ASI until the graphics wrapper is back in place.
+function Set-GameFile([string]$Target, [string]$Source, [string]$Keep) {
+    $old = $null
+    if (Test-Path -LiteralPath $Target) {
+        Assert-RegularPath $Target
+        if ($Target -eq $inputDll -or -not (Test-OurDll $Target)) {
+            throw "Another file now exists at $Target. Please check the game folder."
+        }
+        $old = if ($Keep) { $Keep } else { Join-Path $GameDir ([IO.Path]::GetRandomFileName()) }
+    }
+    if ($Source) {
+        $temp = Join-Path $GameDir ([IO.Path]::GetRandomFileName())
+        [IO.File]::Copy($Source, $temp, $false)
+        try {
+            if ($old) { [IO.File]::Replace($temp, $Target, $old) }
+            else { [IO.File]::Move($temp, $Target) }
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+        }
+    } else {
+        [IO.File]::Move($Target, $old)
+    }
+    $changes.Push(@{ Target = $Target; Old = $old; Keep = $Keep })
 }
 
 if (-not $GameDir -and -not $Quiet) {
@@ -142,81 +255,87 @@ if (-not $GameDir) {
     exit 1
 }
 $GameDir = (Get-Item -LiteralPath $GameDir).FullName
-$dest = Join-Path $GameDir 'd3d8.dll'
-# Keep the proxy's search order. A previous installation can still be using
-# either old name. Preserve these files in place during an upgrade.
-$backupNames = @('d3d8.MaxDynamics-backup.dll', 'd3d8.MaxRagdolls-backup.dll', 'd3d8.ragdolls-backup.dll')
-$exists = Test-Path -LiteralPath $dest
-if ($exists) {
-    $item = Get-Item -LiteralPath $dest -Force
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Show-Note "Cannot replace a directory or link at `"$dest`". Nothing has been changed." 'Error'
-        exit 1
-    }
-}
+$scripts = Join-Path $GameDir 'scripts'
+$plugin = Join-Path $scripts 'MaxDynamics.asi'
+$proxy = Join-Path $GameDir 'd3d8.dll'
+$inputDll = Join-Path $GameDir 'dinput.dll'
+$install = $Action -eq 'Install'
+$changes = [Collections.Stack]::new()
 
-if ($Action -eq 'Uninstall') {
-    if (Test-OurDll $dest) {
-        $backup = $backupNames | ForEach-Object { Join-Path $GameDir $_ } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if ($backup) {
-            if ((Get-Item -LiteralPath $backup -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                Show-Note "The backup is a link. Restore it manually from `"$backup`". Nothing has been changed." 'Error'
-                exit 1
+try {
+    Assert-RegularPath $scripts $true
+    Assert-RegularPath $plugin
+    $hasPlugin = Test-Path -LiteralPath $plugin
+    if ($hasPlugin -and -not (Test-OurDll $plugin)) {
+        throw "Another file already uses $plugin. Move it somewhere safe first."
+    }
+    $legacy = Test-OurDll $proxy
+    $wrapper = $null
+    if ($legacy) {
+        Assert-RegularPath $proxy
+        $wrapper = Find-GraphicsBackup $GameDir
+    }
+    if ($install) {
+        $source = Join-Path $Root 'MaxDynamics.asi'
+        if (-not (Test-OurDll $source) -or -not (Test-X86Dll $source)) {
+            throw 'Run build.cmd to build a 32-bit MaxDynamics.asi first.'
+        }
+        if (-not (Test-GameExe (Join-Path $GameDir 'maxpayne.exe'))) {
+            throw 'The selected executable does not look like Max Payne 1.05.'
+        }
+        foreach ($other in 'MaxDynamics.asi', 'plugins\MaxDynamics.asi', 'update\MaxDynamics.asi') {
+            if (Test-Path -LiteralPath (Join-Path $GameDir $other)) {
+                throw "Another copy exists at $other. Keep only scripts\MaxDynamics.asi before installing."
             }
-            Move-Item -LiteralPath $backup -Destination $dest -Force
-            Write-Host 'The previous d3d8.dll has been restored.'
-        } else {
-            Remove-Item -LiteralPath $dest -Force
-            Write-Host 'The d3d8.dll of this mod has been removed.'
         }
-    } else {
-        Write-Host 'The game folder has no d3d8.dll of this mod.'
+        $loader = Find-Loader $GameDir $wrapper
+        if ($loader) {
+            Write-Host "Keeping the existing Ultimate ASI Loader ($loader)."
+        } else {
+            Assert-RegularPath $inputDll
+            if (Test-Path -LiteralPath $inputDll) {
+                throw 'Another dinput.dll is installed. Keep it in place. Set up a compatible 32-bit ASI loader first, then copy MaxDynamics.asi into scripts.'
+            }
+            $bundled = Join-Path $Root 'build\asi\dinput.dll'
+            # Also check the pinned SHA256 when using a cached download.
+            & (Join-Path $Root 'fetch-asi.ps1')
+            if (-not (Test-UltimateLoader $bundled)) { throw 'A 32-bit Ultimate ASI Loader is required.' }
+            Set-GameFile $inputDll $bundled
+        }
+        [void][IO.Directory]::CreateDirectory($scripts)
+        Set-GameFile $plugin $source
+    } elseif ($hasPlugin) {
+        Set-GameFile $plugin
     }
-    Clear-LargeAddress $GameDir
-    Show-Note "MaxDynamics has been removed.`n$GameDir" 'Information'
-    exit 0
-}
 
-$dll = Join-Path $Root 'd3d8.dll'
-if (-not (Test-OurDll $dll)) {
-    Show-Note 'There is no built d3d8.dll in the mod folder. Run build.cmd first.' 'Error'
+    if ($legacy) {
+        $backupDir = Join-Path $GameDir ('MaxDynamics-before-ASI-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
+        New-Item -ItemType Directory -Path $backupDir | Out-Null
+        Set-GameFile $proxy $wrapper (Join-Path $backupDir 'd3d8.dll')
+        Write-Host "The previous MaxDynamics DLL is in $backupDir."
+        if ($wrapper) { Write-Host "Restored d3d8.dll from $wrapper." }
+    }
+} catch {
+    $reason = $_.Exception.Message
+    while ($changes.Count) {
+        $change = $changes.Pop()
+        if (-not $change.Old) { Remove-Item -LiteralPath $change.Target -Force }
+        elseif (Test-Path -LiteralPath $change.Target) {
+            [IO.File]::Replace($change.Old, $change.Target, [NullString]::Value)
+        } else {
+            [IO.File]::Move($change.Old, $change.Target)
+        }
+    }
+    Show-Note $reason 'Error'
     exit 1
 }
-$exe = Join-Path $GameDir 'maxpayne.exe'
-if (-not (Test-GameExe $exe)) {
-    Show-Note "This maxpayne.exe does not look like Max Payne 1.05.`nNothing has been changed." 'Error'
-    exit 1
+foreach ($change in $changes) {
+    if ($change.Old -and -not $change.Keep) { Remove-Item -LiteralPath $change.Old -Force }
 }
-
-if ($exists -and -not (Test-OurDll $dest)) {
-    $backup = Join-Path $GameDir $backupNames[0]
-    if (Test-Path -LiteralPath $backup) {
-        $item = Get-Item -LiteralPath $backup -Force
-        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            (Get-FileHash -LiteralPath $dest).Hash -ne (Get-FileHash -LiteralPath $backup).Hash) {
-            Show-Note "The existing d3d8.dll differs from $($backupNames[0]) or the backup path is in use.`nKeep both files safe and free the backup path before installing MaxDynamics. Nothing has been changed." 'Error'
-            exit 1
-        }
-    } else {
-        [IO.File]::Copy($dest, $backup, $false)
-        Write-Host "The previous d3d8.dll is saved as $($backupNames[0])."
-    }
+if ($install) {
+    Show-Note "MaxDynamics has been installed in $scripts. Restart the game to use it." 'Information'
+} else {
+    # Other plugins may now depend on the loader, even if we installed it.
+    Show-Note 'MaxDynamics has been removed. The ASI loader and your settings are unchanged.' 'Information'
 }
-# Stage on the same volume. Replacing the directory entry also preserves
-# wrappers installed as hard links to a shared DLL.
-if ($dll -ne $dest) {
-    $stage = Join-Path $GameDir ([IO.Path]::GetRandomFileName())
-    [IO.File]::Copy($dll, $stage, $false)
-    try {
-        if ($exists) {
-            [IO.File]::Replace($stage, $dest, [NullString]::Value)
-        } else {
-            [IO.File]::Move($stage, $dest)
-        }
-    } finally {
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
-    }
-}
-Show-Note "MaxDynamics has been installed.`n$GameDir`n`nIf the game is running, close it and start it again." 'Information'
 exit 0

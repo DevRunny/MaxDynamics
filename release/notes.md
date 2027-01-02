@@ -1,6 +1,11 @@
-**MaxDynamics 1.12.0-test28 for Max Payne 1.05 (Steam, Windows)**
+**MaxDynamics 1.12.0-test29 for Max Payne 1.05 (Steam, Windows)**
 
-### Changes since test27
+### Changes since test28
+
+- MaxDynamics now loads from `scripts\MaxDynamics.asi`. Graphics wrappers keep their own `d3d8.dll`.
+- The archive includes [Ultimate ASI Loader v10.1.5](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/tag/v10.1.5) for Win32 as `dinput.dll`. All licence texts are in `MaxDynamics-licenses.txt`.
+
+### Changes in test28
 
 - Right-click a toggle's icon or name to restore its default. All 32 MaxDynamics toggles now support the same shortcut as the sliders. Locked options keep their saved values.
 
@@ -87,20 +92,18 @@
 - Long bursts now make room for new bullet holes by retiring older trails first. Each new projectile starts with a clean hit record, even when the game recycles its address.
 - Bullet marks still vary with range and weapon. Blood spreads through fabric over six seconds of game time. Scrapes on exposed skin darken gradually over eight seconds. Wounds keep their positions as characters move or fall. Damage and physical reactions remain unchanged.
 
-### Graphics wrappers
-
-MaxDynamics now works with [D3D8to9](https://github.com/crosire/d3d8to9), including version 1.13.0 from Complete FixPack 2025. Existing dgVoodoo and DXVK installations use the same backup filename as before.
-
 ### Crash reports
 
-Turn on **General > Logging** before reproducing a crash. `MaxDynamics.log` shows which graphics wrapper loaded, the last loading stage and the remaining virtual address space. When Windows reports an unhandled exception to MaxDynamics, the log includes the error code, fault address and module offset when available.
+Turn on **General > Logging** before reproducing a crash. `MaxDynamics.log` shows the last loading stage and the remaining virtual address space. When Windows reports an unhandled exception to MaxDynamics, the log includes the error code, fault address and module offset when available.
 
 For startup crashes, set `Enabled=1` under `[Log]` in `MaxDynamics.ini` before launching the game.
 
 ### Installation
 
-Close the game. To update, replace only the mod's `d3d8.dll` next to `maxpayne.exe`. Keep your `MaxDynamics.ini` and any existing graphics wrapper backup.
+Close the game. For a clean install, extract the archive into the folder with `maxpayne.exe`.
 
-On a first install with D3D8to9, dgVoodoo or DXVK, rename the wrapper's `d3d8.dll` to `d3d8.MaxDynamics-backup.dll` before copying the mod. Keep the wrapper's other files in place.
+- **Existing ASI loader.** If a compatible loader already loads plugins from `scripts`, for example through a FixPack, copy only `scripts\MaxDynamics.asi`. Use one loader. Never overwrite an unfamiliar `dinput.dll`.
+- **Switching from the old DLL.** Before installing, move the old MaxDynamics `d3d8.dll` out of the game folder. If you backed up your graphics wrapper as `d3d8.MaxDynamics-backup.dll`, rename it back to `d3d8.dll`. Leave any other mod's `d3d8.dll` and your `MaxDynamics.ini` in place.
+- **Updates and removal.** Replace only `scripts\MaxDynamics.asi` to update. Delete it to uninstall. Keep the loader if other mods use it.
 
 [All settings](../docs/settings.md) · [Настройки на русском](../docs/settings.ru.md)

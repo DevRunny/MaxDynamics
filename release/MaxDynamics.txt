@@ -69,23 +69,23 @@ jump above 60 FPS. It is on by default and does not limit the frame rate.
 
 INSTALLATION
 
-Install MaxDynamics last if you use other fixes. A graphics wrapper
-installed later may replace the mod's d3d8.dll. In that case, repeat
-steps 3 and 4.
+Close the game. In Steam, right-click Max Payne and choose
+Manage > Browse local files to open the folder with maxpayne.exe.
 
-1. Close the game.
-2. Open the game folder, the one with maxpayne.exe. In Steam, right-click
-   Max Payne and choose Manage > Browse local files.
-3. If you use D3D8to9, dgVoodoo or DXVK and it already provides
-   d3d8.dll, rename it to d3d8.MaxDynamics-backup.dll. Move any existing
-   backup of the same name somewhere safe first. Keep the wrapper's
-   other files in place. MaxDynamics loads one graphics wrapper.
-4. Copy d3d8.dll from this archive into the game folder.
+For a clean install, extract this archive into that folder. It includes
+scripts\MaxDynamics.asi and Ultimate ASI Loader v10.1.5 for Win32
+(dinput.dll).
 
-Start the game. No other fix or mod is needed.
+If you already have a compatible ASI loader that loads plugins from
+scripts, for example from a FixPack, copy only scripts\MaxDynamics.asi.
+Use one loader. Never overwrite an unfamiliar dinput.dll.
 
-To update MaxDynamics, replace only the mod's d3d8.dll. Keep
-MaxDynamics.ini and any graphics wrapper backups in place.
+If you are switching from the old MaxDynamics DLL, move its d3d8.dll
+out of the game folder before installing. If you backed up your graphics
+wrapper as d3d8.MaxDynamics-backup.dll, rename it back to d3d8.dll.
+Leave any other mod's d3d8.dll and your MaxDynamics.ini in place.
+
+To update the ASI plugin, replace only scripts\MaxDynamics.asi.
 
 
 SETTINGS
@@ -393,9 +393,8 @@ If a script gives no blast position, the character recoils backwards.
 
 UNINSTALL
 
-Close the game and delete the mod's d3d8.dll. To restore your graphics
-wrapper, rename d3d8.MaxDynamics-backup.dll back to d3d8.dll. Keep
-MaxDynamics.ini if you plan to reinstall.
+Close the game and delete scripts\MaxDynamics.asi. Keep the ASI loader
+if other mods use it. Keep MaxDynamics.ini if you plan to reinstall.
 
 
 IF SOMETHING GOES WRONG
@@ -404,13 +403,13 @@ If a character update gets stuck in a busy loop for at least 15 seconds,
 MaxDynamics can close the game. Unsaved progress will be lost.
 
 If MaxDynamics.ini does not appear after starting the game, check that
-the mod's d3d8.dll is next to maxpayne.exe and that the game can write
-to that folder.
+your ASI loader can load scripts\MaxDynamics.asi and that the game can
+write to the folder with maxpayne.exe.
 
 Turn on General > Logging and reproduce the problem. For startup issues,
 set Enabled=1 under [Log] in MaxDynamics.ini before launching the game.
-The log shows the graphics wrapper, loading progress and free virtual
-address space. It can also record the exception code and module offset.
+The log shows the active graphics wrapper, loading progress and free virtual address space.
+It can also record the exception code and module offset.
 Attach MaxDynamics.log to your report and describe what happened.
 
 The licence texts are in MaxDynamics-licenses.txt.

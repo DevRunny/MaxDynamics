@@ -17,7 +17,7 @@ static struct {
 } g_crash;
 
 void game_graphics(const char* backend) {
-    /* The proxy passes a string literal, including on system fallback. */
+    /* The ASI passes a string literal or NULL until the driver loads. */
     g_crash.backend = backend;
 }
 

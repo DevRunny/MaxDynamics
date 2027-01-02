@@ -1,4 +1,4 @@
-Third-party libraries built into MaxDynamics
+Third-party software distributed with MaxDynamics
 
 Jolt Physics
   Copyright 2021 Jorrit Rouwe
@@ -12,3 +12,9 @@ libjpeg-turbo 3.2.2
   This software is based in part on the work of the Independent JPEG Group.
   See third_party/libjpeg-turbo/LICENSE.md and third_party/libjpeg-turbo/README.ijg.
   https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.2.2
+
+Ultimate ASI Loader v10.1.5 (Win32, dinput.dll)
+  Copyright (c) 2023 ThirteenAG
+  MIT License. See third_party/Ultimate-ASI-Loader/NOTICES.txt for the full
+  license and notices for the libraries included in the loader.
+  https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/tag/v10.1.5

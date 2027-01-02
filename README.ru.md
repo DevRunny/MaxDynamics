@@ -14,19 +14,21 @@ MaxDynamics добавляет физику падений в **Max Payne 1.05 (
 
 ## Установка
 
-Если используете другие исправления, установите их до MaxDynamics.
+Закройте игру. Для чистой установки распакуйте `MaxDynamics-*.zip` в папку
+с `maxpayne.exe`. В архиве есть `scripts\MaxDynamics.asi` и Ultimate ASI Loader
+v10.1.5 для Win32 (`dinput.dll`).
 
-1. Если используете D3D8to9, dgVoodoo или DXVK, переименуйте файл `d3d8.dll`
-   в `d3d8.MaxDynamics-backup.dll`. Если файл с таким именем уже есть,
-   сначала перенесите его в другую папку.
-2. Распакуйте `MaxDynamics-*.zip` в папку с `maxpayne.exe`.
+- Если у вас уже есть **совместимый ASI Loader**, например из FixPack,
+  скопируйте только `scripts\MaxDynamics.asi`.
+  Второй загрузчик не нужен. Если не знаете, откуда взялся `dinput.dll`,
+  не заменяйте его.
+- Если переходите **со старой версии**, сначала перенесите из папки игры
+  только `d3d8.dll` прежнего MaxDynamics. Если сохранили графическую обёртку
+  под именем `d3d8.MaxDynamics-backup.dll`, верните ей имя `d3d8.dll`.
+  Оставьте `d3d8.dll` других модов и свой `MaxDynamics.ini` на месте.
 
-Оставьте остальные файлы графической обёртки на месте. MaxDynamics загружает
-одну обёртку. Другие моды, которым нужен свой `d3d8.dll`, несовместимы.
-При обновлении замените только `d3d8.dll` мода.
-
-Чтобы играть без MaxDynamics, удалите этот файл. Если используете графическую
-обёртку, верните файлу `d3d8.MaxDynamics-backup.dll` имя `d3d8.dll`.
+Для обновления замените только `scripts\MaxDynamics.asi`. Для удаления
+уберите этот файл. Оставьте загрузчик, если он нужен другим модам.
 
 ## Настройки в игре
 
@@ -87,7 +89,7 @@ MaxDynamics добавляет физику падений в **Max Payne 1.05 (
 
 ## Wounds
 
-В **1.12.0-test28** откройте **Options > MaxDynamics > Bodies > Wounds**.
+Откройте **Options > MaxDynamics > Bodies > Wounds**.
 Один переключатель управляет всеми ранами и дополнительным звуком удара.
 По умолчанию он включён. При выключении старые следы исчезают.
 После включения раны появятся от новых попаданий, а под лежащими телами
@@ -156,12 +158,14 @@ MaxDynamics добавляет физику падений в **Max Payne 1.05 (
 
 | Команда | Результат |
 | --- | --- |
-| `build.cmd` | Собирает `d3d8.dll` и запускает тесты. |
+| `build.cmd` | Собирает `MaxDynamics.asi` и запускает тесты. |
 | `build.cmd all` | Пересобирает Jolt и мод, затем запускает тесты. |
 | `.\package.ps1` | Собирает мод, запускает тесты и сохраняет ZIP-архив и его контрольную сумму в `dist\`. |
 
-`Install.cmd` устанавливает вашу сборку и сохраняет резервную копию
-графической библиотеки. `Delete.cmd` удаляет мод и восстанавливает библиотеку.
+`Install.cmd` устанавливает вашу сборку и сохраняет уже установленный
+Ultimate ASI Loader. `Delete.cmd` удаляет плагин и оставляет загрузчик
+и настройки. Когда для установки или сборки архива впервые понадобится
+загрузчик, `fetch-asi.ps1` скачает его с GitHub и проверит SHA-256 архива и DLL.
 
 ## Лицензия
 
@@ -169,6 +173,8 @@ MaxDynamics распространяется по [лицензии MIT](LICENSE
 [Jolt Physics](https://github.com/jrouwe/JoltPhysics),
 [MinHook](https://github.com/TsudaKageyu/minhook) и
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo).
+В архив входят [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
+и файл `MaxDynamics-licenses.txt` со всеми лицензиями.
 [Лицензии сторонних компонентов](THIRD_PARTY_NOTICES.txt).
 
 MaxDynamics — неофициальный проект. Он не связан с Remedy Entertainment или Rockstar Games.

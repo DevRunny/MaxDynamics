@@ -4193,9 +4193,7 @@ static void install_hooks(int pinned) {
         return;
     g_base = (unsigned char*)GetModuleHandleW(NULL);
     e2 = GetModuleHandleA("e2mfc.dll");
-    if (!e2)
-        e2 = LoadLibraryA("e2mfc.dll");
-    if (!g_base || !e2 || MH_Initialize() != MH_OK)
+    if (!g_base || !e2)
         return;
     g_hooks = 1;
     int menuReady = menu_install();
@@ -4357,23 +4355,20 @@ void game_boot(void) {
     wchar_t exe[MAX_PATH];
     wchar_t* name;
     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    HMODULE self = NULL;
     if (n == 0 || n >= MAX_PATH)
         return;
     name = wcsrchr(exe, L'\\');
     if (!name || _wcsicmp(name + 1, L"maxpayne.exe") != 0)
         return;
     ++name;
-    /* The renderer DLL may free d3d8.dll while the hooks stay in place. */
-    BOOL pinned = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-        (LPCWSTR)game_boot, &self);
+    /* InitializeASI pins the module before installing the first callback. */
     if (name - exe + sizeof ini / sizeof ini[0] <= MAX_PATH) {
         wcscpy_s(name, MAX_PATH - (name - exe), ini);
         config_load(exe);
     }
-    g_crash.pinned = pinned;
+    g_crash.pinned = TRUE;
     log_session();
     game_log("MaxRagdolls is now MaxDynamics. Only MaxDynamics.ini is used. MaxRagdolls.ini is ignored.");
     fix_jpeg();
-    install_hooks(pinned);
+    install_hooks(TRUE);
 }

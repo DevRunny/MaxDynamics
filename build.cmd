@@ -37,18 +37,19 @@ if errorlevel 1 exit /b 1
 :mod
 if exist build\mod rmdir /s /q build\mod
 mkdir build\mod
-cl %CLFLAGS% %INCLUDES% /c src\d3d8_proxy.c src\game.c src\policy.c src\config.c src\stats.c src\menu_script.c src\menu_settings.c /Fo:build\mod\
+cl %CLFLAGS% %INCLUDES% /c src\asi.c src\game.c src\policy.c src\config.c src\stats.c src\menu_script.c src\menu_settings.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% /c src\ragdoll.cpp src\dive.cpp src\knockdown.cpp src\wounds.cpp src\body_mesh.cpp src\body_atlas.cpp src\body_skin.cpp src\body_render.cpp src\body_sim.cpp src\body_pool.cpp src\body_drag.cpp src\step_floor.cpp src\body_steps.cpp /Fo:build\mod\
 if errorlevel 1 exit /b 1
 cl %CLFLAGS% %INCLUDES% /c third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde32.c /Fo:build\mod\
 if errorlevel 1 exit /b 1
-rc /nologo /I src /fo build\mod\d3d8.res src\d3d8.rc
+rc /nologo /I src /fo build\mod\MaxDynamics.res src\MaxDynamics.rc
 if errorlevel 1 exit /b 1
-link /nologo /DLL /DEF:src\d3d8.def /MACHINE:X86 /OUT:d3d8.dll build\mod\*.obj build\mod\d3d8.res build\jolt.lib build\jpeg111\native\jpeg-static.lib user32.lib version.lib
+link /nologo /DLL /DEF:src\MaxDynamics.def /MACHINE:X86 /OUT:MaxDynamics.asi /IMPLIB:build\mod\MaxDynamics.lib build\mod\*.obj build\mod\MaxDynamics.res build\jolt.lib build\jpeg111\native\jpeg-static.lib user32.lib version.lib
 if errorlevel 1 exit /b 1
 set SIMOBJS=build\mod\body_mesh.obj build\mod\body_atlas.obj build\mod\body_skin.obj build\mod\body_sim.obj build\mod\body_pool.obj build\mod\body_drag.obj
 set HOOKOBJS=build\mod\buffer.obj build\mod\hook.obj build\mod\trampoline.obj build\mod\hde32.obj
+call :asi_smoke || exit /b 1
 for %%T in (body_mesh body_skin body_atlas body_sim body_pool) do (
     cl %CLFLAGS% %INCLUDES% src\%%T_test.cpp %SIMOBJS% %HOOKOBJS% build\mod\config.obj build\mod\menu_settings.obj /Fo:build\%%T_test.obj /Fe:build\%%T_test.exe
     if errorlevel 1 exit /b 1
@@ -63,7 +64,7 @@ for %%T in (step_floor body_steps wounds) do (
     build\%%T_test.exe
     if errorlevel 1 exit /b 1
 )
-cl %CLFLAGS% %INCLUDES% src\body_render_test.cpp build\mod\body_render.obj build\mod\body_drag.obj build\mod\d3d8.res /Fo:build\body_render_test.obj /Fe:build\body_render_test.exe /link user32.lib
+cl %CLFLAGS% %INCLUDES% src\body_render_test.cpp build\mod\body_render.obj build\mod\body_drag.obj build\mod\MaxDynamics.res /Fo:build\body_render_test.obj /Fe:build\body_render_test.exe /link user32.lib
 if errorlevel 1 exit /b 1
 build\body_render_test.exe
 if errorlevel 1 exit /b 1
@@ -108,42 +109,47 @@ if not "%ERRORLEVEL%"=="0" exit /b 1
 rem The game has no frame rate limit of its own here: the same scenes at 144.
 build\ragdoll_test.exe 144
 if not "%ERRORLEVEL%"=="0" exit /b 1
-cl %CLFLAGS% %INCLUDES% src\wrapper_test.c /Fo:build\wrapper_test.obj /Fe:build\wrapper_test.exe /link user32.lib version.lib
-if errorlevel 1 exit /b 1
-build\wrapper_test.exe
-if errorlevel 1 exit /b 1
-cl /nologo /O2 /MT /W3 /utf-8 src\proxy_test.c /Fo:build\proxy_test.obj /Fe:build\proxy_test.exe /link user32.lib
-if errorlevel 1 exit /b 1
-if exist d3d8.lib del d3d8.lib
-if exist d3d8.exp del d3d8.exp
-set "TESTDIR=build\mod\maxdynamics-proxy-test"
-mkdir "%TESTDIR%" || exit /b 1
-copy /y d3d8.dll "%TESTDIR%\d3d8.dll" >nul || exit /b 1
-copy /y build\proxy_test.exe "%TESTDIR%\proxy_test.exe" >nul || exit /b 1
-pushd "%TESTDIR%" || exit /b 1
-call :test_proxy
-set "RC=%ERRORLEVEL%"
-popd
-if not "%RC%"=="0" exit /b %RC%
 echo build ok
 exit /b 0
 
-:test_proxy
-proxy_test.exe || exit /b 1
+:asi_smoke
+cl %CLFLAGS% %INCLUDES% src\asi_device_test.c %HOOKOBJS% /Fo:build\asi_device_test.obj /Fe:build\asi_device_test.exe /link user32.lib version.lib
+if errorlevel 1 exit /b 1
+build\asi_device_test.exe || exit /b 1
+set "TESTDIR=build\mod\asi-test"
+mkdir "%TESTDIR%\scripts" || exit /b 1
+copy /y MaxDynamics.asi "%TESTDIR%\scripts\" >nul || exit /b 1
+lib /nologo /machine:x86 /def:src\asi_input_test.def /out:build\input_test.lib || exit /b 1
+cl %CLFLAGS% /LD src\asi_engine_test.c /Fo:build\asi_engine_test.obj /Fe:%TESTDIR%\e2mfc.dll /link /IMPLIB:build\engine_test.lib || exit /b 1
+cl %CLFLAGS% src\asi_host_test.c build\engine_test.lib build\input_test.lib /Fo:build\asi_host_test.obj /Fe:%TESTDIR%\asi_host.exe || exit /b 1
+pushd "%TESTDIR%" || exit /b 1
+call :test_asi
+set "RC=%ERRORLEVEL%"
+popd
+if not "%RC%"=="0" exit /b %RC%
+exit /b 0
+
+:test_asi
+.\asi_host.exe || exit /b 1
 if exist MaxDynamics.ini exit /b 1
-rem Exercise the real game configuration path in an isolated test directory.
-copy /y proxy_test.exe maxpayne.exe >nul || exit /b 1
+copy /y asi_host.exe maxpayne.exe >nul || exit /b 1
+rem Extracting over a previous MaxDynamics DLL must not activate a second mod.
+copy /y scripts\MaxDynamics.asi d3d8.dll >nul || exit /b 1
+.\maxpayne.exe || exit /b 1
+if exist MaxDynamics.ini exit /b 1
+del d3d8.dll
 >original.ini echo [Log]
 >>original.ini echo Enabled=1
 copy /y original.ini MaxRagdolls.ini >nul || exit /b 1
-.\maxpayne.exe --settings || exit /b 1
+.\maxpayne.exe --late || exit /b 1
 findstr /c:"MaxDynamics settings" MaxDynamics.ini >nul || exit /b 1
 findstr /c:"MaxDynamics.log" MaxDynamics.ini >nul || exit /b 1
 if exist MaxDynamics.log exit /b 1
 copy /y original.ini MaxDynamics.ini >nul || exit /b 1
-.\maxpayne.exe --settings || exit /b 1
+.\maxpayne.exe || exit /b 1
 findstr /c:"MaxRagdolls.ini is ignored" MaxDynamics.log >nul || exit /b 1
 findstr /c:"diagnostics: crash log ready, large_address_aware=" MaxDynamics.log >nul || exit /b 1
+findstr /c:"ASI: MaxDynamics.asi, driver init 1, scene 1" MaxDynamics.log >nul || exit /b 1
 if exist MaxRagdolls.log exit /b 1
 fc /b original.ini MaxRagdolls.ini >nul || exit /b 1
 fc /b original.ini MaxDynamics.ini >nul || exit /b 1

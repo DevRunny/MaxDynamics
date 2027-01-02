@@ -13,8 +13,8 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "MaxDynamics - Advanced Physics & Combat Overhaul for Max Payne"
-            VALUE "InternalName", "d3d8"
-            VALUE "OriginalFilename", "d3d8.dll"
+            VALUE "InternalName", "MaxDynamics"
+            VALUE "OriginalFilename", "MaxDynamics.asi"
             VALUE "ProductName", "MaxDynamics"
             VALUE "FileVersion", MAXDYNAMICS_VERSION
             VALUE "LegalCopyright", "Copyright (c) 2026 DevRunny, MIT License"

@@ -13,10 +13,14 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 }
 
-$dll = Get-Item -LiteralPath (Join-Path $Root 'd3d8.dll')
-if ($dll.VersionInfo.ProductName -ne 'MaxDynamics' -or $dll.VersionInfo.ProductVersion -ne $version) {
-    throw "Expected MaxDynamics $version in d3d8.dll. Build it again."
+$plugin = Get-Item -LiteralPath (Join-Path $Root 'MaxDynamics.asi')
+if ($plugin.VersionInfo.ProductName -ne 'MaxDynamics' -or $plugin.VersionInfo.ProductVersion -ne $version -or
+    $plugin.VersionInfo.OriginalFilename -ne 'MaxDynamics.asi') {
+    throw "Expected MaxDynamics $version in MaxDynamics.asi. Build it again."
 }
+& (Join-Path $Root 'fetch-asi.ps1')
+$loader = Join-Path $Root 'build\asi\dinput.dll'
+& (Join-Path $Root 'installer_test.ps1') -UseBuild
 
 function Write-Text([string]$Path, [string]$Text) {
     # Windows line ends, so that any Notepad shows the lines.
@@ -38,21 +42,63 @@ try {
     Write-Text $notes ($note.Replace('{version}', $version))
     $text = @(
         Get-LicenceText 'MaxDynamics' 'LICENSE'
-        Get-LicenceText 'Jolt Physics, built into d3d8.dll' 'third_party\JoltPhysics\LICENSE'
-        Get-LicenceText 'MinHook, built into d3d8.dll' 'third_party\minhook\LICENSE.txt'
-        Get-LicenceText 'libjpeg-turbo, built into d3d8.dll' 'third_party\libjpeg-turbo\LICENSE.md'
+        Get-LicenceText 'Jolt Physics, built into MaxDynamics.asi' 'third_party\JoltPhysics\LICENSE'
+        Get-LicenceText 'MinHook, built into MaxDynamics.asi' 'third_party\minhook\LICENSE.txt'
+        Get-LicenceText 'libjpeg-turbo, built into MaxDynamics.asi' 'third_party\libjpeg-turbo\LICENSE.md'
         Get-LicenceText 'Independent JPEG Group' 'third_party\libjpeg-turbo\README.ijg'
+        Get-LicenceText 'Ultimate ASI Loader and its dependencies (dinput.dll)' 'third_party\Ultimate-ASI-Loader\NOTICES.txt'
     )
     Write-Text $licences ($text -join "`n")
 
     $filename = "MaxDynamics-$version.zip"
     $zip = Join-Path $dist $filename
-    Compress-Archive -LiteralPath $dll.FullName,$notes,$licences -DestinationPath $zip -CompressionLevel Optimal -Force
+    # Explicit archive paths also work in Windows PowerShell 5.1.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $files = [ordered]@{
+        'scripts/MaxDynamics.asi' = $plugin.FullName
+        'dinput.dll' = $loader
+        'MaxDynamics.txt' = $notes
+        'MaxDynamics-licenses.txt' = $licences
+    }
+    $candidate = Join-Path $stage $filename
+    $archive = [IO.Compression.ZipFile]::Open($candidate, 'Create')
+    try {
+        foreach ($file in $files.GetEnumerator()) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.Value, $file.Key)
+        }
+    } finally { $archive.Dispose() }
+
+    # Test the actual archive with the loader and the stand-in engine from build.cmd.
+    $fixture = Join-Path $stage 'fixture'
+    [IO.Compression.ZipFile]::ExtractToDirectory($candidate, $fixture)
+    foreach ($file in $files.GetEnumerator()) {
+        $unpacked = Join-Path $fixture $file.Key
+        if ((Get-FileHash -LiteralPath $unpacked).Hash -ne (Get-FileHash -LiteralPath $file.Value).Hash) {
+            throw "Archive verification failed for $($file.Key)."
+        }
+    }
+    foreach ($name in 'maxpayne.exe','e2mfc.dll') {
+        Copy-Item -LiteralPath (Join-Path $Root "build\mod\asi-test\$name") -Destination $fixture
+    }
+    $ini = Join-Path $fixture 'MaxDynamics.ini'
+    Set-Content -LiteralPath $ini -Encoding ASCII -Value @('[Log]', 'Enabled=1')
+    $before = (Get-FileHash -LiteralPath $ini).Hash
+    Push-Location -LiteralPath $fixture
+    try {
+        & (Join-Path $fixture 'maxpayne.exe') --loader
+        if ($LASTEXITCODE -ne 0) { throw "ASI loader test failed ($LASTEXITCODE)." }
+        $sessions = @(Select-String -LiteralPath 'MaxDynamics.log' -SimpleMatch 'ASI: MaxDynamics.asi, driver init 1, scene 1')
+        if ($sessions.Count -ne 1 -or (Get-FileHash -LiteralPath $ini).Hash -ne $before) {
+            throw 'The packaged plugin must start exactly once and keep the settings.'
+        }
+    } finally { Pop-Location }
+    [IO.File]::Copy($candidate, $zip, $true)
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText("$zip.sha256", "$hash  $filename`n")
     Write-Host "dist\$filename  sha256 $hash"
 } finally {
-    Get-ChildItem -LiteralPath $stage -File | Remove-Item -Force
-    Remove-Item -LiteralPath $stage
+    if ((Split-Path -Parent ([IO.Path]::GetFullPath($stage))) -eq $dist) {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
 }
 exit 0

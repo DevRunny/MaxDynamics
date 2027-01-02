@@ -78,7 +78,7 @@ For switches, `1` means on and `0` means off. Missing settings use their default
 
 ## Wounds
 
-In 1.12.0-test28, **Options > MaxDynamics > Bodies > Wounds** controls all wound effects.
+**Options > MaxDynamics > Bodies > Wounds** controls all wound effects.
 
 The switch is on by default. Turning it off clears all current marks and
 blood trails, and disables the extra wet impact sound of pipe and bat hits on dead bodies.
