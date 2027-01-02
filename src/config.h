@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-/* The player's settings, MaxDynamics.ini next to the game. */
+/* The player's settings, MaxDynamics.ini next to MaxDynamics.asi. */
 
 /* Reads the file, writing it with the defaults first when it is not there.
    Anything missing or unreadable keeps its default. */

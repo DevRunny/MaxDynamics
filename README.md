@@ -23,23 +23,25 @@ and Ultimate ASI Loader v10.1.5 for Win32 (`dinput.dll`).
 - If you're **switching from the old DLL**, first move the old MaxDynamics
   `d3d8.dll` out of the game folder. If you backed up your graphics wrapper as
   `d3d8.MaxDynamics-backup.dll`, rename it back to `d3d8.dll`. Leave any other
-  mod's `d3d8.dll` and your `MaxDynamics.ini` in place.
+  mod's `d3d8.dll` in place.
 
-To update, replace only `scripts\MaxDynamics.asi`. To uninstall, delete that
-file. Keep the loader if other mods use it.
+Leave your INI files in place. To update, replace only `scripts\MaxDynamics.asi`.
+To uninstall, delete that file. Keep the loader if other mods use it.
 
 ## In-game settings
 
 Pause the game and open **Options > MaxDynamics**. All 55 settings are
 part of the game's own menu. Changes take effect without a restart and
-save automatically to `MaxDynamics.ini`.
+save automatically to `scripts\MaxDynamics.ini`.
 Each slider shows its current value in parentheses on the right. The
 number updates as you move the slider. Workers shows `(Auto)` in automatic mode.
 Right-click a slider, a toggle icon or a toggle's name to restore that
 setting's default. Locked options keep their saved values.
 
-You can also edit `MaxDynamics.ini` next to `maxpayne.exe` while the game
-is closed. The mod creates it on first launch.
+On first launch, MaxDynamics moves `MaxDynamics.ini` from the game folder
+to `scripts` unless a file with that name already exists there. If both
+files exist, it keeps both and uses the one in `scripts`. If neither exists,
+it creates one with default settings. Close the game before editing the INI.
 
 To try the combat features, start with **Enemies > Hit reactions** and
 **Enemies > Weapon physics**. Both are off by default.
@@ -91,7 +93,7 @@ hide wounds on enemies and Max. The switch is on by default. Turning the switch
 off clears current marks and stops the extra impact sound. Turning it
 back on enables effects for new hits and lets pools form under grounded bodies.
 
-The switch saves to `[Wounds]` in `MaxDynamics.ini` as `Enabled=1` or
+The switch saves to `[Wounds]` in `scripts\MaxDynamics.ini` as `Enabled=1` or
 `Enabled=0`. If this key is missing, wounds are on by default.
 
 - When Max or an enemy steps in a pool or a smear, the wet shoe leaves tread marks.
@@ -141,7 +143,7 @@ The switch saves to `[Wounds]` in `MaxDynamics.ini` as `Enabled=1` or
 To [report a problem](https://github.com/DevRunny/MaxDynamics/issues),
 turn on **General > Logging** and reproduce the problem.
 Attach `MaxDynamics.log` to the issue. For startup crashes, set `Enabled=1`
-under `[Log]` in `MaxDynamics.ini` before starting the game.
+under `[Log]` in `scripts\MaxDynamics.ini` before starting the game.
 
 ## Build
 

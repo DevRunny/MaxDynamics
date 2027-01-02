@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
     }
     if (!fixture_run(late)) return 3;
     if (GetModuleHandleW(L"d3d8.dll")) return 4;
-    if (GetFileAttributesW(L"scripts\\MaxDynamics.ini") != INVALID_FILE_ATTRIBUTES) return 5;
+    if (GetFileAttributesW(L"scripts\\MaxDynamics.log") != INVALID_FILE_ATTRIBUTES) return 5;
     puts("ASI callbacks returned, no graphics DLL loaded by plugin");
     return 0;
 }

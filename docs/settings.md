@@ -4,7 +4,7 @@
 
 Pause the game and open **Options > MaxDynamics**. All 55 settings are
 built into the game's menu. Changes take effect without a restart and
-save automatically to `MaxDynamics.ini` next to `maxpayne.exe`.
+save automatically to `scripts\MaxDynamics.ini` next to `MaxDynamics.asi`.
 
 All 23 sliders show the current setting in parentheses on the right.
 The value updates when you drag the marker or use the arrow keys.
@@ -38,7 +38,12 @@ Changes to wall impacts and active ragdoll apply to the next dive.
 
 ## INI settings
 
-The game reads manual edits to `MaxDynamics.ini` on the next launch.
+On first launch, MaxDynamics moves `MaxDynamics.ini` from the game folder
+to `scripts` unless a file with that name already exists there. If both
+files exist, it keeps both and uses the one in `scripts`. If neither exists,
+it creates one with default settings.
+
+The game reads manual edits to `scripts\MaxDynamics.ini` on the next launch.
 For switches, `1` means on and `0` means off. Missing settings use their defaults.
 
 | Section | Key | Default | Range | Description |
@@ -101,7 +106,7 @@ Turning it back on enables effects for subsequent hits. Pools can form again und
 - Blood can keep flowing after death, and new hits can leave marks.
   Max's face stays clear while he is alive.
 
-In `MaxDynamics.ini`, set `Enabled=1` or `Enabled=0` under `[Wounds]`.
+In `scripts\MaxDynamics.ini`, set `Enabled=1` or `Enabled=0` under `[Wounds]`.
 If the key is missing, wounds are on. Changing the switch saves just this
 key and leaves unrelated sections and comments intact.
 

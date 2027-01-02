@@ -4350,24 +4350,54 @@ static void fix_jpeg(void) {
     game_log("jpeg: rlmfc.dll mended in memory, processor %08X", caps(system));
 }
 
-void game_boot(void) {
+/* The loader may change the working directory. Resolve both paths from
+   loaded modules and let config_load remember the chosen path for menu edits. */
+static int ini_beside(HMODULE module, wchar_t path[MAX_PATH]) {
     static const wchar_t ini[] = L"MaxDynamics.ini";
-    wchar_t exe[MAX_PATH];
+    DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
     wchar_t* name;
-    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-        return;
-    name = wcsrchr(exe, L'\\');
-    if (!name || _wcsicmp(name + 1, L"maxpayne.exe") != 0)
-        return;
+    if (!len || len >= MAX_PATH || !(name = wcsrchr(path, L'\\'))) return 0;
     ++name;
-    /* InitializeASI pins the module before installing the first callback. */
-    if (name - exe + sizeof ini / sizeof ini[0] <= MAX_PATH) {
-        wcscpy_s(name, MAX_PATH - (name - exe), ini);
-        config_load(exe);
+    if (MAX_PATH - (name - path) < _countof(ini)) return 0;
+    memcpy(name, ini, sizeof ini);
+    return 1;
+}
+
+static const char* load_game_ini(void) {
+    wchar_t legacy[MAX_PATH], current[MAX_PATH];
+    HMODULE self;
+    int haveRoot = ini_beside(NULL, legacy);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)game_boot, &self) || !ini_beside(self, current)) {
+        if (haveRoot) config_load(legacy);
+        return "plugin path unavailable";
     }
+    if (haveRoot && _wcsicmp(legacy, current) &&
+        GetFileAttributesW(current) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
+        DWORD attrs = GetFileAttributesW(legacy);
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            /* A same-volume rename preserves all bytes. Never replace an
+               existing plugin INI, even if it appeared during startup. */
+            if (!(attrs & FILE_ATTRIBUTE_REPARSE_POINT) && MoveFileExW(legacy, current, MOVEFILE_WRITE_THROUGH)) {
+                config_load(current);
+                return "moved MaxDynamics.ini next to MaxDynamics.asi";
+            }
+            if (GetFileAttributesW(current) == INVALID_FILE_ATTRIBUTES) {
+                config_load(legacy);
+                return "move deferred, using MaxDynamics.ini in the game folder";
+            }
+        }
+    }
+    config_load(current);
+    return "MaxDynamics.ini next to MaxDynamics.asi";
+}
+
+void game_boot(void) {
+    /* InitializeASI checks the executable and pins the module first. */
+    const char* settings = load_game_ini();
     g_crash.pinned = TRUE;
     log_session();
+    game_log("settings: %s", settings);
     game_log("MaxRagdolls is now MaxDynamics. Only MaxDynamics.ini is used. MaxRagdolls.ini is ignored.");
     fix_jpeg();
     install_hooks(TRUE);

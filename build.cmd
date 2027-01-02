@@ -132,26 +132,39 @@ exit /b 0
 :test_asi
 .\asi_host.exe || exit /b 1
 if exist MaxDynamics.ini exit /b 1
+if exist scripts\MaxDynamics.ini exit /b 1
 copy /y asi_host.exe maxpayne.exe >nul || exit /b 1
 rem Extracting over a previous MaxDynamics DLL must not activate a second mod.
 copy /y scripts\MaxDynamics.asi d3d8.dll >nul || exit /b 1
 .\maxpayne.exe || exit /b 1
 if exist MaxDynamics.ini exit /b 1
+if exist scripts\MaxDynamics.ini exit /b 1
 del d3d8.dll
 >original.ini echo [Log]
 >>original.ini echo Enabled=1
 copy /y original.ini MaxRagdolls.ini >nul || exit /b 1
 .\maxpayne.exe --late || exit /b 1
-findstr /c:"MaxDynamics settings" MaxDynamics.ini >nul || exit /b 1
-findstr /c:"MaxDynamics.log" MaxDynamics.ini >nul || exit /b 1
+if exist MaxDynamics.ini exit /b 1
+findstr /c:"MaxDynamics settings" scripts\MaxDynamics.ini >nul || exit /b 1
+findstr /c:"MaxDynamics.log" scripts\MaxDynamics.ini >nul || exit /b 1
 if exist MaxDynamics.log exit /b 1
+move scripts\MaxDynamics.ini defaults.ini >nul || exit /b 1
 copy /y original.ini MaxDynamics.ini >nul || exit /b 1
 .\maxpayne.exe || exit /b 1
+if exist MaxDynamics.ini exit /b 1
+findstr /c:"settings: moved MaxDynamics.ini" MaxDynamics.log >nul || exit /b 1
 findstr /c:"MaxRagdolls.ini is ignored" MaxDynamics.log >nul || exit /b 1
 findstr /c:"diagnostics: crash log ready, large_address_aware=" MaxDynamics.log >nul || exit /b 1
 findstr /c:"ASI: MaxDynamics.asi, driver init 1, scene 1" MaxDynamics.log >nul || exit /b 1
 if exist MaxRagdolls.log exit /b 1
 fc /b original.ini MaxRagdolls.ini >nul || exit /b 1
-fc /b original.ini MaxDynamics.ini >nul || exit /b 1
-echo MaxDynamics settings, rename notice and legacy INI isolation test ok
+fc /b original.ini scripts\MaxDynamics.ini >nul || exit /b 1
+rem A plugin INI wins over an older file left next to the game.
+move MaxDynamics.log migration.log >nul || exit /b 1
+copy /y defaults.ini MaxDynamics.ini >nul || exit /b 1
+.\maxpayne.exe || exit /b 1
+findstr /c:"settings: MaxDynamics.ini next to MaxDynamics.asi" MaxDynamics.log >nul || exit /b 1
+fc /b original.ini scripts\MaxDynamics.ini >nul || exit /b 1
+fc /b defaults.ini MaxDynamics.ini >nul || exit /b 1
+echo MaxDynamics settings, migration, priority and legacy INI isolation test ok
 exit /b 0

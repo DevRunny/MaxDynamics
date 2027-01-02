@@ -83,8 +83,9 @@ Use one loader. Never overwrite an unfamiliar dinput.dll.
 If you are switching from the old MaxDynamics DLL, move its d3d8.dll
 out of the game folder before installing. If you backed up your graphics
 wrapper as d3d8.MaxDynamics-backup.dll, rename it back to d3d8.dll.
-Leave any other mod's d3d8.dll and your MaxDynamics.ini in place.
+Leave any other mod's d3d8.dll in place.
 
+Do not replace your INI files during installation.
 To update the ASI plugin, replace only scripts\MaxDynamics.asi.
 
 
@@ -92,7 +93,7 @@ SETTINGS
 
 Pause the game and open Options > MaxDynamics. All 55 settings are part
 of the game's own menu. Changes take effect without a restart and save
-automatically to MaxDynamics.ini.
+automatically to scripts\MaxDynamics.ini.
 Each MaxDynamics slider shows its current value in parentheses to the
 right of the track. Drag the marker or use the arrow keys to update it.
 Workers shows (Auto) when the worker count is selected automatically.
@@ -125,9 +126,11 @@ and explosives. Setting Enabled=0 under [Impulse] has the same effect
 as All=0 and keeps all multipliers. With hit force off, explosions still
 deal damage but cannot knock characters down.
 
-Manual edits take effect on the next launch. If MaxDynamics.ini is missing,
-the mod creates it next to maxpayne.exe with the default settings.
-Rename the file to get a fresh copy.
+On first launch, MaxDynamics moves MaxDynamics.ini from the game folder
+to scripts unless a file with that name already exists there. If both
+files exist, it keeps both and uses the one in scripts. If neither exists,
+it creates one with default settings. Manual edits take effect on the next
+launch.
 
 WOUNDS
 
@@ -192,7 +195,7 @@ ShootDodgeHeight controls shoot dodges in all directions. Both accept 0.25
 to 2.0. Use 1.0 for original height or 2.0 for double height.
 
 Enemy reactions are experimental and off by default. Turn on Enemies >
-Hit reactions or use these values in MaxDynamics.ini.
+Hit reactions or use these values in scripts\MaxDynamics.ini.
 
 [EnemyReactions]
 Enabled=1
@@ -246,7 +249,7 @@ reach a high back wound. With paired guns, a blocked shot can still
 produce a flash or sound and the game may charge a round for it.
 
 Weapon physics is experimental and off by default. Turn on Enemies >
-Weapon physics or use these values in MaxDynamics.ini.
+Weapon physics or use these values in scripts\MaxDynamics.ini.
 
 [WeaponPhysics]
 Enabled=1
@@ -394,7 +397,7 @@ If a script gives no blast position, the character recoils backwards.
 UNINSTALL
 
 Close the game and delete scripts\MaxDynamics.asi. Keep the ASI loader
-if other mods use it. Keep MaxDynamics.ini if you plan to reinstall.
+if other mods use it. Keep scripts\MaxDynamics.ini if you plan to reinstall.
 
 
 IF SOMETHING GOES WRONG
@@ -402,12 +405,12 @@ IF SOMETHING GOES WRONG
 If a character update gets stuck in a busy loop for at least 15 seconds,
 MaxDynamics can close the game. Unsaved progress will be lost.
 
-If MaxDynamics.ini does not appear after starting the game, check that
-your ASI loader can load scripts\MaxDynamics.asi and that the game can
-write to the folder with maxpayne.exe.
+If scripts\MaxDynamics.ini does not appear after starting the game, check
+that your ASI loader can load scripts\MaxDynamics.asi and that the game
+can write to the scripts folder.
 
 Turn on General > Logging and reproduce the problem. For startup issues,
-set Enabled=1 under [Log] in MaxDynamics.ini before launching the game.
+set Enabled=1 under [Log] in scripts\MaxDynamics.ini before launch.
 The log shows the active graphics wrapper, loading progress and free virtual address space.
 It can also record the exception code and module offset.
 Attach MaxDynamics.log to your report and describe what happened.

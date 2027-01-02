@@ -88,7 +88,9 @@ try {
         & (Join-Path $fixture 'maxpayne.exe') --loader
         if ($LASTEXITCODE -ne 0) { throw "ASI loader test failed ($LASTEXITCODE)." }
         $sessions = @(Select-String -LiteralPath 'MaxDynamics.log' -SimpleMatch 'ASI: MaxDynamics.asi, driver init 1, scene 1')
-        if ($sessions.Count -ne 1 -or (Get-FileHash -LiteralPath $ini).Hash -ne $before) {
+        $pluginIni = Join-Path $fixture 'scripts\MaxDynamics.ini'
+        if ($sessions.Count -ne 1 -or (Test-Path -LiteralPath $ini) -or
+            (Get-FileHash -LiteralPath $pluginIni).Hash -ne $before) {
             throw 'The packaged plugin must start exactly once and keep the settings.'
         }
     } finally { Pop-Location }
